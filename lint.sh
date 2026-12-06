@@ -323,6 +323,8 @@ elif command -v podman >/dev/null 2>&1; then
       || { echo "ERROR: compose.yml の environment に CC_CODEX_START_MODE がありません" >&2; status=1; }
     grep -qE '^\s*CC_CLAUDE_START_MODE:' <<<"$base" \
       || { echo "ERROR: compose.yml の environment に CC_CLAUDE_START_MODE がありません" >&2; status=1; }
+    grep -qE '^\s*CC_CLAUDE_PERMISSION_MODE:' <<<"$base" \
+      || { echo "ERROR: compose.yml の environment に CC_CLAUDE_PERMISSION_MODE がありません" >&2; status=1; }
     # #241: コンテナの Claude Code の記録の置き場をプロジェクトごとに分ける 2 つの値。
     # CLAUDE_CONFIG_DIR は entrypoint.sh が確定する。environment に書くと podman-compose が volumes の
     # ${CLAUDE_CONFIG_DIR:-~} をその値で補間し、ホストの基点が化ける（Docker Compose では起きない）。

@@ -48,7 +48,7 @@ try:
 except OSError:
     stdin = '?'
 record = {'args': args, 'stdin': stdin,
-          'env': {k: os.environ.get(k) for k in ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY',
+          'env': {k: os.environ.get(k) for k in ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY', 'CC_CLAUDE_PERMISSION_MODE',
                                                   'CODEX_MCP_APPROVAL_FILE', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
                                                   'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE')}}
@@ -83,6 +83,10 @@ elif head == 'image inspect':
         if state.get('managed_inspect_rc'):
             sys.exit(state['managed_inspect_rc'])
         print(state.get('managed', '1'))
+    elif 'io.c3c.claude-permission-mode-support' in fmt:
+        if state.get('permission_mode_inspect_rc'):
+            sys.exit(state['permission_mode_inspect_rc'])
+        print(state.get('permission_mode_support', '1'))
     elif 'io.c3c.codex-audit-protocol' in fmt:
         print(state.get('label', ''))
     elif 'ipv6-support' in fmt:
@@ -110,6 +114,7 @@ elif args[:1] == ['compose']:
         state['build_epoch'] = int(time.time())
         state['layout'] = state.get('build_layout', '3')
         state['managed'] = state.get('build_managed', '1')
+        state['permission_mode_support'] = state.get('build_permission_mode_support', '1')
         save()
     elif verb == 'run' and any(a.endswith('compose.codex-preflight.yml') for a in args):
         spec = state.get('preflight', {})
@@ -1281,6 +1286,109 @@ class ClaudeManagedSettingsGateTests(LaunchCase):
         self.assert_single_run(result, 'claude')
         self.assertEqual(len(self.image_exists_calls()), IMAGE_EXISTS_CALLS_CLAUDE_LAUNCH)
 
+
+
+class ClaudeBypassTests(LaunchCase):
+    """#278: c3c claude --bypass だけが Claude を bypass mode で起動する。Claude 専用で、記憶に残さず、旧イメージ
+    （label io.c3c.claude-permission-mode-support が 1 でない）では起動前に止める。"""
+
+    def assert_rc2(self, result, message):
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, out)
+        self.assertIn(message, result.stderr)
+        self.assertNotIn('不明なオプション', out)
+
+    def image_exists_calls(self):
+        return [c for c in self.calls if c['args'][:2] == ['image', 'exists']]
+
+    def test_bypass_reaches_main_run(self):
+        result = self.run_c3c('claude', '--bypass', str(self.proj))
+        self.assert_single_run(result, 'claude')
+        self.assertEqual(self.main_runs()[0]['env']['CC_CLAUDE_PERMISSION_MODE'], 'bypass')
+        self.assertIn('INFO: Claude を bypass mode', result.stderr)
+        (self.root / 'calls').unlink()
+        result = self.run_c3c('claude', str(self.proj))
+        self.assert_single_run(result, 'claude')
+        self.assertEqual(self.main_runs()[0]['env']['CC_CLAUDE_PERMISSION_MODE'], 'auto')
+        self.assertNotIn('INFO: Claude を bypass mode', result.stderr)
+
+    def test_bypass_requires_final_agent_claude(self):
+        self.approve_codex()
+        for args in (['codex', '--bypass', str(self.proj)], ['--agent', 'codex', '--bypass', str(self.proj)]):
+            with self.subTest(args=args):
+                self.assert_rc2(self.run_c3c(*args), '--bypass は Claude 専用です。')
+                self.assertEqual(self.main_runs(), [])
+        self.set_pref('codex')
+        self.assert_rc2(self.run_c3c('--bypass', str(self.proj)), '--bypass は Claude 専用です（選ばれた CLI: codex）')
+        self.assertEqual(self.main_runs(), [])
+        self.pref_file().unlink()
+        result = self.run_c3c('--bypass', str(self.proj), tty=True, answer='2')
+        self.assert_rc2(result, '--bypass は Claude 専用です（選ばれた CLI: codex）')
+        self.assertEqual(self.main_runs(), [])
+        pref = self.set_pref('claude')
+        before = pref.read_bytes()
+        result = self.run_c3c('--bypass', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.main_runs()[0]['env']['CC_CLAUDE_PERMISSION_MODE'], 'bypass')
+        self.assertEqual(pref.read_bytes(), before)
+        (self.root / 'calls').unlink()
+        result = self.run_c3c(str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.main_runs()[0]['env']['CC_CLAUDE_PERMISSION_MODE'], 'auto')
+
+    def test_bypass_option_errors(self):
+        self.assert_rc2(self.run_c3c('claude', '--bypass', '--bypass', str(self.proj)), '--bypass は 1 回だけ指定してください。')
+        for args in (['--bypass', '--clean', str(self.proj)], ['--bypass', '--clean'],
+                     ['--check', '--clean-missing', '--bypass']):
+            with self.subTest(args=args):
+                self.assert_rc2(self.run_c3c(*args), '--bypass は --clean / --clean-missing と併用できません。')
+                self.assertEqual(self.calls, [])
+        self.assert_rc2(self.run_c3c('codex', '--read-only', '--bypass', str(self.proj)), '--bypass は Claude 専用です。')
+
+    def test_bypass_refuses_image_without_label(self):
+        for label, state in (('empty', {'permission_mode_support': ''}), ('other', {'permission_mode_support': '2'}),
+                             ('inspect fails', {'permission_mode_inspect_rc': 125})):
+            with self.subTest(case=label):
+                self.state.pop('permission_mode_support', None)
+                self.state.pop('permission_mode_inspect_rc', None)
+                self.state.update(state)
+                if (self.root / 'calls').exists():
+                    (self.root / 'calls').unlink()
+                result = self.run_c3c('claude', '--bypass', str(self.proj))
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.main_runs(), [])
+                if label == 'inspect fails':
+                    self.assertIn('--bypass への対応を確認できません', result.stderr)
+                else:
+                    self.assertIn('io.c3c.claude-permission-mode-support', result.stderr)
+                    self.assertIn('-b で再ビルドしてください（#278）', result.stderr)
+                result = self.run_c3c('claude', str(self.proj))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.state.pop('permission_mode_inspect_rc', None)
+        self.state['permission_mode_support'] = ''
+        self.state['build_permission_mode_support'] = ''
+        result = self.run_c3c('claude', '-b', '--bypass', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.state['permission_mode_support'] = ''
+        result = self.run_c3c('--check', '--bypass', str(self.proj))
+        self.assertIn('結果: FAIL', result.stdout)
+        self.assertIn('io.c3c.claude-permission-mode-support', result.stdout + result.stderr)
+        self.state['permission_mode_support'] = '1'
+        result = self.run_c3c('--check', '--bypass', str(self.proj))
+        self.assertIn('[OK]   Claude bypass mode: io.c3c.claude-permission-mode-support=1', result.stdout)
+        result = self.run_c3c('--check', str(self.proj))
+        self.assertNotIn('Claude bypass mode', result.stdout)
+
+    def test_bypass_launch_does_not_add_image_exists_calls(self):
+        result = self.run_c3c('claude', '--bypass', str(self.proj))
+        self.assert_single_run(result, 'claude')
+        self.assertEqual(len(self.image_exists_calls()), IMAGE_EXISTS_CALLS_CLAUDE_LAUNCH)
+
+    def test_help_documents_bypass(self):
+        result = self.run_c3c('--help')
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('--bypass', result.stdout)
+        self.assertIn('Claude 専用', result.stdout)
 
 
 DIGEST = '0123456789abcdef' * 4

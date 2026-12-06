@@ -229,6 +229,16 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         self.assertEqual(run['CLAUDE_PROJECT_APPROVAL_FILE'], '')
         self.assertEqual(run['CC_CLAUDE_START_MODE'], 'run')
 
+    def test_env_and_shell_cannot_enable_bypass(self):
+        # #278: bypass は launcher の --bypass だけ。.c3c/env とシェル環境の同名の値・BYPASS=1 では変わらない。
+        self.approve_claude()
+        (self.conf / 'env').write_text('CC_CLAUDE_PERMISSION_MODE=bypass\n')
+        result = self.launch(env_extra={'CC_CLAUDE_PERMISSION_MODE': 'bypass', 'BYPASS': '1'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.preflight_calls()[0]['env']['CC_CLAUDE_PERMISSION_MODE'], 'auto')
+        self.assertEqual(self.main_runs()[0]['env']['CC_CLAUDE_PERMISSION_MODE'], 'auto')
+        self.assertIn('CC_CLAUDE_PERMISSION_MODE', result.stderr)  # 許可リスト外の key の警告
+
     def test_record_write_failure_keeps_old_record_and_cleans_temp(self):
         record = self.approve_claude(HASH_B)
         real_mv = shutil.which('mv')

@@ -52,6 +52,9 @@ services:
       # Claude 経路の起動モード（#163）。preflight は project 設定ゲートの検査用コンテナ。launcher が
       # 明示 export する。未設定のときだけ run（空文字を含む不正値は entrypoint が拒否する）。
       CC_CLAUDE_START_MODE: ${CC_CLAUDE_START_MODE-run}
+      # Claude 経路の permission mode（#278）。launcher が CLI 引数 --bypass だけから決めて明示 export する
+      # （.c3c/env の許可リスト外）。未設定のときだけ auto（空文字を含む不正値は entrypoint が拒否する）。
+      CC_CLAUDE_PERMISSION_MODE: ${CC_CLAUDE_PERMISSION_MODE-auto}
       # コンテナの中の Claude Code の記録（transcript と auto memory）をプロジェクトごとに分ける（#241）。
       # Claude Code は CLAUDE_CONFIG_DIR と一緒に設定したときだけ CLAUDE_CODE_PROJECT_DIR_NAME を使い、
       # <CLAUDE_CONFIG_DIR>/projects/<名前>/ に書く（作業ディレクトリがどれも /workspace なので、無いと全

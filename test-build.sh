@@ -3082,6 +3082,8 @@ check "Claude project 設定ゲートの protocol label" bash -c '[ "$(podman im
 check "コンテナ内の配置 label" bash -c '[ "$(podman image inspect --format "{{index .Labels \"io.c3c.image-layout\"}}" "$1")" = 3 ]' _ "$IMAGE"
 # shellcheck disable=SC2016  # 同上（位置引数を子シェル内で評価する）
 check "Claude managed settings label" bash -c '[ "$(podman image inspect --format "{{index .Labels \"io.c3c.claude-managed-settings\"}}" "$1")" = 1 ]' _ "$IMAGE"
+# shellcheck disable=SC2016  # 同上（位置引数を子シェル内で評価する）
+check "Claude bypass 対応 label" bash -c '[ "$(podman image inspect --format "{{index .Labels \"io.c3c.claude-permission-mode-support\"}}" "$1")" = 1 ]' _ "$IMAGE"
 # コンテナの中の /cd を止める managed settings（#243）。配置（root:root、node から書込不可）と内容だけを見る。
 # 効き目（/cd が拒否されること）は認証なしでは確かめられないので、実機の起動で確かめる（README「変更後の確認」）。
 # shellcheck disable=SC2016  # コンテナ内の sh で評価する

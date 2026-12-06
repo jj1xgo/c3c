@@ -2,7 +2,8 @@
 # 起動する CLI の選択（c3c 第1段階）。launcher が CLI 引数から導出した値だけを Compose 経由で
 # 明示的に渡す（CC_AGENT=claude|codex）。未設定のときだけ Claude 既定、空文字を含む不正値は拒否
 # し、別 CLI へ fallback しない。Codex のときは CC_CODEX_START_MODE=run|preflight と
-# CC_CODEX_READ_ONLY=0|1 も enum として検証する（launcher と container の双方で検証する契約）。
+# CC_CODEX_READ_ONLY=0|1 も enum として検証する（launcher と container の双方で検証する契約）。Claude のときは
+# CC_CLAUDE_START_MODE=run|preflight と CC_CLAUDE_PERMISSION_MODE=auto|bypass を同じく検証する。
 case "${CC_AGENT-claude}" in
   claude) CC_AGENT=claude ;;
   codex) ;;
@@ -43,6 +44,19 @@ if [ "$CC_AGENT" = claude ]; then
   fi
 fi
 readonly CLAUDE_START_MODE
+# Claude 経路の permission mode（#278）。launcher の --bypass だけが bypass にする（.c3c/env・シェルの環境では
+# 変えられない）。未設定のときだけ auto、空文字を含む不正値は firewall の適用より前に止める。Codex 経路は参照しない。
+CLAUDE_PERMISSION_MODE=""
+if [ "$CC_AGENT" = claude ]; then
+  case "${CC_CLAUDE_PERMISSION_MODE-auto}" in
+    auto | bypass) CLAUDE_PERMISSION_MODE="${CC_CLAUDE_PERMISSION_MODE-auto}" ;;
+    *)
+      echo "ERROR: CC_CLAUDE_PERMISSION_MODE が不正です（auto または bypass）: '${CC_CLAUDE_PERMISSION_MODE-}'。起動を中止します" >&2
+      exit 1
+      ;;
+  esac
+fi
+readonly CLAUDE_PERMISSION_MODE
 CODEX_START_MODE=""
 CODEX_READ_ONLY=0
 if [ "$CC_AGENT" = codex ]; then
@@ -296,11 +310,14 @@ if [ -f "$SECRETS_MOUNT/GITHUB_MAIN_PAT" ]; then
 fi
 
 if [ "$CC_AGENT" = claude ]; then
-  # Claude 経路の起動引数は固定（Claude Code の auto mode）。引数を受理しない版ではそのまま非ゼロで
-  # 終了し、auto が利用できないセッションでは Claude Code 本体が Manual に戻す（公式 permission-modes
-  # 文書）。いずれの場合も旧既定の --dangerously-skip-permissions で再試行しない（env による切替も
-  # 設けない）。auto / Manual の判定は Claude Code 本体の機能で、この container の境界には数えない
-  # （README「セキュリティモデル」節）。
+  # Claude 経路の起動引数。既定は Claude Code の auto mode で、launcher の --bypass（#278）だけが
+  # bypassPermissions にする。引数を受理しない版ではそのまま非ゼロで終了し、auto が利用できないセッションでは
+  # Claude Code 本体が Manual に戻す（公式 permission-modes 文書）。いずれの場合も旧既定の
+  # --dangerously-skip-permissions で再試行しない（.c3c/env・シェルの環境による切替も設けない）。確認の有無は
+  # Claude Code 本体の機能で、この container の境界には数えない（README「セキュリティモデル」節）。
+  if [ "$CLAUDE_PERMISSION_MODE" = bypass ]; then
+    exec claude --permission-mode bypassPermissions
+  fi
   exec claude --permission-mode auto
 fi
 

@@ -44,7 +44,7 @@ record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY',
                                                   'CODEX_MCP_APPROVAL_FILE', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'C3C_CODEX_PLUGINS_SOURCE', 'CC_CLAUDE_START_MODE',
-                                                  'CLAUDE_PROJECT_APPROVAL_FILE')},
+                                                  'CLAUDE_PROJECT_APPROVAL_FILE', 'CC_CLAUDE_PERMISSION_MODE')},
           'plugins_mountpoint': os.path.isdir(os.path.join(os.environ.get('CODEX_DIR') or '/nonexistent',
                                                            'plugins', 'cache'))}
 with open(os.path.join(root, 'calls'), 'a') as out:
@@ -65,6 +65,8 @@ elif head == 'image inspect':
         print(state.get('layout', '3'))
     elif 'io.c3c.claude-managed-settings' in fmt:
         print(state.get('managed', '1'))
+    elif 'io.c3c.claude-permission-mode-support' in fmt:
+        print(state.get('permission_mode_support', '1'))
     elif 'io.c3c.claude-project-audit-protocol' in fmt:
         print(state.get('claude_label', ''))
     elif 'io.c3c.codex-audit-protocol' in fmt:

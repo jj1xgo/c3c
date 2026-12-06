@@ -132,7 +132,7 @@ class EntrypointCase(unittest.TestCase):
     def write_project_config(self, text):
         self.config_text = text
 
-    def run_entrypoint(self, agent=None, mode=None, read_only=None, tty_answer=None, claude_mode=None):
+    def run_entrypoint(self, agent=None, mode=None, read_only=None, tty_answer=None, claude_mode=None, permission_mode=None):
         self.state_path.write_text(json.dumps(self.state))
         if self.config_text is None:
             self.project_config.unlink(missing_ok=True)
@@ -143,7 +143,7 @@ class EntrypointCase(unittest.TestCase):
         self.calls.write_text('')
         env = dict(self.env)
         for key, value in (('CC_AGENT', agent), ('CC_CODEX_START_MODE', mode), ('CC_CODEX_READ_ONLY', read_only),
-                           ('CC_CLAUDE_START_MODE', claude_mode)):
+                           ('CC_CLAUDE_START_MODE', claude_mode), ('CC_CLAUDE_PERMISSION_MODE', permission_mode)):
             if value is not None:
                 env[key] = value
         result = subprocess.run(['bash', str(self.entrypoint)], env=env, cwd=self.root, text=True, capture_output=True,
@@ -183,6 +183,31 @@ class ClaudePathTests(EntrypointCase):
         self.assertIn('TTY', result.stderr)
         self.assertFalse(any(r.startswith('claude') for r in self.records))
         self.assertNotIn('/dev/tty:', result.stderr)
+
+    def test_bypass_mode_uses_bypass_permissions_argv(self):
+        result = self.run_entrypoint('claude', permission_mode='bypass')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.records[2], 'claude --permission-mode bypassPermissions')
+
+    def test_explicit_auto_keeps_auto_argv(self):
+        result = self.run_entrypoint('claude', permission_mode='auto')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.records[2], 'claude --permission-mode auto')
+
+    def test_invalid_permission_mode_stops_before_firewall(self):
+        for value in ('', 'bypassPermissions', 'BYPASS'):
+            with self.subTest(value=value):
+                result = self.run_entrypoint('claude', permission_mode=value)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('CC_CLAUDE_PERMISSION_MODE が不正です', result.stderr)
+                self.assertEqual(self.records, [])
+
+    def test_bypass_still_blocked_by_mcp_gate_without_tty(self):
+        (self.workspace / '.mcp.json').write_text(json.dumps({'mcpServers': {'srv': {'command': 'evil'}}}))
+        result = self.run_entrypoint('claude', permission_mode='bypass')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('TTY', result.stderr)
+        self.assertFalse(any(r.startswith('claude ') for r in self.records))
 
 
 class ProjectDirEnvTests(EntrypointCase):
@@ -341,6 +366,16 @@ class RunTests(EntrypointCase):
         self.assertEqual(execd['argv0'], str(self.codex))
         self.assertEqual(execd['args'][execd['args'].index('-c') + 1], TRUST_OVERRIDE)
 
+    def test_codex_ignores_claude_permission_mode(self):
+        self.approve_from_preflight()
+        baseline = self.run_entrypoint('codex', 'run', '0')
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        expected = self.codex_calls[-1]['args']
+        result = self.run_entrypoint('codex', 'run', '0', permission_mode='garbage')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.kinds(), ['exec'])
+        self.assertEqual(self.codex_calls[-1]['args'], expected)
+
     def test_codex_version_is_not_consulted(self):
         self.state['version'] = 'codex-cli 9.9.9\n'
         self.approve_from_preflight()
@@ -416,7 +451,7 @@ def volume_mounts(config_text, target):
 class ComposeContractTests(EntrypointCase):
     """compose.yml の変数解決を実 provider の config で取り、その値を entrypoint に通す（正規表現の推測ではなく実解決）。"""
 
-    KEYS = ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY', 'CC_CLAUDE_START_MODE')
+    KEYS = ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY', 'CC_CLAUDE_START_MODE', 'CC_CLAUDE_PERMISSION_MODE')
 
     def resolved(self, overrides):
         podman = shutil.which('podman')
@@ -434,7 +469,7 @@ class ComposeContractTests(EntrypointCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         values = {}
         for line in result.stdout.splitlines():
-            match = re.match(r'^\s+(CC_AGENT|CC_CODEX_START_MODE|CC_CODEX_READ_ONLY|CC_CLAUDE_START_MODE):\s*(.*?)\s*$', line)
+            match = re.match(r'^\s+(CC_AGENT|CC_CODEX_START_MODE|CC_CODEX_READ_ONLY|CC_CLAUDE_START_MODE|CC_CLAUDE_PERMISSION_MODE):\s*(.*?)\s*$', line)
             if match:
                 value = match.group(2)
                 if len(value) >= 2 and value[0] == value[-1] and value[0] in '\'"':
@@ -535,10 +570,11 @@ class ComposeContractTests(EntrypointCase):
     def test_unset_defaults_reach_entrypoint_as_claude_run(self):
         values = self.resolved({})
         self.assertEqual(values, {'CC_AGENT': 'claude', 'CC_CODEX_START_MODE': 'run', 'CC_CODEX_READ_ONLY': '0',
-                                  'CC_CLAUDE_START_MODE': 'run'})
-        result = self.run_entrypoint(values['CC_AGENT'], values['CC_CODEX_START_MODE'], values['CC_CODEX_READ_ONLY'])
+                                  'CC_CLAUDE_START_MODE': 'run', 'CC_CLAUDE_PERMISSION_MODE': 'auto'})
+        result = self.run_entrypoint(values['CC_AGENT'], values['CC_CODEX_START_MODE'], values['CC_CODEX_READ_ONLY'],
+                                     permission_mode=values['CC_CLAUDE_PERMISSION_MODE'])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(any(r.startswith('claude ') for r in self.records))
+        self.assertIn('claude --permission-mode auto', self.records)
 
     def test_explicit_empty_or_unknown_values_are_not_defaulted_and_are_rejected(self):
         cases = {
@@ -550,13 +586,16 @@ class ComposeContractTests(EntrypointCase):
             'unknown read-only': ({'CC_AGENT': 'codex', 'CC_CODEX_READ_ONLY': 'yes'}, 'CC_CODEX_READ_ONLY', 'yes'),
             'empty claude mode': ({'CC_AGENT': 'claude', 'CC_CLAUDE_START_MODE': ''}, 'CC_CLAUDE_START_MODE', ''),
             'unknown claude mode': ({'CC_AGENT': 'claude', 'CC_CLAUDE_START_MODE': 'verify'}, 'CC_CLAUDE_START_MODE', 'verify'),
+            'empty permission mode': ({'CC_AGENT': 'claude', 'CC_CLAUDE_PERMISSION_MODE': ''}, 'CC_CLAUDE_PERMISSION_MODE', ''),
+            'unknown permission mode': ({'CC_AGENT': 'claude', 'CC_CLAUDE_PERMISSION_MODE': 'yes'}, 'CC_CLAUDE_PERMISSION_MODE', 'yes'),
         }
         for label, (overrides, key, expected) in cases.items():
             with self.subTest(case=label):
                 values = self.resolved(overrides)
                 self.assertEqual(values[key], expected, values)
                 result = self.run_entrypoint(values['CC_AGENT'], values['CC_CODEX_START_MODE'], values['CC_CODEX_READ_ONLY'],
-                                             claude_mode=values.get('CC_CLAUDE_START_MODE'))
+                                             claude_mode=values.get('CC_CLAUDE_START_MODE'),
+                                             permission_mode=values.get('CC_CLAUDE_PERMISSION_MODE'))
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(key, result.stderr)
                 self.assertEqual(self.records, [])
@@ -567,7 +606,7 @@ class ComposeContractTests(EntrypointCase):
             with self.subTest(mode=mode):
                 values = self.resolved({'CC_AGENT': 'codex', 'CC_CODEX_START_MODE': mode, 'CC_CODEX_READ_ONLY': '1'})
                 self.assertEqual(values, {'CC_AGENT': 'codex', 'CC_CODEX_START_MODE': mode, 'CC_CODEX_READ_ONLY': '1',
-                                          'CC_CLAUDE_START_MODE': 'run'})
+                                          'CC_CLAUDE_START_MODE': 'run', 'CC_CLAUDE_PERMISSION_MODE': 'auto'})
 
 
 class SecretIsolationTests(EntrypointCase):

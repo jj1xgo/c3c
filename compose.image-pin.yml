@@ -1,0 +1,6 @@
+# --bypass（#278）の検査用コンテナと本起動を、launcher が label を確かめたイメージの ID に固定する override。
+# launcher の pin_claude_bypass_image() が C3C_IMAGE_REF に 64 桁の ID を入れてから、run にだけ積む（build には積まない）。
+# 未設定・空文字では止める（名前の既定へ戻して固定が黙って外れないように）。ほかの key を足さない。
+services:
+  claude-auth-workspace:
+    image: ${C3C_IMAGE_REF:?C3C_IMAGE_REF is not set (c3c --bypass pins the image ID)}

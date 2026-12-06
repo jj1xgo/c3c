@@ -360,11 +360,27 @@ elif command -v podman >/dev/null 2>&1; then
   else
     status=1
   fi
+  # --bypass の起動の固定（#278）: compose.image-pin.yml を重ねた config の image が C3C_IMAGE_REF の値になり、
+  # 検査用の override（tty: false）と重ねても image が残ること。
+  lint_pin_id=$(printf '0%.0s' {1..64})
+  for pin_stack in "compose.image-pin.yml" "compose.image-pin.yml compose.codex-preflight.yml"; do
+    pin_files=()
+    for pin_f in $pin_stack; do pin_files+=(-f "$pin_f"); done
+    if merged=$(C3C_IMAGE_REF="$lint_pin_id" podman compose -f compose.yml "${pin_files[@]}" config); then
+      if ! grep -Eq "^[[:space:]]+image: ['\"]?${lint_pin_id}['\"]?\$" <<<"$merged"; then
+        echo "ERROR: compose.yml に $pin_stack を重ねた config の image が C3C_IMAGE_REF の値になっていません" >&2
+        status=1
+      fi
+    else
+      status=1
+    fi
+  done
   # ${VAR:?} の fail-closed 検査（#98 の CLAUDE_PLUGINS_HOST_PATH と同じ理由）。
   # HOME_MOUNT の 2 本は 1 ファイル 2 変数なので、検査する変数だけを欠き、もう片方にはダミー値を与える。
   for pair in compose.shared-home.yml:CLAUDE_SHARED_HOME_PATH compose.shared-host.yml:CLAUDE_SHARED_HOST_PATH compose.agents.yml:AGENTS_DIR compose.codex-plugins.yml:C3C_CODEX_PLUGINS_SOURCE \
               compose.home-mount.yml:C3C_HOME_MOUNT_SOURCE compose.home-mount.yml:C3C_HOME_MOUNT_TARGET \
-              compose.home-mount-ro.yml:C3C_HOME_MOUNT_RO_SOURCE compose.home-mount-ro.yml:C3C_HOME_MOUNT_RO_TARGET; do
+              compose.home-mount-ro.yml:C3C_HOME_MOUNT_RO_SOURCE compose.home-mount-ro.yml:C3C_HOME_MOUNT_RO_TARGET \
+              compose.image-pin.yml:C3C_IMAGE_REF; do
     file="${pair%%:*}"
     var="${pair#*:}"
     # shellcheck disable=SC2016 # 意図的にリテラル表示（変数展開ではなく compose 変数名の文字列）

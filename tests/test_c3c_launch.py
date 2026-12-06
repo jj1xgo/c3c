@@ -35,7 +35,7 @@ IMAGE_EXISTS_CALLS_CLAUDE_LAUNCH = 3
 # 実 Podman の代わり。状態ファイルで image の有無・label・preflight の応答・本 run と build の終了コードを
 # 切り替え、全呼び出しを記録する（旧 suite の fake に run_rc / build_rc を足したもの）。
 PODMAN = '''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, re, sys, time
 state_path = %r
 root = os.path.dirname(state_path)
 with open(state_path) as handle:
@@ -48,7 +48,7 @@ try:
 except OSError:
     stdin = '?'
 record = {'args': args, 'stdin': stdin,
-          'env': {k: os.environ.get(k) for k in ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY', 'CC_CLAUDE_PERMISSION_MODE',
+          'env': {k: os.environ.get(k) for k in ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY', 'CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF',
                                                   'CODEX_MCP_APPROVAL_FILE', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
                                                   'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE')}}
@@ -77,7 +77,26 @@ elif head == 'image inspect':
     if not state.get('image_exists'):
         sys.exit(125)
     fmt = args[args.index('--format') + 1] if '--format' in args else ''
-    if 'io.c3c.image-layout' in fmt:
+    if '{{.Id}}' in fmt:
+        # #278: --bypass の起動を固定する inspect。format の {{...}} を 1 つずつ値に置き換えて出すので、
+        # 実装が format から label を落とすと、その値も出ない。
+        if state.get('pin_inspect_rc'):
+            sys.exit(state['pin_inspect_rc'])
+        if 'pin_output' in state:
+            sys.stdout.write(state['pin_output'])
+            sys.exit(0)
+        def pin_value(token):
+            if token == '.Id':
+                return state.get('image_id', 'ab' * 32)
+            if 'io.c3c.claude-permission-mode-support' in token:
+                return state.get('pinned_label', state.get('permission_mode_support', '1'))
+            if 'io.c3c.image-layout' in token:
+                return state.get('pinned_layout', state.get('layout', '3'))
+            if 'io.c3c.claude-managed-settings' in token:
+                return state.get('pinned_managed', state.get('managed', '1'))
+            return ''
+        print(re.sub(r'[{][{](.*?)[}][}]', lambda m: pin_value(m.group(1).strip()), fmt))
+    elif 'io.c3c.image-layout' in fmt:
         print(state.get('layout', '3'))
     elif 'io.c3c.claude-managed-settings' in fmt:
         if state.get('managed_inspect_rc'):
@@ -1365,10 +1384,17 @@ class ClaudeBypassTests(LaunchCase):
                 result = self.run_c3c('claude', str(self.proj))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.state.pop('permission_mode_inspect_rc', None)
+        # -b は既存イメージ（label なし）の事前検査を飛ばし、作り直したイメージ（label あり）を固定して起動する。
+        # 作り直したイメージにも label が無ければ、固定の検査（Task 6）で止まる。
+        self.state['permission_mode_support'] = ''
+        self.state['build_permission_mode_support'] = '1'
+        result = self.run_c3c('claude', '-b', '--bypass', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.state['permission_mode_support'] = ''
         self.state['build_permission_mode_support'] = ''
         result = self.run_c3c('claude', '-b', '--bypass', str(self.proj))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.main_runs(), [])
         self.state['permission_mode_support'] = ''
         result = self.run_c3c('--check', '--bypass', str(self.proj))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1384,6 +1410,85 @@ class ClaudeBypassTests(LaunchCase):
         result = self.run_c3c('claude', '--bypass', str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertEqual(len(self.image_exists_calls()), IMAGE_EXISTS_CALLS_CLAUDE_LAUNCH)
+
+    def pin_args(self, call):
+        return [a for a in call['args'] if a.endswith('compose.image-pin.yml')]
+
+    def pin_inspects(self):
+        return [(i, c) for i, c in enumerate(self.calls)
+                if c['args'][:2] == ['image', 'inspect'] and '{{.Id}}' in ' '.join(c['args'])]
+
+    def test_bypass_pins_main_run_to_checked_image_id(self):
+        self.state['image_id'] = 'cd' * 32
+        result = self.run_c3c('claude', '--bypass', str(self.proj))
+        self.assert_single_run(result, 'claude')
+        run = self.main_runs()[0]
+        self.assertEqual(len(self.pin_args(run)), 1, run['args'])
+        self.assertEqual(run['env']['C3C_IMAGE_REF'], 'cd' * 32)
+        inspects = self.pin_inspects()
+        self.assertEqual(len(inspects), 1, inspects)
+        fmt = ' '.join(inspects[0][1]['args'])
+        for label in ('io.c3c.claude-permission-mode-support', 'io.c3c.image-layout', 'io.c3c.claude-managed-settings'):
+            self.assertIn(label, fmt)
+        self.assertIn('INFO: 起動するイメージを ID ' + 'cd' * 32 + ' に固定します。', result.stderr)
+
+    def test_bypass_refuses_when_label_read_with_id_differs(self):
+        # 名前で読んだ label は合っていても、起動に使う ID と一緒に読んだ値が違えば止める（作り直しの競合）。
+        good = 'ab' * 32 + '|1|3|1\n'
+        cases = (
+            ('permission label', {'pinned_label': ''}, '--bypass に対応していません'),
+            ('layout label', {'pinned_layout': '2'}, '--bypass に対応していません'),
+            ('managed label', {'pinned_managed': ''}, '--bypass に対応していません'),
+            ('short id', {'image_id': 'abc'}, 'ID と label を読めません'),
+            ('prefixed id', {'image_id': 'sha256:' + 'ab' * 32}, 'ID と label を読めません'),
+            ('upper id', {'image_id': 'AB' * 32}, 'ID と label を読めません'),
+            ('63 digits', {'image_id': 'a' * 63}, 'ID と label を読めません'),
+            ('extra line', {'pin_output': good + 'x\n'}, 'ID と label を読めません'),
+            ('extra field', {'pin_output': 'ab' * 32 + '|1|3|1|1\n'}, 'ID と label を読めません'),
+            ('inspect fails', {'pin_inspect_rc': 125}, '起動するイメージを固定できません'),
+        )
+        for label, state, message in cases:
+            with self.subTest(case=label):
+                for key in ('pinned_label', 'pinned_layout', 'pinned_managed', 'image_id', 'pin_output', 'pin_inspect_rc'):
+                    self.state.pop(key, None)
+                self.state.update(state)
+                result = self.run_c3c('claude', '--bypass', str(self.proj))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.main_runs(), [])
+
+    def test_rebuild_bypass_pins_after_build(self):
+        for label, args, state in (('-b', ('claude', '-b', '--bypass'), {}),
+                                   ('unbuilt', ('claude', '--bypass'), {'image_exists': False})):
+            with self.subTest(case=label):
+                self.state.update(state)
+                self.state['image_id'] = 'ef' * 32
+                result = self.run_c3c(*args, str(self.proj))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                build = next(i for i, c in enumerate(self.calls) if c['args'][:1] == ['compose'] and 'build' in c['args'])
+                self.assertLess(build, self.pin_inspects()[0][0])
+                self.assertEqual(self.pin_args(self.compose_calls('build')[0]), [])
+                self.assertEqual(self.main_runs()[0]['env']['C3C_IMAGE_REF'], 'ef' * 32)
+
+    def test_no_bypass_does_not_pin_even_with_shell_value(self):
+        result = self.run_c3c('claude', str(self.proj),
+                              env_extra={'C3C_IMAGE_REF': 'evil', 'RUN_IMAGE_PIN_ARGS': '-f /evil.yml'})
+        self.assert_single_run(result, 'claude')
+        run = self.main_runs()[0]
+        self.assertEqual(self.pin_args(run), [])
+        self.assertNotIn('/evil.yml', run['args'])
+        self.assertEqual(run['env']['C3C_IMAGE_REF'], '')
+        self.assertEqual(self.pin_inspects(), [])
+        self.state['image_id'] = '34' * 32
+        result = self.run_c3c('claude', '--bypass', str(self.proj), env_extra={'C3C_IMAGE_REF': 'evil'})
+        self.assert_single_run(result, 'claude')
+        self.assertEqual(self.main_runs()[0]['env']['C3C_IMAGE_REF'], '34' * 32)
+
+    def test_check_bypass_does_not_pin(self):
+        result = self.run_c3c('--check', '--bypass', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.pin_inspects(), [])
+        self.assertEqual(self.compose_calls('run'), [])
 
     def test_help_documents_bypass(self):
         result = self.run_c3c('--help')

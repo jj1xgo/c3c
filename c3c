@@ -26,6 +26,11 @@ READ_ONLY_SET=0
 # CC_CLAUDE_PERMISSION_MODE では選べない（ここで無条件に 0 にし、finalize_agent() で readonly にする）。
 BYPASS=0
 BYPASS_SET=0
+# --bypass の起動を固定するイメージの ID と、その -f 引数列（#278。pin_claude_bypass_image() だけが入れる）。
+# シェル環境の同名の値を使わないよう、ここで無条件に空にする（.c3c/env の許可リストにも入れない）。
+C3C_IMAGE_REF=""
+export C3C_IMAGE_REF
+RUN_IMAGE_PIN_ARGS=()
 # Codex の起動時 MCP 審査の protocol（codex-mcp-audit.py・Dockerfile.claude の label と同期）。
 # protocol 2（#150）から Codex の版には依存しない。未知 protocol は同じ審査方式として黙認しない。
 CODEX_AUDIT_PROTOCOL_VERSION=2
@@ -65,7 +70,8 @@ CHECK_HAS_WARN=0
 # guard_agents_dir()・guard_codex_host_plugins()・guard_home_mounts() が += で積み、
 # dispatch の build と run の両方へ同じ配列を渡す（片方だけだと -b の build と直後の
 # run で構成が食い違う）。--check は check_one_project() の冒頭でプロジェクトごとに
-# リセットする。任意の podman 引数は受け付けない。
+# リセットする。任意の podman 引数は受け付けない。起動するイメージを ID に固定する compose.image-pin.yml（#278）は
+# この配列に入れない（build にも渡ってしまうため）。RUN_IMAGE_PIN_ARGS で --bypass の run にだけ渡す。
 COMPOSE_OVERRIDE_ARGS=()
 
 # fail-closed 終端の共通化。通常起動: 従来と同一（stderr へ全行出力し exit 1）。
@@ -758,7 +764,7 @@ run_main_compose() {
   local ref
   ref=$(base_image_pull_ref) || exit 1
   CONTEXT="$WORKING_DIR" C3C_DIR="$RUN_DIR" ASSET_HASH="$ASSET_HASH" BASE_IMAGE="$ref" \
-    podman compose -f "$RUN_DIR/compose.yml" "${COMPOSE_OVERRIDE_ARGS[@]}" -p "$PROJECT_NAME" --in-pod false --env-file /dev/null run --rm claude-auth-workspace
+    podman compose -f "$RUN_DIR/compose.yml" "${COMPOSE_OVERRIDE_ARGS[@]}" "${RUN_IMAGE_PIN_ARGS[@]}" -p "$PROJECT_NAME" --in-pod false --env-file /dev/null run --rm claude-auth-workspace
 }
 
 # プロジェクトのランタイム設定ファイル（KEY=VALUE）があれば、許可リストのキーだけを環境変数として
@@ -1248,6 +1254,50 @@ check_claude_permission_mode_support() {
   return 0
 }
 
+# --bypass（#278）の起動を、label を確かめたイメージの ID に固定する。check_claude_permission_mode_support() は名前で
+# 読むので、その後に同じプロジェクトを古い c3c で作り直すと、名前で起動し直す検査用コンテナと本起動が古い entrypoint
+# （CC_CLAUDE_PERMISSION_MODE を読まない）で動き、黙って auto になる。ビルドの後・最初の run の前に 1 回だけ inspect し、
+# ID と、--bypass・配置・managed settings の label を同じ出力から読んで照合する。通れば compose.image-pin.yml で
+# 検査用コンテナと本起動の両方をその ID で起動する。ID のイメージが後で消えたときは、podman-compose が試みる
+# build -t <ID> を podman が拒み（64 桁の 16 進はタグにできない）、run も image not known で止まる（2026-12-06 実測）。
+pin_claude_bypass_image() {
+  local out id v_mode v_layout v_managed extra
+  local pin_file="$RUN_DIR/compose.image-pin.yml"
+  if [[ ! -f "$pin_file" ]]; then
+    echo "ERROR: 起動するイメージを固定する Compose override がありません: $pin_file。起動を中止します" >&2
+    exit 1
+  fi
+  if ! out=$(podman image inspect --format "{{.Id}}|{{index .Labels \"$CLAUDE_PERMISSION_MODE_LABEL\"}}|{{index .Labels \"$IMAGE_LAYOUT_LABEL\"}}|{{index .Labels \"$CLAUDE_MANAGED_SETTINGS_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null); then
+    echo "ERROR: イメージ $IMAGE_NAME を inspect できないため、起動するイメージを固定できません。起動を中止します。" >&2
+    exit 1
+  fi
+  # $(...) は末尾の改行を落とすので、残った改行は 2 行目以降があることを示す。
+  if [[ "$out" == *$'\n'* ]]; then
+    echo "ERROR: イメージ $IMAGE_NAME の ID と label を読めません（'$out'）。起動を中止します。" >&2
+    exit 1
+  fi
+  IFS='|' read -r id v_mode v_layout v_managed extra <<<"$out"
+  if [[ -n "$extra" || "$out" != "$id|$v_mode|$v_layout|$v_managed" || ! "$id" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: イメージ $IMAGE_NAME の ID と label を読めません（'$out'）。起動を中止します。" >&2
+    exit 1
+  fi
+  local pair name value want
+  for pair in "$CLAUDE_PERMISSION_MODE_LABEL|$v_mode|$CLAUDE_PERMISSION_MODE_VERSION" \
+              "$IMAGE_LAYOUT_LABEL|$v_layout|$IMAGE_LAYOUT_VERSION" \
+              "$CLAUDE_MANAGED_SETTINGS_LABEL|$v_managed|$CLAUDE_MANAGED_SETTINGS_VERSION"; do
+    IFS='|' read -r name value want <<<"$pair"
+    if [[ "$value" != "$want" ]]; then
+      echo "ERROR: 起動するイメージ（ID ${id:0:12}）は --bypass に対応していません（$name=${value:-なし}、必要な値 $want）。-b で再ビルドしてください（#278）。起動を中止します。" >&2
+      exit 1
+    fi
+  done
+  C3C_IMAGE_REF="$id"
+  readonly C3C_IMAGE_REF
+  export C3C_IMAGE_REF
+  RUN_IMAGE_PIN_ARGS=(-f "$pin_file")
+  echo "INFO: 起動するイメージを ID $id に固定します。" >&2
+}
+
 # 承認記録の正本の形。launcher が書き、コンテナ内の codex-mcp-audit.py verify が :ro で読む。
 codex_record_content() {
   printf '{"protocol_version":%s,"hash":"%s"}\n' "$CODEX_AUDIT_PROTOCOL_VERSION" "$1"
@@ -1508,7 +1558,8 @@ claude_project_gate_needed() {
 
 guard_claude_project_image_support() {
   local label
-  if ! label=$(podman image inspect --format "{{index .Labels \"$CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null); then
+  # --bypass（#278）では、pin_claude_bypass_image() が固定した ID で読む（名前は検査の後に別のイメージを指しうる）。
+  if ! label=$(podman image inspect --format "{{index .Labels \"$CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL\"}}" "${C3C_IMAGE_REF:-$IMAGE_NAME}" 2>/dev/null); then
     guard_fail "ERROR: イメージ $IMAGE_NAME を inspect できないため、Claude の project 設定ゲートへの対応を確認できません。起動を中止します。" || return 1
   fi
   if [[ "$label" != "$CLAUDE_PROJECT_AUDIT_PROTOCOL_VERSION" ]]; then
@@ -1577,7 +1628,7 @@ run_claude_project_preflight() {
   local ref
   ref=$(base_image_pull_ref) || exit 1
   CONTEXT="$WORKING_DIR" C3C_DIR="$RUN_DIR" ASSET_HASH="$ASSET_HASH" BASE_IMAGE="$ref" \
-    podman compose -f "$RUN_DIR/compose.yml" "${COMPOSE_OVERRIDE_ARGS[@]}" -f "$override" -p "$PROJECT_NAME" --in-pod false --env-file /dev/null \
+    podman compose -f "$RUN_DIR/compose.yml" "${COMPOSE_OVERRIDE_ARGS[@]}" "${RUN_IMAGE_PIN_ARGS[@]}" -f "$override" -p "$PROJECT_NAME" --in-pod false --env-file /dev/null \
     run --rm -T claude-auth-workspace </dev/null >"$CLAUDE_PROJECT_PREFLIGHT_TMP/protocol" || rc=$?
   if [[ $rc -ne 0 ]]; then
     echo "ERROR: Claude project 設定ゲート: 検査用コンテナが終了コード $rc で止まりました（上の理由を確認してください）。本起動は行いません" >&2
@@ -2779,7 +2830,7 @@ resolve_asset_source() {
   ASSET_PATH=""
   ASSET_ORIGIN=""
   case "$name" in
-    entrypoint.sh | init-firewall.sh | git-askpass.sh | Dockerfile.claude | validate-build-input.sh | install-apt-sources.sh | check-boundary-files.sh | ipv6-firewall.py | firewall-refresh.py | codex-mcp-audit.py | claude-project-audit.py | codex-launcher.sh | compose.ipv6.yml | compose.plugins-alias.yml | compose.shared-home.yml | compose.shared-host.yml | compose.agents.yml | compose.codex-plugins.yml | compose.home-mount.yml | compose.home-mount-ro.yml | compose.codex-preflight.yml)
+    entrypoint.sh | init-firewall.sh | git-askpass.sh | Dockerfile.claude | validate-build-input.sh | install-apt-sources.sh | check-boundary-files.sh | ipv6-firewall.py | firewall-refresh.py | codex-mcp-audit.py | claude-project-audit.py | codex-launcher.sh | compose.ipv6.yml | compose.plugins-alias.yml | compose.shared-home.yml | compose.shared-host.yml | compose.agents.yml | compose.codex-plugins.yml | compose.home-mount.yml | compose.home-mount-ro.yml | compose.codex-preflight.yml | compose.image-pin.yml)
       ASSET_PATH="$RUN_DIR/$name"
       ASSET_ORIGIN="fixed"
       ;;
@@ -2827,6 +2878,7 @@ ASSET_HASH_TARGETS=(
   compose.home-mount.yml
   compose.home-mount-ro.yml
   compose.codex-preflight.yml
+  compose.image-pin.yml
   git-askpass.sh
   Dockerfile.claude
   validate-build-input.sh
@@ -3619,6 +3671,11 @@ if [[ "$AGENT" == codex ]]; then
   check_codex_approval
   CC_CODEX_START_MODE=run
   export CC_CODEX_START_MODE
+fi
+
+# --bypass（#278）: ビルドの後・検査用コンテナと本起動の前に、label を確かめたイメージの ID へ固定する。
+if [[ $BYPASS -eq 1 ]]; then
+  pin_claude_bypass_image
 fi
 
 if [[ $CLAUDE_PROJECT_GATE -eq 1 ]]; then

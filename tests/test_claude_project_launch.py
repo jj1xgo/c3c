@@ -239,6 +239,37 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         self.assertEqual(self.main_runs()[0]['env']['CC_CLAUDE_PERMISSION_MODE'], 'auto')
         self.assertIn('CC_CLAUDE_PERMISSION_MODE', result.stderr)  # 許可リスト外の key の警告
 
+    def test_bypass_pins_preflight_and_main_run_to_same_image_id(self):
+        # #278: 検査用コンテナと本起動の両方を、label を確かめたイメージの ID で起動し、ゲートの label もその ID で読む。
+        self.approve_claude()
+        self.state['image_id'] = '12' * 32
+        result = self.run_launcher('--agent', 'claude', '--bypass', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for call in (self.preflight_calls()[0], self.main_runs()[0]):
+            self.assertTrue(any(a.endswith('compose.image-pin.yml') for a in call['args']), call['args'])
+            self.assertEqual(call['env']['C3C_IMAGE_REF'], '12' * 32)
+        gate = [c['args'] for c in self.calls
+                if c['args'][:2] == ['image', 'inspect'] and 'io.c3c.claude-project-audit-protocol' in ' '.join(c['args'])]
+        self.assertEqual(len(gate), 1, gate)
+        self.assertEqual(gate[0][-1], '12' * 32)
+
+    def test_bypass_pin_failure_starts_no_container(self):
+        self.approve_claude()
+        self.state['pinned_label'] = ''
+        result = self.run_launcher('--agent', 'claude', '--bypass', str(self.proj))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.preflight_calls(), [])
+        self.assertEqual(self.main_runs(), [])
+
+    def test_env_file_cannot_set_image_ref(self):
+        self.approve_claude()
+        (self.conf / 'env').write_text('C3C_IMAGE_REF=evil\n')
+        result = self.launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('C3C_IMAGE_REF', result.stderr)
+        self.assertEqual(self.main_runs()[0]['env']['C3C_IMAGE_REF'], '')
+        self.assertFalse(any(a.endswith('compose.image-pin.yml') for a in self.main_runs()[0]['args']))
+
     def test_record_write_failure_keeps_old_record_and_cleans_temp(self):
         record = self.approve_claude(HASH_B)
         real_mv = shutil.which('mv')

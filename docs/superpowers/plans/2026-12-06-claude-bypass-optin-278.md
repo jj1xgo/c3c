@@ -165,6 +165,29 @@ worktree の `./c3c` で、テスト用の小さなプロジェクト（scratchp
 - [ ] **Step 3: PR**: push は jj1xgo に確かめてから行う。PR の本文の末尾に `— <実効モデル名> (c3c)` の署名と attribution を書き、`Closes #278`。Claude と Codex のレビューの全文を PR コメントに、判定と未対応の Minor を PR 本文に書く。
 - [ ] **Step 4: 記録と引き継ぎ**: vault の台帳 `knowledge/モデル別の実績-本運用-2026-12.md` に、計画と実装完了時のレビューの所要・見落とし・巡数・枠の残量を事実だけ書く。PR 後の二重レビューは、作成に関わっていない対話セッションに handover で渡す。マージ後に MINOR のタグを提案する（`release-tag` skill）。
 
+
+### Task 6: `--bypass` の起動を、label を確かめたイメージの ID に固定する（PR 前レビューの Codex の Important、2026-12-06 追記）
+
+Codex の PR 前レビュー（e608c26）の Important: label の検査はイメージの名前に対して行い、検査用コンテナと本起動は名前で起動し直すので、その間に同じプロジェクトを古い checkout の c3c で作り直すと、古い entrypoint で起動して黙って auto になる。jj1xgo が「この PR で直す」を選んだ（2026-12-06）。直した後は、PR 前の二重レビュー（Claude と Codex）を修正の差分でやり直し、Task 4 の実機の確かめのうち argv と label を取り直す。
+
+**Files:**
+- 先に読む: `docs/development-invariants.md` の固定 Compose override の項（39 行付近）と `check_claude_permission_mode_support()` の項
+- Create: `compose.image-pin.yml`（`services.claude-auth-workspace.image: ${C3C_IMAGE_REF:?...}` だけ）
+- Modify: `c3c`（`C3C_IMAGE_REF`・`RUN_IMAGE_PIN_ARGS` の無条件の初期化、新しい関数 `pin_claude_bypass_image()`、dispatch で Codex の分岐の後・project 設定ゲートの前に `BYPASS=1` なら呼ぶ、`run_claude_project_preflight()` と `run_main_compose()` の run に `"${RUN_IMAGE_PIN_ARGS[@]}"` を足す、`resolve_asset_source()` と `ASSET_HASH_TARGETS` に新しいファイル）
+- Modify: `lint.sh`（`compose.image-pin.yml` を重ねた config で image が `C3C_IMAGE_REF` になることの検査）、`test-build.sh`（runner へ写す 2 か所の一覧）、`tests/test_container_paths.py`・`tests/test_c3c_config.py`（固定アセットの一覧）
+- Modify: `docs/development-invariants.md`、`README.md`
+- Test: `tests/test_c3c_launch.py`、`tests/test_codex_launch.py`（fake podman）、`tests/test_claude_project_launch.py`
+
+**Interfaces:**
+- `pin_claude_bypass_image()`: 引数なし。`podman image inspect --format '{{.Id}} {{index .Labels "io.c3c.claude-permission-mode-support"}}' "$IMAGE_NAME"` の 1 回で ID と label を取り、ID が 64 桁の小文字の 16 進でなければ、label が `1` でなければ、inspect が失敗したら ERROR で exit 1。通れば `C3C_IMAGE_REF=<ID>` を `readonly`・export し、`RUN_IMAGE_PIN_ARGS=(-f "$RUN_DIR/compose.image-pin.yml")` にする。`COMPOSE_OVERRIDE_ARGS` には入れない（build も同じ配列を使うため）。`podman image exists` を呼ばない。
+- `C3C_IMAGE_REF` は launcher が冒頭で無条件に空にして export する（`.c3c/env` の許可リストに入れない）。
+
+- [ ] **Step 1: 失敗する試験を書く**: fake podman に `{{.Id}}` を含む format の分岐（`state['image_id']`〈既定は 64 桁の固定値〉と `state.get('pinned_label', state.get('permission_mode_support', '1'))` を空白でつないで出す。`pin_inspect_rc` があればその rc）を、label の分岐より前に足し、記録する env に `C3C_IMAGE_REF` を足す。試験: (a) `--bypass` で、検査用コンテナ（`.claude/settings.json` あり）と本起動の両方の run の引数に `compose.image-pin.yml` があり、env の `C3C_IMAGE_REF` が `state['image_id']` と同じ。build の引数には無い。(b) 名前の label は `1` のまま、ID と一緒に読んだ label が `''` なら rc 1 で本起動が無い。ID が不正な形（`abc`）、inspect が失敗したときも rc 1。(c) `-b --bypass` で、ID の inspect が build の後にあり、本起動に `C3C_IMAGE_REF` が渡る。(d) `--bypass` なしでは、シェルの環境に `C3C_IMAGE_REF=evil` を入れても run の引数に `compose.image-pin.yml` が無く、env の `C3C_IMAGE_REF` は空。(e) `--bypass` の `podman image exists` の回数は 3 のまま。
+- [ ] **Step 2: 失敗を確かめる**（Task 2 Step 2 と同じコマンドと `./lint.sh`）。
+- [ ] **Step 3: 実装する**（Interfaces のとおり。ERROR の文面: inspect の失敗は `ERROR: イメージ $IMAGE_NAME を inspect できないため、起動するイメージを固定できません。起動を中止します。`、label の不一致は `ERROR: 起動するイメージ（ID ${id:0:12}）は --bypass に対応していません（label $CLAUDE_PERMISSION_MODE_LABEL=${v:-なし}）。-b で再ビルドしてください（#278）。起動を中止します。`、ID の形の誤りは `ERROR: イメージ $IMAGE_NAME の ID を読めません（'$id'）。起動を中止します。`）。不変条件の固定 override の項に `compose.image-pin.yml` は `COMPOSE_OVERRIDE_ARGS` に入れず `--bypass` の run の 2 か所だけに渡すことを、`check_claude_permission_mode_support()` の項に ID への固定を書く。README の `--bypass` の行と「変更後の確認」にも書く。
+- [ ] **Step 4: 通ることを確かめる**: Task 2 Step 4 のコマンドに `test_c3c_config.py`・`test_container_paths.py`・`test_claude_project_entrypoint.py` を足して全 PASS、`./test-build.sh --launcher-only` PASS、`./lint.sh` OK。commit（`fix: --bypass の起動を label を確かめたイメージの ID に固定する（#278）`）。
+- [ ] **Step 5: 実機で取り直す**: `-b --bypass` と `-b` なしの `--bypass` の argv（bypassPermissions）、`--bypass` なしの argv（auto）、`podman inspect <container> --format '{{.Image}}'` が固定した ID と同じこと。Task 4 Step 1 の「旧イメージで `--bypass` なしの起動がドリフトの WARNING を出す」は単独で取っていないので、取れなければ `not run` と書く。
+
 ---
 
 ## 承認の直後にすること（計画者）
@@ -198,3 +221,4 @@ worktree の `./c3c` で、テスト用の小さなプロジェクト（scratchp
 区分: 境界（起動引数の不変条件・セキュリティモデルの説明と、launcher の env の受け方を変える。bypass で消える確認があるため）
 推奨実装: Opus（グローバル指示の Opus を推す条件の「セキュリティ境界を含む」に当たる。c3c の既定の Sonnet にしない理由はこれ。Codex にしない理由は、c3c の Claude Code 面で計画したことと、Task 4 の実機の確かめで jj1xgo と対話しながら進めるため）
 実装: Opus（jj1xgo 指定、推奨どおり）
+- Task 6 の追記: PR 前レビューの Codex の Important（検査と起動のイメージのずれ）を、jj1xgo が「この PR で直す」と判断（2026-12-06）。計画レビューはせず、修正の差分の PR 前の二重レビューのやり直しで確かめる（Claude Opus 5.5 の判断）

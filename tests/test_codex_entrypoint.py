@@ -576,6 +576,16 @@ class ComposeContractTests(EntrypointCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('claude --permission-mode auto', self.records)
 
+    def test_explicit_bypass_reaches_entrypoint_as_bypass_permissions(self):
+        # #278: launcher が export した bypass が compose の解決で auto に化けず、bypassPermissions の argv まで届く。
+        values = self.resolved({'CC_CLAUDE_PERMISSION_MODE': 'bypass'})
+        self.assertEqual(values['CC_CLAUDE_PERMISSION_MODE'], 'bypass', values)
+        result = self.run_entrypoint(values['CC_AGENT'], values['CC_CODEX_START_MODE'], values['CC_CODEX_READ_ONLY'],
+                                     claude_mode=values['CC_CLAUDE_START_MODE'],
+                                     permission_mode=values['CC_CLAUDE_PERMISSION_MODE'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('claude --permission-mode bypassPermissions', self.records)
+
     def test_explicit_empty_or_unknown_values_are_not_defaulted_and_are_rejected(self):
         cases = {
             'empty agent': ({'CC_AGENT': ''}, 'CC_AGENT', ''),

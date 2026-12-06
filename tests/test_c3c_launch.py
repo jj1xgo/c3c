@@ -1371,6 +1371,7 @@ class ClaudeBypassTests(LaunchCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.state['permission_mode_support'] = ''
         result = self.run_c3c('--check', '--bypass', str(self.proj))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('結果: FAIL', result.stdout)
         self.assertIn('io.c3c.claude-permission-mode-support', result.stdout + result.stderr)
         self.state['permission_mode_support'] = '1'

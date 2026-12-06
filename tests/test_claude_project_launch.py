@@ -253,6 +253,17 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         self.assertEqual(len(gate), 1, gate)
         self.assertEqual(gate[0][-1], '12' * 32)
 
+    def test_bypass_gate_label_error_names_pinned_id(self):
+        # 固定した ID で読んだ protocol の label が合わないとき、ERROR は名前でなく固定した ID を示す。
+        self.approve_claude()
+        self.state['image_id'] = '56' * 32
+        self.state['claude_label'] = ''
+        result = self.run_launcher('--agent', 'claude', '--bypass', str(self.proj))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        errors = [line for line in result.stderr.splitlines() if line.startswith('ERROR:')]
+        self.assertTrue(any('ID ' + '56' * 6 in line for line in errors), errors)
+        self.assertEqual(self.main_runs(), [])
+
     def test_bypass_pin_failure_starts_no_container(self):
         self.approve_claude()
         self.state['pinned_label'] = ''

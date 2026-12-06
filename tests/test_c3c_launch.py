@@ -1445,6 +1445,8 @@ class ClaudeBypassTests(LaunchCase):
             ('63 digits', {'image_id': 'a' * 63}, 'ID と label を読めません'),
             ('extra line', {'pin_output': good + 'x\n'}, 'ID と label を読めません'),
             ('extra field', {'pin_output': 'ab' * 32 + '|1|3|1|1\n'}, 'ID と label を読めません'),
+            ('blank lines after', {'pin_output': good + '\n'}, 'ID と label を読めません'),
+            ('no final newline', {'pin_output': good[:-1]}, 'ID と label を読めません'),
             ('inspect fails', {'pin_inspect_rc': 125}, '起動するイメージを固定できません'),
         )
         for label, state, message in cases:

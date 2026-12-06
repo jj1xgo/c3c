@@ -1241,6 +1241,8 @@ check_claude_managed_settings() {
 # check_image_layout() がイメージの存在（rc 0）・配置・managed settings を確かめた後にだけ呼ぶので、podman image
 # exists は呼び直さない。--bypass でなければ何もしない（旧イメージでも auto の起動は今どおり）。対応前の entrypoint は
 # CC_CLAUDE_PERMISSION_MODE を読まずに auto で起動するので、明示した --bypass が黙って無視されないよう止める。
+# 通常起動では、これは名前で読む早期の検査（ビルドの前に旧イメージを止めて -b を案内する）。起動するイメージを
+# 守るのは、ビルドの後に ID と一緒に label を読み直す pin_claude_bypass_image()。どちらも消さない。
 check_claude_permission_mode_support() {
   [[ $BYPASS -eq 1 ]] || return 0
   local v
@@ -1267,11 +1269,17 @@ pin_claude_bypass_image() {
     echo "ERROR: 起動するイメージを固定する Compose override がありません: $pin_file。起動を中止します" >&2
     exit 1
   fi
-  if ! out=$(podman image inspect --format "{{.Id}}|{{index .Labels \"$CLAUDE_PERMISSION_MODE_LABEL\"}}|{{index .Labels \"$IMAGE_LAYOUT_LABEL\"}}|{{index .Labels \"$CLAUDE_MANAGED_SETTINGS_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null); then
+  # 番兵 x で末尾の改行を残し、改行 1 つで終わるちょうど 1 行だけを受ける（$(...) は末尾の改行をすべて落とすため）。
+  if ! out=$(podman image inspect --format "{{.Id}}|{{index .Labels \"$CLAUDE_PERMISSION_MODE_LABEL\"}}|{{index .Labels \"$IMAGE_LAYOUT_LABEL\"}}|{{index .Labels \"$CLAUDE_MANAGED_SETTINGS_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null && printf x); then
     echo "ERROR: イメージ $IMAGE_NAME を inspect できないため、起動するイメージを固定できません。起動を中止します。" >&2
     exit 1
   fi
-  # $(...) は末尾の改行を落とすので、残った改行は 2 行目以降があることを示す。
+  out=${out%x}
+  if [[ "$out" != *$'\n' ]]; then
+    echo "ERROR: イメージ $IMAGE_NAME の ID と label を読めません（'$out'）。起動を中止します。" >&2
+    exit 1
+  fi
+  out=${out%$'\n'}
   if [[ "$out" == *$'\n'* ]]; then
     echo "ERROR: イメージ $IMAGE_NAME の ID と label を読めません（'$out'）。起動を中止します。" >&2
     exit 1
@@ -1557,13 +1565,14 @@ claude_project_gate_needed() {
 }
 
 guard_claude_project_image_support() {
-  local label
+  local label img_desc="$IMAGE_NAME"
+  [[ -n "$C3C_IMAGE_REF" ]] && img_desc="$IMAGE_NAME（固定した ID ${C3C_IMAGE_REF:0:12}）"
   # --bypass（#278）では、pin_claude_bypass_image() が固定した ID で読む（名前は検査の後に別のイメージを指しうる）。
   if ! label=$(podman image inspect --format "{{index .Labels \"$CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL\"}}" "${C3C_IMAGE_REF:-$IMAGE_NAME}" 2>/dev/null); then
-    guard_fail "ERROR: イメージ $IMAGE_NAME を inspect できないため、Claude の project 設定ゲートへの対応を確認できません。起動を中止します。" || return 1
+    guard_fail "ERROR: イメージ $img_desc を inspect できないため、Claude の project 設定ゲートへの対応を確認できません。起動を中止します。" || return 1
   fi
   if [[ "$label" != "$CLAUDE_PROJECT_AUDIT_PROTOCOL_VERSION" ]]; then
-    guard_fail "ERROR: イメージ $IMAGE_NAME は Claude の project 設定ゲート（protocol $CLAUDE_PROJECT_AUDIT_PROTOCOL_VERSION）に対応していません（label $CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL=${label:-なし}）。このプロジェクトには .claude か .mcp.json があるため、-b で再ビルドしてください。起動を中止します。" || return 1
+    guard_fail "ERROR: イメージ $img_desc は Claude の project 設定ゲート（protocol $CLAUDE_PROJECT_AUDIT_PROTOCOL_VERSION）に対応していません（label $CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL=${label:-なし}）。このプロジェクトには .claude か .mcp.json があるため、-b で再ビルドしてください。起動を中止します。" || return 1
   fi
   [[ ${CHECK_MODE:-0} -eq 1 ]] && echo "[OK]   Claude project 設定ゲート protocol: $CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL=$label"
   return 0

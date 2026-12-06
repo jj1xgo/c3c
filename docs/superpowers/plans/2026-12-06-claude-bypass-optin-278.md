@@ -261,12 +261,12 @@ Codex の PR 前レビュー（e608c26）の Important: label の検査はイメ
 
 - Task 6 の追記: PR 前レビューの Codex の Important（検査と起動のイメージのずれ）を、jj1xgo が「この PR で直す」と判断（2026-12-06）。jj1xgo が Task 6 の計画レビューを挟むと判断（2026-12-06。当初は Claude Opus 5.5 が省くと判断していたのを、チャットで確かめて改めた）
 - Task 6 の Self-Review: 記録の行が記録節の外（末尾）にあったのを移した。ほかは指摘なし
-- Task 6 の版: `plan-task6-round1.md` `/tmp/claude-1000/s/718919565144/scratchpad/plan6/plan-task6-round1.md`
-- Task 6 の Claude（claude-opus-5-5、session `5cf58648-cc3e-4586-9417-5358ddc31d30`、所要 315 秒）: 修正後に渡せる。生の出力 `/tmp/claude-1000/s/718919565144/scratchpad/plan6/claude.md`
+- Task 6 の版: `plan-task6-round1.md` `<一時パス>`
+- Task 6 の Claude（claude-opus-5-5、session `5cf58648-cc3e-4586-9417-5358ddc31d30`、所要 315 秒）: 修正後に渡せる。生の出力 `<一時パス>`
   - I1 実機の確認が固定の効果を区別できない → 採用（Step 5 (b) に作り直しの競合の再現、INFO で固定した ID を出す）
   - I2 レビュー・PR をやり直す Step とスキルの指定が無い → 採用（Step 6）
   - M1 Step 2 の Expected → 採用 / M2 lint の `:?` の検査 → 採用 / M3 README と c3c のコメント → 採用 / M4 readonly の不変条件との関係 → 採用 / M5 境界の値と注入の試験 → 採用 / M6 名前で読む label → 採用（固定の inspect で配置と managed settings の label も読み、ゲートの label は固定した ID で読む） / M7 ID が消えたとき → 採用（前提の実測に記録） / M8 attribution → 採用
-- Task 6 の Codex（gpt-6.2-sol、所要 177 秒）: 修正後に渡せる。生の出力 `/tmp/claude-1000/s/718919565144/scratchpad/plan6/codex.md`
+- Task 6 の Codex（gpt-6.2-sol、所要 177 秒）: 修正後に渡せる。生の出力 `<一時パス>`
   - I1 ID が消えると run が暗黙のビルドを試みる → 一部採用。ビルドを試みることは実機で確認したが、podman が 64 桁の 16 進のタグを手順の前に拒み（rc 125、0 秒）、run も `image not known` で止まるので、黙って起動はしない。直し方の `build: !reset null` は podman-compose 1.6.0 の run が `TypeError` で落ちるので採らず、前提の実測に書いた
   - I2 ゲートの label を名前で読む → 採用（`${C3C_IMAGE_REF:-$IMAGE_NAME}`）
   - I3 試験の終了判定と fake の応答 → 採用（Step 4 は `set -e`、fake は format の label だけを返す、赤の試験名）
@@ -274,10 +274,10 @@ Codex の PR 前レビュー（e608c26）の Important: label の検査はイメ
   - I5 レビューと PR へ戻る手順 → 採用（Step 6）
   - M1 出力の形 → 採用 / M2 固定を使わない経路の期待 → 採用
   - 受け取りでは、計画者が superpowers:receiving-code-review を呼んだ（Claude と Codex の初回と確認限定巡の結果のそれぞれで）
-- 確認限定巡 1（Task 6）: Claude（I1・I2、所要 15 秒）→ どちらも直った、実装に渡せる。生の出力 `/tmp/claude-1000/s/718919565144/scratchpad/plan6/claude-confirm1.md`
-- 確認限定巡 1（Task 6）: Codex（I1〜I5、所要 39 秒）→ I1〜I3 は直った。I4 は一部（本起動の `.Image` と、固定した ID を消したときに止まることの実機の手順が無い）→ Step 5 (b2)・(b3) を足した。I5 は一部（計画レビューの受け取りに receiving-code-review の指定が無い）→ 計画の Step には足さない。計画レビューの受け取りは計画者の工程で実装の Step ではなく、計画者は受け取りのたびに呼んでいる（上の行）。生の出力 `/tmp/claude-1000/s/718919565144/scratchpad/plan6/codex-confirm1.md`
-- 確認限定巡 2（Task 6）: Codex（I4・I5 の残り、所要 37 秒）→ I5 と I4 の (b2) は直った。I4 の (b3) は、(b) の承認で `[y/N]` が出なくなる → (b3) の初めに設定を書き換えて未承認に戻す手順を足した。生の出力 `/tmp/claude-1000/s/718919565144/scratchpad/plan6/codex-confirm2.md`
-- 確認限定巡 3（Task 6）: Codex（I4 の残り、所要 25 秒）→ 直った、実装に渡せる。生の出力 `/tmp/claude-1000/s/718919565144/scratchpad/plan6/codex-confirm3.md`
+- 確認限定巡 1（Task 6）: Claude（I1・I2、所要 15 秒）→ どちらも直った、実装に渡せる。生の出力 `<一時パス>`
+- 確認限定巡 1（Task 6）: Codex（I1〜I5、所要 39 秒）→ I1〜I3 は直った。I4 は一部（本起動の `.Image` と、固定した ID を消したときに止まることの実機の手順が無い）→ Step 5 (b2)・(b3) を足した。I5 は一部（計画レビューの受け取りに receiving-code-review の指定が無い）→ 計画の Step には足さない。計画レビューの受け取りは計画者の工程で実装の Step ではなく、計画者は受け取りのたびに呼んでいる（上の行）。生の出力 `<一時パス>`
+- 確認限定巡 2（Task 6）: Codex（I4・I5 の残り、所要 37 秒）→ I5 と I4 の (b2) は直った。I4 の (b3) は、(b) の承認で `[y/N]` が出なくなる → (b3) の初めに設定を書き換えて未承認に戻す手順を足した。生の出力 `<一時パス>`
+- 確認限定巡 3（Task 6）: Codex（I4 の残り、所要 25 秒）→ 直った、実装に渡せる。生の出力 `<一時パス>`
 
 ---
 

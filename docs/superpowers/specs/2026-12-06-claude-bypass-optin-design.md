@@ -2,7 +2,7 @@
 
 ## 目的と理由
 
-利用側のプロジェクト（findsummits）で、Claude Code の auto mode が分類器の確認でよく止まる。コンテナの中なら bypass mode（`--permission-mode bypassPermissions`）で動かしたい。公式の permission-modes 文書も、bypass の用途を「Isolated containers and VMs only」としている。
+利用側のプロジェクトで、Claude Code の auto mode が分類器の確認でよく止まる。コンテナの中なら bypass mode（`--permission-mode bypassPermissions`）で動かしたい。公式の permission-modes 文書も、bypass の用途を「Isolated containers and VMs only」としている。
 
 今の c3c は `entrypoint.sh` で `exec claude --permission-mode auto` に固定していて、選べない。bypass は起動のときにしか有効にできない。起動フラグは `permissions.defaultMode` より優先されるので、コンテナの中の設定でも切り替えられない。
 

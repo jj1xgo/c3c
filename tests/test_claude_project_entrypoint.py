@@ -94,6 +94,14 @@ class PreflightTests(ClaudeProjectEntrypointCase):
         self.assertFalse(self.launched())
         self.assertNotIn('MCP サーバーの起動を許可', result.stderr)
 
+    def test_preflight_with_bypass_emits_only_the_protocol(self):
+        # #278: --bypass の検査用コンテナでも、snapshot だけを出して Claude Code を起動しない。
+        self.put('.claude/settings.json', HOOKS)
+        result = self.run_entrypoint('claude', claude_mode='preflight', permission_mode='bypass')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['count'], 1)
+        self.assertFalse(self.launched())
+
     def test_preflight_block_is_nonzero_with_empty_stdout(self):
         self.put('.claude/settings.json', {'enabledPlugins': {'x@y': True}})
         result = self.run_entrypoint('claude', claude_mode='preflight')

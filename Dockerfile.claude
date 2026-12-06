@@ -541,6 +541,9 @@ LABEL io.c3c.image-layout="3"
 # コンテナの中の /cd を止める managed settings（#243、上の claude-managed-settings の RUN）の版。launcher の
 # check_claude_managed_settings() は、Claude 経路でこの label が対応値（1）のイメージでだけ起動する。
 LABEL io.c3c.claude-managed-settings="1"
+# --bypass（#278）に対応したイメージの版。launcher の check_claude_permission_mode_support() は、--bypass のときだけ
+# この label が対応値（1）のイメージで起動する（対応前の entrypoint は CC_CLAUDE_PERMISSION_MODE を読まない）。
+LABEL io.c3c.claude-permission-mode-support="1"
 # Claude 経路の project 設定ゲートの protocol（#163）。launcher は、.claude か .mcp.json を持つ repo では
 # この label が対応 protocol（1）と一致するイメージでだけ検査用コンテナと本起動を行う。
 LABEL io.c3c.claude-project-audit-protocol="1"

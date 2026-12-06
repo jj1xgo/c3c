@@ -28,7 +28,7 @@ HASH_B = 'b' * 64
 
 # 実 Podman の代わり。状態ファイルで image の有無・label・preflight の応答を切り替え、全呼び出しを記録する。
 PODMAN = '''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, re, sys, time
 state_path = %r
 root = os.path.dirname(state_path)
 with open(state_path) as handle:
@@ -44,7 +44,7 @@ record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY',
                                                   'CODEX_MCP_APPROVAL_FILE', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'C3C_CODEX_PLUGINS_SOURCE', 'CC_CLAUDE_START_MODE',
-                                                  'CLAUDE_PROJECT_APPROVAL_FILE')},
+                                                  'CLAUDE_PROJECT_APPROVAL_FILE', 'CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF')},
           'plugins_mountpoint': os.path.isdir(os.path.join(os.environ.get('CODEX_DIR') or '/nonexistent',
                                                            'plugins', 'cache'))}
 with open(os.path.join(root, 'calls'), 'a') as out:
@@ -61,10 +61,31 @@ elif head == 'image inspect':
     if not state.get('image_exists'):
         sys.exit(125)
     fmt = args[args.index('--format') + 1] if '--format' in args else ''
-    if 'io.c3c.image-layout' in fmt:
+    if '{{.Id}}' in fmt:
+        # #278: --bypass の起動を固定する inspect。format の {{...}} を 1 つずつ値に置き換えて出すので、
+        # 実装が format から label を落とすと、その値も出ない。
+        if state.get('pin_inspect_rc'):
+            sys.exit(state['pin_inspect_rc'])
+        if 'pin_output' in state:
+            sys.stdout.write(state['pin_output'])
+            sys.exit(0)
+        def pin_value(token):
+            if token == '.Id':
+                return state.get('image_id', 'ab' * 32)
+            if 'io.c3c.claude-permission-mode-support' in token:
+                return state.get('pinned_label', state.get('permission_mode_support', '1'))
+            if 'io.c3c.image-layout' in token:
+                return state.get('pinned_layout', state.get('layout', '3'))
+            if 'io.c3c.claude-managed-settings' in token:
+                return state.get('pinned_managed', state.get('managed', '1'))
+            return ''
+        print(re.sub(r'[{][{](.*?)[}][}]', lambda m: pin_value(m.group(1).strip()), fmt))
+    elif 'io.c3c.image-layout' in fmt:
         print(state.get('layout', '3'))
     elif 'io.c3c.claude-managed-settings' in fmt:
         print(state.get('managed', '1'))
+    elif 'io.c3c.claude-permission-mode-support' in fmt:
+        print(state.get('permission_mode_support', '1'))
     elif 'io.c3c.claude-project-audit-protocol' in fmt:
         print(state.get('claude_label', ''))
     elif 'io.c3c.codex-audit-protocol' in fmt:
@@ -429,6 +450,9 @@ class PreflightTests(LaunchCase):
         idx = [i for i, a in enumerate(pre['args']) if a == '-f']
         self.assertTrue(pre['args'][idx[0] + 1].endswith('compose.yml'))
         self.assertTrue(any(pre['args'][i + 1].endswith(PREFLIGHT_OVERRIDE) for i in idx[1:]))
+        # #278: 起動するイメージの ID への固定は Claude の --bypass だけ。Codex の検査用コンテナと本起動には付けない。
+        for call in (pre, run):
+            self.assertFalse(any(x.endswith('compose.image-pin.yml') for x in call['args']), call['args'])
 
     def test_read_only_flag_reaches_preflight_and_run(self):
         self.approve()

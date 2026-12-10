@@ -273,13 +273,16 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         self.assertEqual(self.main_runs(), [])
 
     def test_env_file_cannot_set_image_ref(self):
+        # #281: --bypass でない起動も、検査用コンテナと本起動をビルドの後に読んだ ID に固定する。.c3c/env の値は使わない。
         self.approve_claude()
+        self.state['image_id'] = '78' * 32
         (self.conf / 'env').write_text('C3C_IMAGE_REF=evil\n')
         result = self.launch()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('C3C_IMAGE_REF', result.stderr)
-        self.assertEqual(self.main_runs()[0]['env']['C3C_IMAGE_REF'], '')
-        self.assertFalse(any(a.endswith('compose.image-pin.yml') for a in self.main_runs()[0]['args']))
+        for call in (self.preflight_calls()[0], self.main_runs()[0]):
+            self.assertEqual(call['env']['C3C_IMAGE_REF'], '78' * 32)
+            self.assertEqual(sum(a.endswith('compose.image-pin.yml') for a in call['args']), 1, call['args'])
 
     def test_record_write_failure_keeps_old_record_and_cleans_temp(self):
         record = self.approve_claude(HASH_B)

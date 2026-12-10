@@ -360,8 +360,8 @@ elif command -v podman >/dev/null 2>&1; then
   else
     status=1
   fi
-  # --bypass の起動の固定（#278）: compose.image-pin.yml を重ねた config の image が C3C_IMAGE_REF の値になり、
-  # 検査用の override（tty: false）と重ねても image が残ること。
+  # 本起動の固定（#278 で --bypass に入れ、#281 ですべての本起動に広げた。pin_run_image()）: compose.image-pin.yml を
+  # 重ねた config の image が C3C_IMAGE_REF の値になり、検査用の override（tty: false）と重ねても image が残ること。
   lint_pin_id=$(printf '0%.0s' {1..64})
   for pin_stack in "compose.image-pin.yml" "compose.image-pin.yml compose.codex-preflight.yml"; do
     pin_files=()

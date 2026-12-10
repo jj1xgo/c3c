@@ -26,7 +26,7 @@ READ_ONLY_SET=0
 # CC_CLAUDE_PERMISSION_MODE では選べない（ここで無条件に 0 にし、finalize_agent() で readonly にする）。
 BYPASS=0
 BYPASS_SET=0
-# --bypass の起動を固定するイメージの ID と、その -f 引数列（#278。pin_claude_bypass_image() だけが入れる）。
+# 本起動を固定するイメージの ID と、その -f 引数列（#278・#281。pin_run_image() だけが入れる）。
 # シェル環境の同名の値を使わないよう、ここで無条件に空にする（.c3c/env の許可リストにも入れない）。
 C3C_IMAGE_REF=""
 export C3C_IMAGE_REF
@@ -71,7 +71,7 @@ CHECK_HAS_WARN=0
 # dispatch の build と run の両方へ同じ配列を渡す（片方だけだと -b の build と直後の
 # run で構成が食い違う）。--check は check_one_project() の冒頭でプロジェクトごとに
 # リセットする。任意の podman 引数は受け付けない。起動するイメージを ID に固定する compose.image-pin.yml（#278）は
-# この配列に入れない（build にも渡ってしまうため）。RUN_IMAGE_PIN_ARGS で --bypass の run にだけ渡す。
+# この配列に入れない（build にも渡ってしまうため）。RUN_IMAGE_PIN_ARGS で Claude の検査用コンテナと本起動の run にだけ渡す。
 COMPOSE_OVERRIDE_ARGS=()
 
 # fail-closed 終端の共通化。通常起動: 従来と同一（stderr へ全行出力し exit 1）。
@@ -1242,7 +1242,7 @@ check_claude_managed_settings() {
 # exists は呼び直さない。--bypass でなければ何もしない（旧イメージでも auto の起動は今どおり）。対応前の entrypoint は
 # CC_CLAUDE_PERMISSION_MODE を読まずに auto で起動するので、明示した --bypass が黙って無視されないよう止める。
 # 通常起動では、これは名前で読む早期の検査（ビルドの前に旧イメージを止めて -b を案内する）。起動するイメージを
-# 守るのは、ビルドの後に ID と一緒に label を読み直す pin_claude_bypass_image()。どちらも消さない。
+# 守るのは、ビルドの後に ID と一緒に label を読み直す pin_run_image()。どちらも消さない。
 check_claude_permission_mode_support() {
   [[ $BYPASS -eq 1 ]] || return 0
   local v
@@ -1256,15 +1256,35 @@ check_claude_permission_mode_support() {
   return 0
 }
 
-# --bypass（#278）の起動を、label を確かめたイメージの ID に固定する。check_claude_permission_mode_support() は名前で
-# 読むので、その後に同じプロジェクトを古い c3c で作り直すと、名前で起動し直す検査用コンテナと本起動が古い entrypoint
-# （CC_CLAUDE_PERMISSION_MODE を読まない）で動き、黙って auto になる。ビルドの後・最初の run の前に 1 回だけ inspect し、
-# ID と、--bypass・配置・managed settings の label を同じ出力から読んで照合する。通れば compose.image-pin.yml で
-# 検査用コンテナと本起動の両方をその ID で起動する。ID のイメージが後で消えたときは、podman-compose が試みる
-# build -t <ID> を podman が拒み（64 桁の 16 進はタグにできない）、run も image not known で止まる（2026-12-06 実測）。
-pin_claude_bypass_image() {
+# 起動するイメージを、ビルドの後に読んだ ID に固定する（#278 で --bypass に入れ、#281 ですべての本起動に広げた）。
+# 名前は、検査や起動の身元情報の後に別のイメージを指しうる（同じプロジェクトを別の c3c -b で作り直すなど）。ビルドの後・
+# 最初の run の前に 1 回だけ inspect し、通れば compose.image-pin.yml で Claude の検査用コンテナと本起動（Claude・Codex）を
+# その ID で起動する（Codex の検査用コンテナは、これより前に名前で起動する）。ID のイメージが後で消えたときは、
+# podman-compose が試みる build -t <ID> を podman が拒み（64 桁の 16 進はタグにできない）、run も image not known で
+# 止まる（2026-12-06 実測）。
+# --bypass でない起動は ID だけを読み、読めなければ WARNING を出して今までどおり名前で起動する（C3C_IMAGE_REF は空）。
+# --bypass では、check_claude_permission_mode_support() が名前で読んだ後に古い c3c で作り直されると、古い entrypoint
+# （CC_CLAUDE_PERMISSION_MODE を読まない）で黙って auto になるので、ID と、--bypass・配置・managed settings の label を
+# 同じ出力から読んで照合し、読めないか外れたら止める。
+pin_run_image() {
   local out id v_mode v_layout v_managed extra
   local pin_file="$RUN_DIR/compose.image-pin.yml"
+  if [[ $BYPASS -ne 1 ]]; then
+    # 番兵 x で末尾の改行を残し、改行 1 つで終わるちょうど 1 行だけを受ける（$(...) は末尾の改行をすべて落とすため。
+    # 2 行以上なら id に改行が残り、下の形の検査で外れる）。
+    id=""
+    if [[ -f "$pin_file" ]] && out=$(podman image inspect --format '{{.Id}}' "$IMAGE_NAME" 2>/dev/null && printf x); then
+      out=${out%x}
+      [[ "$out" == *$'\n' ]] && id=${out%$'\n'}
+    fi
+    if [[ ! "$id" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "WARNING: イメージ $IMAGE_NAME の ID を読めないため、起動するイメージを ID に固定せず、名前で起動します（起動の身元情報のイメージ ID は null）。" >&2
+      readonly C3C_IMAGE_REF
+      return 0
+    fi
+    apply_run_image_pin "$id" "$pin_file"
+    return 0
+  fi
   if [[ ! -f "$pin_file" ]]; then
     echo "ERROR: 起動するイメージを固定する Compose override がありません: $pin_file。起動を中止します" >&2
     exit 1
@@ -1299,11 +1319,16 @@ pin_claude_bypass_image() {
       exit 1
     fi
   done
-  C3C_IMAGE_REF="$id"
+  apply_run_image_pin "$id" "$pin_file"
+}
+
+# pin_run_image() の固定を入れる。$1 は形を確かめた 64 桁の ID、$2 は compose.image-pin.yml のパス。
+apply_run_image_pin() {
+  C3C_IMAGE_REF="$1"
   readonly C3C_IMAGE_REF
   export C3C_IMAGE_REF
-  RUN_IMAGE_PIN_ARGS=(-f "$pin_file")
-  echo "INFO: 起動するイメージを ID $id に固定します。" >&2
+  RUN_IMAGE_PIN_ARGS=(-f "$2")
+  echo "INFO: 起動するイメージを ID $1 に固定します。" >&2
 }
 
 # 承認記録の正本の形。launcher が書き、コンテナ内の codex-mcp-audit.py verify が :ro で読む。
@@ -1567,7 +1592,7 @@ claude_project_gate_needed() {
 guard_claude_project_image_support() {
   local label img_desc="$IMAGE_NAME"
   [[ -n "$C3C_IMAGE_REF" ]] && img_desc="$IMAGE_NAME（固定した ID ${C3C_IMAGE_REF:0:12}）"
-  # --bypass（#278）では、pin_claude_bypass_image() が固定した ID で読む（名前は検査の後に別のイメージを指しうる）。
+  # 固定できた起動（#278・#281）では、pin_run_image() が固定した ID で読む（名前は検査の後に別のイメージを指しうる）。
   if ! label=$(podman image inspect --format "{{index .Labels \"$CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL\"}}" "${C3C_IMAGE_REF:-$IMAGE_NAME}" 2>/dev/null); then
     guard_fail "ERROR: イメージ $img_desc を inspect できないため、Claude の project 設定ゲートへの対応を確認できません。起動を中止します。" || return 1
   fi
@@ -3682,10 +3707,9 @@ if [[ "$AGENT" == codex ]]; then
   export CC_CODEX_START_MODE
 fi
 
-# --bypass（#278）: ビルドの後・検査用コンテナと本起動の前に、label を確かめたイメージの ID へ固定する。
-if [[ $BYPASS -eq 1 ]]; then
-  pin_claude_bypass_image
-fi
+# ビルドの後・Claude の検査用コンテナと本起動の前に、起動するイメージを ID へ固定する（#278・#281）。Codex の検査用
+# コンテナ（上）は固定の前に名前で起動する。--bypass は label も確かめ、読めなければ止める。それ以外は名前で起動を続ける。
+pin_run_image
 
 if [[ $CLAUDE_PROJECT_GATE -eq 1 ]]; then
   if ! command -v python3 >/dev/null 2>&1; then

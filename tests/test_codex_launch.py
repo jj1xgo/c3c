@@ -388,7 +388,11 @@ class ImageLabelTests(LaunchCase):
                 self.assertEqual(len(self.compose_calls('build')), expect_builds)
                 self.assertEqual(len(self.preflight_calls()), 1)
                 self.assertEqual(len(self.main_runs()), 1)
-                order = [('build' if 'build' in c['args'] else 'inspect' if c['args'][:2] == ['image', 'inspect']
+                # #281: 本起動を固定する ID の inspect（{{.Id}}）は label の照合でなく、Codex の検査用コンテナの後に
+                # 走るので、label の inspect と分けて数える。
+                order = [('build' if 'build' in c['args']
+                          else 'pin' if c['args'][:2] == ['image', 'inspect'] and '{{.Id}}' in c['args']
+                          else 'inspect' if c['args'][:2] == ['image', 'inspect']
                           else 'run' if 'run' in c['args'] else 'other') for c in self.calls]
                 self.assertLess(max(i for i, o in enumerate(order) if o == 'inspect'),
                                 min(i for i, o in enumerate(order) if o == 'run'))
@@ -450,9 +454,11 @@ class PreflightTests(LaunchCase):
         idx = [i for i, a in enumerate(pre['args']) if a == '-f']
         self.assertTrue(pre['args'][idx[0] + 1].endswith('compose.yml'))
         self.assertTrue(any(pre['args'][i + 1].endswith(PREFLIGHT_OVERRIDE) for i in idx[1:]))
-        # #278: 起動するイメージの ID への固定は Claude の --bypass だけ。Codex の検査用コンテナと本起動には付けない。
-        for call in (pre, run):
-            self.assertFalse(any(x.endswith('compose.image-pin.yml') for x in call['args']), call['args'])
+        # #281: 本起動はビルドの後に読んだイメージの ID に固定する。Codex の検査用コンテナは固定の前に走るので名前で起動する。
+        self.assertFalse(any(x.endswith('compose.image-pin.yml') for x in pre['args']), pre['args'])
+        self.assertEqual(pre['env']['C3C_IMAGE_REF'], '')
+        self.assertEqual(sum(x.endswith('compose.image-pin.yml') for x in run['args']), 1, run['args'])
+        self.assertEqual(run['env']['C3C_IMAGE_REF'], 'ab' * 32)
 
     def test_read_only_flag_reaches_preflight_and_run(self):
         self.approve()

@@ -24,6 +24,8 @@ import termios
 import time
 import unittest
 
+from test_codex_launch import EMPTY_C3C_FINGERPRINT, IDENTITY_KEYS, reference_fingerprint
+
 REPO = Path(__file__).resolve().parents[1]
 SUPPORTED = '0.156.0'
 PREFLIGHT_OVERRIDE = 'compose.codex-preflight.yml'
@@ -35,7 +37,7 @@ IMAGE_EXISTS_CALLS_CLAUDE_LAUNCH = 3
 # 実 Podman の代わり。状態ファイルで image の有無・label・preflight の応答・本 run と build の終了コードを
 # 切り替え、全呼び出しを記録する（旧 suite の fake に run_rc / build_rc を足したもの）。
 PODMAN = '''#!/usr/bin/env python3
-import json, os, re, sys, time
+import json, os, re, signal, sys, time
 state_path = %r
 root = os.path.dirname(state_path)
 with open(state_path) as handle:
@@ -51,7 +53,16 @@ record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY', 'CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF',
                                                   'CODEX_MCP_APPROVAL_FILE', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
-                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE')}}
+                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE')}}
+# #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
+is_preflight = any(a.endswith('compose.codex-preflight.yml') for a in args)
+if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
+    identity_path = os.environ['C3C_LAUNCH_IDENTITY_FILE']
+    record['identity'] = {'exists': os.path.isfile(identity_path)}
+    if record['identity']['exists']:
+        record['identity']['mode'] = oct(os.stat(identity_path).st_mode & 0o777)
+        with open(identity_path, 'rb') as handle:
+            record['identity']['content'] = handle.read().decode('utf-8', 'replace')
 with open(os.path.join(root, 'calls'), 'a') as out:
     out.write(json.dumps(record) + '\\n')
 def save():
@@ -68,6 +79,18 @@ def rewrite_launcher():
         cut = data.index(b'\\n', data.index(b'\\n') + 1) + 1
         handle.seek(0)
         handle.write(data[:cut] + b'# rewritten while running\\n' * 20 + data[cut:])
+def change_during_preflight():
+    # #281: 検査用コンテナの間に .c3c が変わる場面。modify は 1 行足し、restore は別の中身を書いてから元に戻す。
+    if state.get('modify_on_preflight'):
+        with open(state['modify_on_preflight'], 'a') as handle:
+            handle.write('# changed during launch\\n')
+    if state.get('restore_on_preflight'):
+        with open(state['restore_on_preflight'], 'rb') as handle:
+            original = handle.read()
+        with open(state['restore_on_preflight'], 'wb') as handle:
+            handle.write(b'# changed during launch\\n')
+        with open(state['restore_on_preflight'], 'wb') as handle:
+            handle.write(original)
 head = ' '.join(args[:2])
 if head == 'images --all':
     print('[]')
@@ -136,6 +159,7 @@ elif args[:1] == ['compose']:
         state['permission_mode_support'] = state.get('build_permission_mode_support', '1')
         save()
     elif verb == 'run' and any(a.endswith('compose.codex-preflight.yml') for a in args):
+        change_during_preflight()
         spec = state.get('preflight', {})
         sys.stdout.write(spec.get('stdout', ''))
         sys.stdout.flush()
@@ -144,6 +168,9 @@ elif args[:1] == ['compose']:
         sys.exit(spec.get('rc', 0))
     elif verb == 'run':
         rewrite_launcher()
+        if state.get('signal_parent'):
+            # #281: 本起動の間に launcher（親の bash）が信号を受けた場面。
+            os.kill(os.getppid(), getattr(signal, 'SIG' + state['signal_parent']))
         sys.exit(state.get('run_rc', 0))
 elif args[:1] in (['rmi'], ['network'], ['image']):
     pass
@@ -1543,6 +1570,393 @@ class RunImagePinTests(LaunchCase):
         result = self.run_c3c('claude', '--bypass', str(self.proj), env_extra={'C3C_IMAGE_REF': 'evil'})
         self.assert_single_run(result, 'claude')
         self.assertEqual(self.main_runs()[0]['env']['C3C_IMAGE_REF'], '34' * 32)
+
+
+
+# #281: compose*.yml の rw の bind の source に使う変数（c3c の RW_MOUNT_SOURCE_KEYS と一致させる）。
+RW_MOUNT_SOURCE_KEYS = {'CLAUDE_CONFIG_DIR', 'CONTEXT', 'EXTRA_MOUNT', 'SHARED_MOUNT', 'CODEX_DIR', 'C3C_HOME_MOUNT_SOURCE'}
+
+
+def compose_rw_bind_sources(text):
+    """compose の volumes の中の、:ro の付かない短い書式の bind と、read_only: true の無い長い書式の bind の
+    source から、${ の直後の変数名（無ければ source そのもの）を集める。"""
+    found = set()
+    lines = text.splitlines()
+    volumes_indent = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        indent = len(line) - len(line.lstrip(' '))
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            i += 1
+            continue
+        if volumes_indent is not None and indent <= volumes_indent:
+            volumes_indent = None
+        if stripped == 'volumes:':
+            volumes_indent = indent
+            i += 1
+            continue
+        if volumes_indent is None:
+            i += 1
+            continue
+        if stripped.startswith('- type:'):
+            fields = {}
+            j = i + 1
+            while j < len(lines):
+                inner = lines[j]
+                inner_indent = len(inner) - len(inner.lstrip(' '))
+                if inner.strip() and (inner_indent <= indent or inner.strip().startswith('- ')):
+                    break
+                if ':' in inner:
+                    key, _, value = inner.strip().partition(':')
+                    fields[key.strip()] = value.strip()
+                j += 1
+            if stripped == '- type: bind' and fields.get('read_only') != 'true':
+                source = fields.get('source', '')
+                match = re.match(r'\$\{(\w+)', source)
+                found.add(match.group(1) if match else source)
+            i = j
+            continue
+        match = re.match(r'- ((?:\$\{[^}]*\})?[^:\s]*):(.+)$', stripped)
+        if match and not re.search(r':ro$', match.group(2)):
+            name = re.match(r'\$\{(\w+)', match.group(1))
+            found.add(name.group(1) if name else match.group(1))
+        i += 1
+    return found
+
+
+class LaunchIdentityTests(LaunchCase):
+    """#281: 本起動のたびに起動の身元情報（イメージ ID・プロジェクト名・.c3c の指紋）を作り、本起動にだけ渡して後で消す。
+    置き場がその起動の rw のマウントから届くときは渡さない。渡すかどうかで起動は止めない。"""
+
+    def identity_dir(self, path=None):
+        return self.state_dir / 'launch-identity' / self.project_name(path)
+
+    def launch_files(self, path=None):
+        directory = self.identity_dir(path)
+        return sorted(p.name for p in directory.glob('launch.*')) if directory.is_dir() else []
+
+    def reset_conf(self, *, codex=False):
+        shutil.rmtree(self.conf, ignore_errors=True)
+        self.conf.mkdir()
+        (self.conf / 'packages.txt').write_text('htop\n')
+        if codex:
+            (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\n')
+            (self.conf / 'codex-version.txt').write_text(SUPPORTED + '\n')
+            (self.conf / 'node-version.txt').write_text('22\n')
+
+    def main_identity(self, result):
+        """本起動に渡った身元情報のパスと、記録した中身を返す。"""
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (run,) = self.main_runs()
+        path = run['env']['C3C_LAUNCH_IDENTITY_FILE']
+        self.assertTrue(path, result.stderr)
+        self.assertTrue(run.get('identity', {}).get('exists'), run)
+        return run, path, json.loads(run['identity']['content'])
+
+    def assert_withheld(self, result, key=None):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (run,) = self.main_runs()
+        self.assertFalse(run['env']['C3C_LAUNCH_IDENTITY_FILE'], run['env'])
+        lines = [line for line in result.stderr.splitlines() if line.startswith('INFO: 起動の身元情報を渡しません（')]
+        self.assertEqual(len(lines), 1, result.stderr)
+        if key:
+            self.assertIn(key, lines[0])
+        self.assertEqual(self.launch_files(), [])
+
+    def fake_command(self, name, script):
+        fake_bin = self.root / ('fake-' + name)
+        fake_bin.mkdir(exist_ok=True)
+        (fake_bin / name).write_text(script)
+        (fake_bin / name).chmod(0o755)
+        return str(fake_bin) + ':' + self.env['PATH']
+
+    def fake_mktemp(self, action):
+        """テンプレートに /launch-identity/ を含むときだけ、本物の mktemp でファイルを作ってから action を行う mktemp。"""
+        real = shutil.which('mktemp')
+        return self.fake_command('mktemp', '#!/bin/sh\n'
+                                 'case "$*" in */launch-identity/*) ;; *) exec ' + real + ' "$@" ;; esac\n'
+                                 'f=$(' + real + ' "$@") || exit 1\n' + action + '\n')
+
+    def test_main_run_gets_launch_identity(self):
+        cases = (('claude', ('claude',)), ('claude -b', ('claude', '-b')), ('codex', ('codex',)))
+        for label, args in cases:
+            with self.subTest(case=label):
+                self.reset_conf(codex=label == 'codex')
+                if label == 'codex':
+                    self.approve_codex()
+                self.state['image_id'] = 'cd' * 32
+                rc, reference = reference_fingerprint(self.conf, self.env)
+                self.assertEqual(rc, 0)
+                result = self.run_c3c(*args, str(self.proj))
+                run, path, doc = self.main_identity(result)
+                content = run['identity']['content']
+                self.assertTrue(content.endswith('}\n'), content)
+                self.assertEqual(content.count('\n'), 1, content)
+                self.assertEqual(list(doc), IDENTITY_KEYS)
+                self.assertEqual(doc['version'], 1)
+                self.assertEqual(doc['image_id'], 'cd' * 32)
+                project = run['args'][run['args'].index('-p') + 1]
+                self.assertEqual(doc['project_name'], project)
+                self.assertEqual(doc['project_config_sha256'], reference)
+                self.assertEqual(run['identity']['mode'], '0o600')
+                self.assertTrue(path.startswith(str(self.state_dir / 'launch-identity' / project / 'launch.')), path)
+                self.assertFalse(os.path.lexists(path))
+                self.assertIn('INFO: 起動の身元情報を /etc/c3c/launch-identity.json に読み取り専用で渡します', result.stderr)
+
+    def test_identity_image_id_null_when_not_pinned(self):
+        self.state['pin_inspect_rc'] = 125
+        result = self.run_c3c('claude', str(self.proj))
+        run, path, doc = self.main_identity(result)
+        self.assertIsNone(doc['image_id'])
+        self.assertEqual(doc['project_name'], self.project_name())
+        self.assertRegex(doc['project_config_sha256'], r'^[0-9a-f]{64}$')
+
+    def test_identity_fingerprint_matches_reference_with_symlinks(self):
+        outside = self.root / 'outside'
+        (outside / 'dir').mkdir(parents=True)
+        (outside / 'file.txt').write_text('outside\n')
+        (outside / 'dir' / 'inner.txt').write_text('inner\n')
+        self.reset_conf()
+        (self.conf / 'fp-file-link').symlink_to(outside / 'file.txt')
+        (self.conf / 'fp-dir-link').symlink_to(outside / 'dir')
+        (self.conf / 'fp-nested' / 'deeper').mkdir(parents=True)
+        (self.conf / 'fp-nested' / 'deeper' / 'leaf.txt').write_text('leaf\n')
+        (self.conf / 'fp-empty').write_text('')
+        rc, reference = reference_fingerprint(self.conf, self.env)
+        self.assertEqual(rc, 0)
+        self.assertRegex(reference, r'^[0-9a-f]{64}$')
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertEqual(self.main_identity(result)[2]['project_config_sha256'], reference)
+        shutil.rmtree(self.conf)
+        self.conf.mkdir()
+        self.assertEqual(reference_fingerprint(self.conf, self.env), (0, EMPTY_C3C_FINGERPRINT))
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertEqual(self.main_identity(result)[2]['project_config_sha256'], EMPTY_C3C_FINGERPRINT)
+
+    def test_identity_fingerprint_null_cases(self):
+        cases = ['missing', 'broken symlink']
+        if os.geteuid() != 0:
+            cases.append('unreadable file')
+        for label in cases:
+            with self.subTest(case=label):
+                self.reset_conf()
+                if label == 'missing':
+                    shutil.rmtree(self.conf)
+                elif label == 'broken symlink':
+                    (self.conf / 'fp-broken').symlink_to(self.root / 'nonexistent')
+                else:
+                    (self.conf / 'fp-unreadable').write_text('secret\n')
+                    (self.conf / 'fp-unreadable').chmod(0)
+                self.assertNotEqual(reference_fingerprint(self.conf, self.env)[0], 0)
+                result = self.run_c3c('claude', str(self.proj))
+                run, path, doc = self.main_identity(result)
+                self.assertIsNone(doc['project_config_sha256'])
+                self.assertEqual(doc['project_name'], self.project_name())
+
+    def test_identity_fingerprint_null_when_a_scan_fails(self):
+        real = shutil.which('readlink')
+        path = self.fake_command('readlink', '#!/bin/sh\n'
+                                 'case "$(pwd -P)" in */.c3c) exit 1 ;; esac\n'
+                                 'exec ' + real + ' "$@"\n')
+        (self.root / 'outside.txt').write_text('outside\n')
+        (self.conf / 'fp-link').symlink_to(self.root / 'outside.txt')
+        rc, reference = reference_fingerprint(self.conf, dict(self.env, PATH=path))
+        self.assertEqual(rc, 0)  # 参照のコマンドは symlink の一覧の段の失敗を隠す
+        self.assertRegex(reference, r'^[0-9a-f]{64}$')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+        self.assertIsNone(self.main_identity(result)[2]['project_config_sha256'])
+
+    def test_identity_withheld_when_reachable_from_rw_mount(self):
+        local = self.home / '.local'
+        extra = self.root / 'extra'
+
+        def reset():
+            if local.is_symlink():
+                local.unlink()
+            elif local.exists():
+                shutil.rmtree(local)
+            claude = self.home / '.claude'
+            if claude.is_symlink():
+                claude.unlink()
+                claude.mkdir()
+            shutil.rmtree(extra, ignore_errors=True)
+            shutil.rmtree(self.proj / 'local', ignore_errors=True)
+            shutil.rmtree(self.root / 'elsewhere', ignore_errors=True)
+            (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\n')
+
+        def extra_is_state():
+            (local / 'state').mkdir(parents=True)
+            (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nEXTRA_MOUNT={local / "state"}\n')
+            return 'claude'
+
+        def shared_is_local():
+            local.mkdir()
+            (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nSHARED_MOUNT={local}\n')
+            return 'claude'
+
+        def codex_dir_is_state():
+            (local / 'state').mkdir(parents=True, mode=0o700)
+            local.chmod(0o700)
+            (local / 'state').chmod(0o700)
+            (self.conf / 'env').write_text(f'CODEX_DIR={local / "state"}\n')
+            self.approve_codex()
+            return 'codex'
+
+        def local_points_into_project():
+            (self.proj / 'local').mkdir()
+            local.symlink_to(self.proj / 'local')
+            return 'claude'
+
+        def symlink_step_inside_extra():
+            # 置き場の実体は rw の外にあるが、途中の段（symlink）が EXTRA_MOUNT の中にある。
+            (self.root / 'elsewhere').mkdir()
+            extra.mkdir()
+            (extra / 'link').symlink_to(self.root / 'elsewhere')
+            local.symlink_to(extra / 'link')
+            (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nEXTRA_MOUNT={extra}\n')
+            return 'claude'
+
+        def claude_dir_points_at_state():
+            (local / 'state').mkdir(parents=True)
+            shutil.rmtree(self.home / '.claude')
+            (self.home / '.claude').symlink_to(local / 'state')
+            return 'claude'
+
+        cases = (
+            ('EXTRA_MOUNT', extra_is_state),
+            ('SHARED_MOUNT', shared_is_local),
+            ('CODEX_DIR', codex_dir_is_state),
+            ('CONTEXT', local_points_into_project),
+            ('EXTRA_MOUNT', symlink_step_inside_extra),
+            ('CLAUDE_CONFIG_DIR', claude_dir_points_at_state),
+        )
+        for key, setup in cases:
+            with self.subTest(case=setup.__name__):
+                reset()
+                agent = setup()
+                result = self.run_c3c(agent, str(self.proj))
+                self.assert_withheld(result, key)
+
+    def test_identity_withheld_when_rw_source_is_bind_alias(self):
+        local = self.home / '.local'
+        alias = self.root / 'alias'
+        local.mkdir()
+        alias.mkdir()
+        if shutil.which('unshare') is None:
+            self.skipTest('unshare がありません')
+        probe = subprocess.run(['unshare', '--user', '--map-root-user', '--mount', 'sh', '-c', 'mount --bind "$1" "$2"',
+                                'sh', str(local), str(alias)], capture_output=True, text=True)
+        if probe.returncode != 0:
+            self.skipTest('unshare --user --mount か mount --bind を使えません: ' + probe.stderr.strip())
+        (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nEXTRA_MOUNT={alias}\n')
+        prefix = ('unshare', '--user', '--map-root-user', '--mount', 'bash', '-c',
+                  'mount --bind "$1" "$2" && shift 2 && exec bash "$@"', 'sh', str(local), str(alias))
+        result = self.run_entry(self.c3c, 'claude', str(self.proj), command_prefix=prefix)
+        self.assert_withheld(result, 'EXTRA_MOUNT')
+
+    def test_identity_path_cannot_be_injected(self):
+        (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nC3C_LAUNCH_IDENTITY_FILE=/evil\n')
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertIn('キー C3C_LAUNCH_IDENTITY_FILE は c3c が解釈しないため無視します', result.stderr)
+        run, path, doc = self.main_identity(result)
+        self.assertTrue(path.startswith(str(self.identity_dir()) + '/launch.'), path)
+        (self.home / '.local/state').mkdir(parents=True, exist_ok=True)
+        (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nEXTRA_MOUNT={self.home / ".local/state"}\n')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'C3C_LAUNCH_IDENTITY_FILE': '/evil'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (run,) = self.main_runs()
+        self.assertEqual(run['env']['C3C_LAUNCH_IDENTITY_FILE'], '')
+
+    def test_identity_leaves_other_launch_files(self):
+        directory = self.identity_dir()
+        directory.mkdir(parents=True)
+        (directory / 'launch.other').write_text('x')
+        result = self.run_c3c('claude', str(self.proj))
+        run, path, doc = self.main_identity(result)
+        self.assertNotEqual(path, str(directory / 'launch.other'))
+        self.assertEqual((directory / 'launch.other').read_text(), 'x')
+        self.assertEqual(self.launch_files(), ['launch.other'])
+
+    def test_identity_removed_after_failed_run(self):
+        self.state['run_rc'] = 3
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertEqual(result.returncode, 3, result.stderr)
+        (run,) = self.main_runs()
+        self.assertTrue(run['identity']['exists'], run)
+        self.assertFalse(os.path.lexists(run['env']['C3C_LAUNCH_IDENTITY_FILE']))
+        self.assertEqual(self.launch_files(), [])
+
+    def test_identity_removed_when_launcher_gets_signal(self):
+        for sig in ('INT', 'TERM', 'HUP'):
+            with self.subTest(signal=sig):
+                self.state['signal_parent'] = sig
+                result = self.run_c3c('claude', str(self.proj))
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                (run,) = self.main_runs()
+                self.assertTrue(run['identity']['exists'], run)
+                self.assertFalse(os.path.lexists(run['env']['C3C_LAUNCH_IDENTITY_FILE']))
+                self.assertEqual(self.launch_files(), [])
+
+    def test_identity_removed_when_creation_fails_midway(self):
+        path = self.fake_mktemp('exit 1')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+        self.assert_withheld(result)
+
+    def test_identity_removed_when_signal_arrives_before_publish(self):
+        for sig in ('TERM', 'INT', 'HUP'):
+            with self.subTest(signal=sig):
+                path = self.fake_mktemp('pid=${f##*/launch.}; pid=${pid%%.*}\n'
+                                        'kill -s ' + sig + ' "$pid"\nsleep 0.5\nprintf \'%s\\n\' "$f"')
+                result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.main_runs(), [])
+                time.sleep(1)
+                self.assertTrue(self.identity_dir().is_dir())
+                self.assertEqual(self.launch_files(), [])
+
+    def test_identity_removed_when_write_fails(self):
+        if os.geteuid() == 0:
+            self.skipTest('root は mode 400 のファイルにも書ける')
+        path = self.fake_mktemp('chmod 400 "$f"\nprintf \'%s\\n\' "$f"')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+        self.assert_withheld(result)
+
+    def test_identity_withheld_when_dir_cannot_be_made(self):
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / 'launch-identity').write_text('')
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (run,) = self.main_runs()
+        self.assertFalse(run['env']['C3C_LAUNCH_IDENTITY_FILE'], run['env'])
+        self.assertIn('INFO: 起動の身元情報を渡しません（', result.stderr)
+
+    def test_rw_mount_sources_are_all_checked(self):
+        found = set()
+        for path in sorted(REPO.glob('compose*.yml')):
+            found |= compose_rw_bind_sources(path.read_text())
+        self.assertEqual(found, RW_MOUNT_SOURCE_KEYS)
+        match = re.search(r'^RW_MOUNT_SOURCE_KEYS=\(([^)]*)\)', (REPO / 'c3c').read_text(), re.M)
+        self.assertIsNotNone(match, 'c3c に RW_MOUNT_SOURCE_KEYS がありません')
+        self.assertEqual(set(match.group(1).split()), RW_MOUNT_SOURCE_KEYS)
+
+    def test_check_writes_no_identity(self):
+        result = self.run_c3c('--check', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.state_dir / 'launch-identity').exists())
+
+    def test_clean_removes_launch_identity_dir(self):
+        mine = self.identity_dir()
+        mine.mkdir(parents=True)
+        (mine / 'launch.1.x').write_text('x')
+        other = self.state_dir / 'launch-identity' / 'other-0123abcd'
+        other.mkdir()
+        (other / 'launch.1.x').write_text('y')
+        result = self.run_c3c('--clean', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(mine.exists())
+        self.assertEqual((other / 'launch.1.x').read_text(), 'y')
 
 
 DIGEST = '0123456789abcdef' * 4

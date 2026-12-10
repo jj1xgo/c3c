@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -44,14 +45,36 @@ record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY',
                                                   'CODEX_MCP_APPROVAL_FILE', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'C3C_CODEX_PLUGINS_SOURCE', 'CC_CLAUDE_START_MODE',
-                                                  'CLAUDE_PROJECT_APPROVAL_FILE', 'CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF')},
+                                                  'CLAUDE_PROJECT_APPROVAL_FILE', 'CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF',
+                                                  'C3C_LAUNCH_IDENTITY_FILE')},
           'plugins_mountpoint': os.path.isdir(os.path.join(os.environ.get('CODEX_DIR') or '/nonexistent',
                                                            'plugins', 'cache'))}
+# #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
+is_preflight = any(a.endswith('compose.codex-preflight.yml') for a in args)
+if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
+    identity_path = os.environ['C3C_LAUNCH_IDENTITY_FILE']
+    record['identity'] = {'exists': os.path.isfile(identity_path)}
+    if record['identity']['exists']:
+        record['identity']['mode'] = oct(os.stat(identity_path).st_mode & 0o777)
+        with open(identity_path, 'rb') as handle:
+            record['identity']['content'] = handle.read().decode('utf-8', 'replace')
 with open(os.path.join(root, 'calls'), 'a') as out:
     out.write(json.dumps(record) + '\\n')
 def save():
     with open(state_path, 'w') as handle:
         json.dump(state, handle)
+def change_during_preflight():
+    # #281: 検査用コンテナの間に .c3c が変わる場面。modify は 1 行足し、restore は別の中身を書いてから元に戻す。
+    if state.get('modify_on_preflight'):
+        with open(state['modify_on_preflight'], 'a') as handle:
+            handle.write('# changed during launch\\n')
+    if state.get('restore_on_preflight'):
+        with open(state['restore_on_preflight'], 'rb') as handle:
+            original = handle.read()
+        with open(state['restore_on_preflight'], 'wb') as handle:
+            handle.write(b'# changed during launch\\n')
+        with open(state['restore_on_preflight'], 'wb') as handle:
+            handle.write(original)
 head = ' '.join(args[:2])
 if head == 'images --all':
     print('[]')
@@ -112,6 +135,7 @@ elif args[:1] == ['compose']:
         state['claude_label'] = state.get('build_claude_label', '1')
         save()
     elif verb == 'run' and any(a.endswith('compose.codex-preflight.yml') for a in args):
+        change_during_preflight()
         spec = state.get('claude_preflight' if os.environ.get('CC_AGENT') == 'claude' else 'preflight', {})
         sys.stdout.write(spec.get('stdout', ''))
         sys.stdout.flush()
@@ -151,6 +175,21 @@ def protocol(hash_value=HASH_A, count=None, servers=None, protocol_version=2, ex
            'count': len(servers) if count is None else count, 'servers': servers}
     doc.update(extra or {})
     return json.dumps(doc, ensure_ascii=False) + '\n'
+
+
+# #281: 起動の身元情報の .c3c の指紋の参照のコマンド（README「起動の身元情報」と同じもの。$1 は .c3c のパス）。
+# 期待値は c3c の実装を使わず、このコマンドで出す。
+REFERENCE_FINGERPRINT = r'''cd "$1" && [ -z "$(find -L . -type l)" ] && { find . -type l -print0 | LC_ALL=C sort -z | xargs -0 -r -I{} sh -c 'printf "%s -> " "$1"; readlink -f -- "$1"' sh {}; find -L . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; } | sha256sum'''
+# 空の .c3c の指紋（計画者が参照のコマンドで出した値。sha256sum が空の入力に出す 1 行の sha256）。
+EMPTY_C3C_FINGERPRINT = 'abcfa6a9d4df344d1781bc2560b5e4cdcae08b39ed303063535e7e1e926a304a'
+IDENTITY_KEYS = ['version', 'image_id', 'project_name', 'project_config_sha256']
+
+
+def reference_fingerprint(conf_dir, env):
+    """参照のコマンドを試験と同じ環境（PATH）で実行し、(終了コード, 先頭の欄) を返す。"""
+    result = subprocess.run(['bash', '-o', 'pipefail', '-c', REFERENCE_FINGERPRINT, 'sh', str(conf_dir)],
+                            env=env, capture_output=True, text=True)
+    return result.returncode, result.stdout.split(' ', 1)[0]
 
 
 class LaunchCase(unittest.TestCase):
@@ -864,6 +903,60 @@ class HostPluginsTests(LaunchCase):
                                            env_extra={'EXTRA_MOUNT': '/' + str(self.home)})
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('WARNING: CODEX_HOST_PLUGINS の source', result.stdout + result.stderr)
+
+
+class LaunchIdentityPreflightTests(LaunchCase):
+    """#281: 起動の身元情報は本起動だけに渡し、起動の途中で .c3c が変わったら指紋を null にする。"""
+
+    def launch_codex(self):
+        self.approve()
+        return self.run_launcher('--agent', 'codex', str(self.proj))
+
+    def main_identity(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (run,) = self.main_runs()
+        self.assertTrue(run['env']['C3C_LAUNCH_IDENTITY_FILE'], result.stderr)
+        self.assertTrue(run['identity']['exists'], run)
+        return json.loads(run['identity']['content'])
+
+    def test_preflights_get_no_identity(self):
+        result = self.launch_codex()
+        self.main_identity(result)
+        (pre,) = self.preflight_calls()
+        self.assertFalse(pre['env']['C3C_LAUNCH_IDENTITY_FILE'], pre)
+        # ゲートありの Claude の検査用コンテナ（対象 0 件の protocol は記録なしで通る）。
+        (self.proj / '.claude').mkdir()
+        (self.proj / '.claude' / 'settings.json').write_text('{"hooks": {}}')
+        gate = json.dumps({'protocol_version': 1, 'hash': HASH_A, 'count': 0, 'lines': []}) + '\n'
+        self.state.update({'claude_label': '1', 'claude_preflight': {'stdout': gate}})
+        result = self.run_launcher('--agent', 'claude', str(self.proj))
+        self.main_identity(result)
+        (pre,) = self.preflight_calls()
+        self.assertEqual(pre['env']['CC_AGENT'], 'claude')
+        self.assertFalse(pre['env']['C3C_LAUNCH_IDENTITY_FILE'], pre)
+
+    def test_identity_fingerprint_null_when_c3c_changes_during_launch(self):
+        (self.conf / 'packages.txt').write_text('htop\n')
+        self.state['modify_on_preflight'] = str(self.conf / 'packages.txt')
+        result = self.launch_codex()
+        doc = self.main_identity(result)
+        self.assertIsNone(doc['project_config_sha256'])
+        self.assertEqual(doc['image_id'], 'ab' * 32)
+        self.assertIn('WARNING: .c3c が起動の途中で変わりました', result.stderr)
+
+    def test_identity_fingerprint_null_when_c3c_changed_and_restored(self):
+        # .c3c/env は Codex の起動に要る CODEX_DIR を残し、TZ=UTC の 1 行を足す。刻みを越えるため 0.1 秒待つ。
+        env_file = self.conf / 'env'
+        env_file.write_text(env_file.read_text() + 'TZ=UTC\n')
+        time.sleep(0.1)
+        before = reference_fingerprint(self.conf, self.env)
+        self.assertEqual(before[0], 0)
+        self.state['restore_on_preflight'] = str(env_file)
+        result = self.launch_codex()
+        self.assertEqual(reference_fingerprint(self.conf, self.env), before)
+        doc = self.main_identity(result)
+        self.assertIsNone(doc['project_config_sha256'])
+        self.assertIn('WARNING: .c3c が起動の途中で変わりました', result.stderr)
 
 
 if __name__ == '__main__':

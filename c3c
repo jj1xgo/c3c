@@ -435,8 +435,17 @@ clean_project() {
   echo "Claude project 設定の承認記録を削除します: $CLAUDE_PROJECT_APPROVAL_RECORD"
   rm -f "$CLAUDE_PROJECT_APPROVAL_RECORD" && echo "削除しました。" || echo "見つからないのでスキップします。"
   # 起動の身元情報（#281）は本起動の後に消すが、SIGKILL などで残ったものをこのプロジェクトの置き場ごと消す（他プロジェクトは残す）。
+  # launch-identity には launch_identity_enter() で symlink を辿らずに入り、その中の <PROJECT_NAME> を消す（symlink ならリンクだけ）。
   echo "起動の身元情報の置き場を削除します: $LAUNCH_IDENTITY_DIR"
-  rm -rf -- "$LAUNCH_IDENTITY_DIR" && echo "削除しました。" || echo "見つからないのでスキップします。"
+  local identity_rc=0
+  ( launch_identity_enter 0 launch-identity || exit $?
+    rm -rf -- "./$PROJECT_NAME" || exit 3 ) 2>/dev/null || identity_rc=$?
+  case $identity_rc in
+    0) echo "削除しました。" ;;
+    2) echo "見つからないのでスキップします。" ;;
+    3) echo "削除できないのでスキップします。" ;;
+    *) echo "置き場の途中（launch-identity）が symlink かディレクトリでないので、辿らずにスキップします。" ;;
+  esac
   if [[ -f "$CC_LEDGER_FILE" ]]; then
     echo "起動台帳から $WORKING_DIR を削除します: $CC_LEDGER_FILE"
     # 一時台帳は毎回別名・生成時から所有者のみ。旧版の固定 .tmp は再利用しない。
@@ -2662,14 +2671,16 @@ readonly -a RW_MOUNT_SOURCE_KEYS
 # 指紋は README の参照のコマンドと同じバイト列（symlink の「名前 -> 実体のパス」の一覧と、find -L で辿れるファイルの
 # sha256sum の一覧をつないだもの）の sha256。参照のコマンドは symlink の一覧の段の失敗を後の段の成功で隠すが、ここでは
 # 段ごとに終了コードを見る。$(...) が末尾の改行を落とさないよう番兵 x を付ける。
-# stamp は .c3c への道筋（project_config_chain() の一覧）と、.c3c の中のすべての項目の inode と ctime の一覧をつないだ
+# stamp は .c3c への道筋（project_config_chain() の一覧）と、.c3c の中で辿れる symlink（symlink にしたディレクトリの中のものを
+# 含む。find -L の -xtype l）ごとの、根から行き着く先までの道筋と、.c3c の中のすべての項目の inode と ctime の一覧をつないだ
 # ものの sha256。本起動の直前にもう一度取って比べ、起動の途中で書き換えて元に戻した変更も、.c3c やその途中の symlink を
-# 張り替えて元に戻した変更も見分ける（ctime は書き込み・chmod・名前の変更で進み、利用者が戻せない）。道筋は入る前と後で
-# 同じこと、入った先（cd -P の PWD）が道筋の行き着く先と同じことを確かめる。
+# 張り替えて元に戻した変更も、.c3c の中の symlink の先の途中の段（.c3c の外の symlink とディレクトリ）を張り替えて元に戻した
+# 変更も見分ける（ctime は書き込み・chmod・名前の変更で進み、利用者が戻せない）。道筋は入る前と後で同じこと、入った先
+# （cd -P の PWD）が道筋の行き着く先と同じことを確かめる。
 project_config_snapshot() {
   (
     set -o pipefail
-    local bad links files fp stamp chain
+    local bad links files fp stamp chain targets
     chain=$(project_config_chain "$WORKING_DIR" "$PROJECT_CONF_NEW_NAME") || exit 1
     CDPATH='' cd -P -- "$PROJECT_CONF_DIR" >/dev/null 2>&1 || exit 1
     [[ "$(project_config_chain "$WORKING_DIR" "$PROJECT_CONF_NEW_NAME")" == "$chain" ]] || exit 1
@@ -2681,7 +2692,10 @@ project_config_snapshot() {
       | xargs -0 -r -I{} sh -c 'printf "%s -> " "$1"; readlink -f -- "$1"' sh {} && printf x) || exit 1
     files=$(find -L . -type f -print0 2>/dev/null | LC_ALL=C sort -z | xargs -0 sha256sum 2>/dev/null && printf x) || exit 1
     fp=$(printf '%s%s' "${links%x}" "${files%x}" | sha256sum) || exit 1
-    stamp=$({ printf '%s\0' "$chain" && { find . -printf '%i %C@ %p\0' && find -L . -printf '%i %C@ %p\0'; } \
+    targets=$(find -L . -xtype l -print0 2>/dev/null | LC_ALL=C sort -z | while IFS= read -r -d '' item; do
+        printf '%q\n' "$item" && project_config_chain "$WORKING_DIR" "$PROJECT_CONF_NEW_NAME/${item#./}" || exit 1
+      done && printf x) || exit 1
+    stamp=$({ printf '%s\0' "$chain" "${targets%x}" && { find . -printf '%i %C@ %p\0' && find -L . -printf '%i %C@ %p\0'; } \
       | LC_ALL=C sort -z; } 2>/dev/null | sha256sum) || exit 1
     fp=${fp%% *}; stamp=${stamp%% *}
     [[ "$fp" =~ ^[0-9a-f]{64}$ && "$stamp" =~ ^[0-9a-f]{64}$ ]] || exit 1
@@ -2692,8 +2706,10 @@ project_config_snapshot() {
 # <WORKING_DIR>/<name>（.c3c）への道筋を、パスの先頭から 1 段ずつ辿って 1 行ずつ出す（名前は printf %q で 1 行にする）。
 # symlink は「l <inode> <ctime> <パス> <リンク先>」で、リンク先を残りの段の前に足して辿り続ける（40 段まで）。ディレクトリは
 # 「d <inode> <パス>」で、WORKING_DIR を辿り終えた後のディレクトリのうち、WORKING_DIR の実体とその祖先でないものだけ
-# ctime も付ける（プロジェクトとその上は、中の項目が増えるだけで ctime が進むため）。.. は辿った実体の親へ戻る。最後の行は
-# 「= <行き着いた実体のパス>」。辿れない（読めない、ディレクトリでも symlink でもない、段が多すぎる）ときは rc 1。
+# ctime も付ける（プロジェクトとその上は、中の項目が増えるだけで ctime が進むため）。.. は辿った実体の親へ戻る。最後の段に限り、
+# ディレクトリでも symlink でもない項目（.c3c の中の symlink の行き着く先のファイルなど）を「o <種類> <inode> <ctime> <パス>」で
+# 受け付ける。最後の行は「= <行き着いた実体のパス>」。辿れない（読めない、途中の段がディレクトリでも symlink でもない、段が
+# 多すぎる）ときは rc 1。
 project_config_chain() {
   local cur="" rest="$1" tail="$2" phase=1 wd="" comp next info y i c target hops=0
   [[ "$rest" == /* ]] || return 1
@@ -2727,7 +2743,10 @@ project_config_chain() {
           printf 'd %s %q\n' "$i" "$next"
         fi
         cur="$next" ;;
-      *) return 1 ;;
+      *)
+        [[ $phase -eq 2 && -z "$rest" ]] || return 1
+        printf 'o %s %s %s %q\n' "$y" "$i" "$c" "$next"
+        cur="$next" ;;
     esac
   done
   printf '= %q\n' "${cur:-/}"
@@ -2753,9 +2772,36 @@ launch_identity_rw_sources() {
   return 0
 }
 
+# 起動の身元情報の置き場へ、state ディレクトリ（CC_STATE_DIR。ここは symlink を辿ってよい）から 1 段ずつ入る。cwd を変えるので
+# subshell の中で呼ぶ。引数は、作るなら 1・作らないなら 0 と、入る段の名前（launch-identity、<PROJECT_NAME>）。各段は symlink を
+# 辿らずに読んだ（lstat）実体のディレクトリに限り、入った先（カーネルの cwd）がその device と inode と同じことを確かめる（bash の
+# cd -P の PWD は文字列で解決した名前で、chdir した先を表さないため。間に symlink へ差し替えられても辿った先で何もしない）。
+# 作るときは無い段を 700 で作り、入った後に chmod 700 する。入れたら rc 0。state ディレクトリか段が無いときは rc 2、それ以外（symlink、
+# ディレクトリでない、入れない、入った先が違う、chmod できない）は rc 1。
+launch_identity_enter() {
+  local create="$1" comp info
+  shift
+  CDPATH='' cd -P -- "$CC_STATE_DIR" 2>/dev/null || return 2
+  for comp in "$@"; do
+    if [[ "$create" == 1 ]]; then
+      mkdir -m 700 -- "./$comp" 2>/dev/null || true
+    fi
+    info=$(LC_ALL=C stat -c '%F %d:%i' -- "./$comp" 2>/dev/null) || return 2
+    [[ "$info" == "directory "* ]] || return 1
+    CDPATH='' cd -P -- "./$comp" 2>/dev/null || return 1
+    [[ "$(stat -c '%d:%i' . 2>/dev/null)" == "${info#directory }" ]] || return 1
+    if [[ "$create" == 1 ]]; then
+      chmod 700 . 2>/dev/null || return 1
+    fi
+  done
+  return 0
+}
+
 # 置き場（LAUNCH_IDENTITY_DIR）を渡してよいかを確かめる。よければ rc 0。渡さないときは理由を _li_reason に置いて rc 1
 # （呼び出し側が local で宣言する）。渡さないのは、置き場がその起動のコンテナの rw のマウントの source から届くとき、
-# 比べられないとき、パスにコロンか制御文字を含むとき（compose の volumes の書式を壊す）、プロジェクト名の形が違うとき。
+# 比べられないとき、パスにコロンか制御文字を含むとき（compose の volumes の書式を壊す）、プロジェクト名の形が違うとき、
+# 置き場の途中（launch-identity かプロジェクトのディレクトリ）が symlink のとき（辿らない。作る段の launch_identity_enter() も
+# 確かめるが、ここで先に理由を付けて止める）。
 # 「届く」の比べ方: パスは guard_home_mounts() と同じ（両端どうしの重なりと、source が置き場の途中の段を含むか）。
 # 加えて device と inode で、置き場の実体とその祖先のうち存在するものが、存在する source そのものか（ホストの bind mount の
 # 別名）を見る。rw の source の中の別のディレクトリが置き場の途中に bind mount で載る構成は見分けない（README の限界）。
@@ -2768,6 +2814,10 @@ launch_identity_check_dir() {
   fi
   if [[ ! "$PROJECT_NAME" =~ ^[a-z0-9_-]+-[0-9a-f]{8}$ ]]; then
     _li_reason="プロジェクト名の形が想定と違います"
+    return 1
+  fi
+  if [[ -L "$CC_STATE_DIR/launch-identity" || -L "$LAUNCH_IDENTITY_DIR" ]]; then
+    _li_reason="置き場の途中（launch-identity かプロジェクトのディレクトリ）が symlink です"
     return 1
   fi
   home_mount_forms "$LAUNCH_IDENTITY_DIR" || rc=$?
@@ -2841,7 +2891,7 @@ launch_identity_check_dir() {
 # 作ってから変数に入るまでの間に止まっても残さない）。
 # 1 行の書き込みは本体のシェルで行う（subshell で書くと、launcher が信号で止まって trap が消した後に作り直しうる）。
 prepare_launch_identity() {
-  local _li_reason="" snapshot fp="" image_json=null fp_json=null image_desc=なし fp_desc=なし file=""
+  local _li_reason="" snapshot fp="" image_json=null fp_json=null image_desc=なし fp_desc=なし file="" name="" rc=0
   # 端末を閉じると SIGHUP が続けて 2 回届き、bash の既定の処理では 2 回目で EXIT の trap を走らせずに死ぬ。
   # 信号の trap は、先頭で HUP・INT・TERM を無視にしてから exit する（後始末の rm も無視を受け継ぎ、2 回目で死なない）。
   # 無視にするのは trap の中だけで、bash は前面のコマンドが終わってから trap を走らせ、そのまま exit するので、
@@ -2866,9 +2916,21 @@ prepare_launch_identity() {
   if [[ "$C3C_IMAGE_REF" =~ ^[0-9a-f]{64}$ ]]; then image_json="\"$C3C_IMAGE_REF\""; image_desc="${C3C_IMAGE_REF:0:12}"; fi
   if [[ "$fp" =~ ^[0-9a-f]{64}$ ]]; then fp_json="\"$fp\""; fp_desc="${fp:0:12}"; fi
   LAUNCH_IDENTITY_CREATING=1
-  if ! ( umask 077 && mkdir -p -- "$LAUNCH_IDENTITY_DIR" && chmod 700 -- "${LAUNCH_IDENTITY_DIR%/*}" "$LAUNCH_IDENTITY_DIR" ) 2>/dev/null ||
-     ! file=$(umask 077 && mktemp "$LAUNCH_IDENTITY_DIR/launch.$$.XXXXXX" 2>/dev/null) ||
-     [[ "$file" != "$LAUNCH_IDENTITY_DIR"/launch.$$.* ]] ||
+  # 置き場は launch_identity_enter() で symlink を辿らずに作って入り、ファイルはその中に相対の名前で作る。
+  name=$(
+    umask 077
+    mkdir -p -- "$CC_STATE_DIR" 2>/dev/null
+    launch_identity_enter 1 launch-identity "$PROJECT_NAME" || exit 3
+    mktemp "launch.$$.XXXXXX" 2>/dev/null
+  ) || rc=$?
+  if [[ $rc -eq 3 ]]; then
+    LAUNCH_IDENTITY_CREATING=0  # 置き場に入れず、ファイルは作っていない（後始末は置き場に触れない）
+    echo "INFO: 起動の身元情報を渡しません（置き場を作れないか、置き場に入れません）。" >&2
+    readonly C3C_LAUNCH_IDENTITY_FILE
+    return 0
+  fi
+  file="$LAUNCH_IDENTITY_DIR/$name"
+  if [[ $rc -ne 0 || "$name" != launch.$$.* || "$name" == */* ]] ||
      ! { printf '{"version":1,"image_id":%s,"project_name":"%s","project_config_sha256":%s}\n' \
            "$image_json" "$PROJECT_NAME" "$fp_json" > "$file"; } 2>/dev/null; then
     echo "INFO: 起動の身元情報を渡しません（ファイルを作れません）。" >&2
@@ -2888,8 +2950,13 @@ prepare_launch_identity() {
 cleanup_launch_identity() {
   trap '' HUP INT TERM  # 普通に終わる途中に信号が来ても、rm が死なない（rm は無視を受け継ぐ）。終了コードも変えない
   [[ "$LAUNCH_IDENTITY_CREATING" == 1 ]] || return 0
-  if ! rm -f -- "$LAUNCH_IDENTITY_DIR"/launch."$$".* 2>/dev/null; then
-    echo "WARNING: 起動の身元情報のファイルを削除できません: $LAUNCH_IDENTITY_DIR/launch.$$.*" >&2
+  local rc=0
+  # 置き場には launch_identity_enter() で symlink を辿らずに入る（本起動の間に途中を symlink へ差し替えられても、リンク先の
+  # launch.<PID>.* を消さない）。置き場が無ければ何もしない。
+  ( launch_identity_enter 0 launch-identity "$PROJECT_NAME" || exit $?
+    rm -f -- ./launch."$$".* ) 2>/dev/null || rc=$?
+  if [[ $rc -ne 0 && $rc -ne 2 ]]; then
+    echo "WARNING: 起動の身元情報のファイルを削除できません: $LAUNCH_IDENTITY_DIR/launch.$$.*（置き場の途中が symlink か、ディレクトリでないか、消せません）" >&2
   fi
   return 0
 }
@@ -3858,6 +3925,12 @@ record_project_in_ledger
 # 二重配置・型不正はここで fail-closed に止まる（ビルドや env 読込へ進まない）。
 select_project_conf_dir
 
+# 起動の身元情報（#281）の 1 回目の .c3c の snapshot。.c3c/env を読むかを決める前（下の ENV_FILE の判定の前）に取り、本起動の
+# 直前の 2 回目と比べる（どちらかで取れないか違えば、渡す指紋を null にする）。判定の後に取ると、その間にできた env を
+# 読まないのに指紋に含めうる。取った後に readonly にする（.c3c/env では変えられない）。
+PROJECT_CONFIG_SNAPSHOT_AT_LOAD=$(project_config_snapshot) || PROJECT_CONFIG_SNAPSHOT_AT_LOAD=""
+readonly PROJECT_CONFIG_SNAPSHOT_AT_LOAD
+
 ENV_FILE=""
 if [[ -f "$PROJECT_CONF_DIR/env" ]]; then
   ENV_FILE="$PROJECT_CONF_DIR/env"
@@ -3866,10 +3939,6 @@ fi
 # この2行を load の後ろへ動かすと、env が ENV_FILE/CHECK_MODE を上書きしてガードを沈黙させられる。
 readonly ENV_FILE
 readonly CHECK_MODE
-# 起動の身元情報（#281）の 1 回目の .c3c の snapshot。.c3c/env を読む直前に取り、本起動の直前の 2 回目と比べる
-# （どちらかで取れないか違えば、渡す指紋を null にする）。取った後に readonly にする（.c3c/env では変えられない）。
-PROJECT_CONFIG_SNAPSHOT_AT_LOAD=$(project_config_snapshot) || PROJECT_CONFIG_SNAPSHOT_AT_LOAD=""
-readonly PROJECT_CONFIG_SNAPSHOT_AT_LOAD
 [[ -n "$ENV_FILE" ]] && load_env_file "$ENV_FILE"
 
 guard_env_gh_token

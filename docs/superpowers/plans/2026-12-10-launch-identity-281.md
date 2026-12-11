@@ -357,3 +357,11 @@ worktree の `./c3c` で、試験用の小さなプロジェクト（scratchpad 
 - 信号を受けたときの振る舞いをそろえた（Codex I2・Claude M1）: launcher にだけ信号が届いたとき、本起動のコマンドが終わるまで launcher が待つ。2026-12-11 に jj1xgo がこの振る舞いを残すと決めた。信号の trap を、渡すかどうかによらず最初に掛け、ファイルを作る段に入った起動だけが消す（`LAUNCH_IDENTITY_CREATING`）。終了コード（HUP 129・TERM 143・INT 1）と、子が残る形を試験で固定した。
 - 引数なしの `--clean` も置き場を消す（Claude M4）。
 - `compose.image-pin.yml` が無いときは、Task 1 の Interfaces の「名前で起動」の道には届かず、境界アセットのハッシュの段で起動が止まる（Claude M6 の試験を書いて分かった。試験はこの振る舞いを確かめる形にした）。
+
+PR 後の二重レビューで変えた点（5822f7a の後）。
+
+- stamp に `.c3c` の中の symlink の先の道筋を足した（Codex I1）: `.c3c/env -> ../hop` の `hop` や、`.c3c/env -> ../conf/env` の `conf` のように、`.c3c` の中の symlink が `.c3c` の外を通るとき、その途中の段を張り替えて戻す変更を見ていなかった。`.c3c` の中で辿れる symlink（`find -L . -xtype l`。symlink にしたディレクトリの中のものを含む）ごとに、`project_config_chain()` でプロジェクトのパスから行き着く先まで辿った一覧を stamp に足した（`project_config_chain()` は、最後の段に限りファイルなども受け付ける）。指紋のバイト列は変えていない。symlink の先が出入りの多いディレクトリを通ると、`.c3c` が同じでも `null` になりうる（README に書いた）。
+- 1 回目の snapshot を、`.c3c/env` を読むかの判定（`ENV_FILE`）の前へ動かした（Codex I2）。判定と 1 回目の間にできた env を、読まないのに指紋に含めていた。
+- 置き場の `launch-identity` と `<PROJECT_NAME>` の段で symlink を辿らない（Codex I3。jj1xgo が 2026-12-11 にこの PR で直すと決めた）: 作る・`chmod`・後始末・`--clean <dir>` を、`launch_identity_enter()` で state ディレクトリから 1 段ずつ、lstat でディレクトリと確かめた段に入り、入った先の device と inode を照らしてから相対パスで行う。bash 5.3 の `cd -P` は、パスを文字列で解決してから元の名前で `chdir` し、`$PWD` にはその文字列を入れる（strace で確かめた）ので、`$PWD` は照合に使わない。`launch_identity_check_dir()` は 2 つの段が symlink なら理由を付けて渡さない。1 行の書き込みと compose の bind は絶対パスのままで、置き場に届く rw のマウントを持つ別のコンテナが動いている間の向け替えは README の限界に足した。main の MCP 承認の置き場の同じ型は #284 に分けた。
+- rw の bind のパーサー（試験の側）が、`volumes:` と同じインデントのリストと行末のコメントを読み、流れの書式と引用した `type` を止めるようにした（Codex M1）。
+- 不変条件の文書を、PR 前の直し（道筋、引数なしの `--clean`、trap の位置と `LAUNCH_IDENTITY_CREATING`）と上の直しに合わせた（Claude M1・Codex M2）。

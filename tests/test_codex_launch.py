@@ -90,6 +90,14 @@ def change_during_preflight():
             os.replace(link + '.tmp', link)
             os.symlink(original, link + '.tmp')
             os.replace(link + '.tmp', link)
+    # rename_swap はディレクトリを、名前の変更で中身の違うディレクトリと入れ替えてから元に戻す。
+    rename_swap = state.get('rename_swap_on_preflight')
+    if rename_swap:
+        directory, other = rename_swap['dir'], rename_swap['other']
+        os.rename(directory, directory + '.saved')
+        os.rename(other, directory)
+        os.rename(directory, other)
+        os.rename(directory + '.saved', directory)
     if state.get('touch_on_preflight'):
         open(state['touch_on_preflight'], 'w').close()
 head = ' '.join(args[:2])
@@ -1019,6 +1027,61 @@ class LaunchIdentityPreflightTests(LaunchCase):
         link.symlink_to('proj')
         self.proj = link  # 承認記録と launcher の引数を、symlink のパスのプロジェクト名にする
         self.assert_swap_detected({'link': str(link), 'other': 'proj2'}, target=link / '.c3c')
+
+    def link_env(self):
+        """.c3c/env を、プロジェクト直下の hop を通した env-a への symlink にし（.c3c/env -> ../hop、hop -> env-a）、
+        TZ を足した env-b を並べる。"""
+        real, other = self.proj / 'env-a', self.proj / 'env-b'
+        shutil.move(str(self.conf / 'env'), str(real))
+        other.write_text(real.read_text() + 'TZ=UTC\n')
+        (self.proj / 'hop').symlink_to('env-a')
+        (self.conf / 'env').symlink_to('../hop')
+
+    def test_identity_fingerprint_null_when_link_beyond_c3c_swapped_and_restored(self):
+        # .c3c の中の symlink の先の途中の段（.c3c の外の hop）を張り替えて戻しても見分ける（PR 後レビューの Codex I1）。
+        self.link_env()
+        self.assert_swap_detected({'link': str(self.proj / 'hop'), 'other': 'env-b'})
+
+    def test_identity_fingerprint_null_when_dir_beyond_c3c_swapped_and_restored(self):
+        # .c3c/env -> ../conf/env の conf を、名前の変更で中身の違うディレクトリと入れ替えて戻しても見分ける。
+        conf, other = self.proj / 'conf', self.proj / 'conf-b'
+        conf.mkdir()
+        other.mkdir()
+        shutil.move(str(self.conf / 'env'), str(conf / 'env'))
+        (other / 'env').write_text((conf / 'env').read_text() + 'TZ=UTC\n')
+        (self.conf / 'env').symlink_to('../conf/env')
+        before = reference_fingerprint(self.conf, self.env)
+        self.assertEqual(before[0], 0)
+        self.state['rename_swap_on_preflight'] = {'dir': str(conf), 'other': str(other)}
+        result = self.launch_codex()
+        self.assertEqual(reference_fingerprint(self.conf, self.env), before)
+        doc = self.main_identity(result)
+        self.assertIsNone(doc['project_config_sha256'])
+        self.assertIn('WARNING: .c3c が起動の途中で変わりました', result.stderr)
+
+    def test_identity_fingerprint_null_when_link_inside_linked_dir_swapped_and_restored(self):
+        # symlink にしたディレクトリの中の symlink（.c3c/extra -> ../shared、shared/data -> ../hop2、hop2 -> data-a）の先の段を
+        # 張り替えて戻しても見分ける（.c3c の直下に無い symlink も、辿って届くものは数える）。
+        shared = self.proj / 'shared'
+        shared.mkdir()
+        (self.proj / 'data-a').write_text('a\n')
+        (self.proj / 'data-b').write_text('b\n')
+        (self.proj / 'hop2').symlink_to('data-a')
+        (shared / 'data').symlink_to('../hop2')
+        (self.conf / 'extra').symlink_to('../shared')
+        self.assert_swap_detected({'link': str(self.proj / 'hop2'), 'other': 'data-b'})
+
+    def test_identity_fingerprint_kept_when_project_root_gets_new_file_with_env_link(self):
+        # .c3c の中の symlink の先がプロジェクト直下を通っても、プロジェクト直下にファイルができただけなら指紋を出す
+        # （プロジェクトのディレクトリは道筋で ctime を数えない）。
+        self.link_env()
+        expected = reference_fingerprint(self.conf, self.env)
+        self.assertEqual(expected[0], 0)
+        self.state['touch_on_preflight'] = str(self.proj / 'new-file')
+        result = self.launch_codex()
+        doc = self.main_identity(result)
+        self.assertEqual(doc['project_config_sha256'], expected[1])
+        self.assertNotIn('起動の途中で変わりました', result.stderr)
 
     def test_identity_fingerprint_kept_when_project_root_gets_new_file(self):
         # プロジェクト直下に起動の途中でファイルができても（プロジェクトのディレクトリの ctime が進む）、.c3c が同じなら

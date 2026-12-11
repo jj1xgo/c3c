@@ -17,6 +17,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -54,7 +55,7 @@ record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY', 'CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF',
                                                   'CODEX_MCP_APPROVAL_FILE', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
-                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE')}}
+                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'TZ')}}
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
 is_preflight = any(a.endswith('compose.codex-preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
@@ -156,6 +157,15 @@ elif args[:1] == ['compose']:
         sys.exit(spec.get('rc', 0))
     elif verb == 'run':
         rewrite_launcher()
+        if state.get('swap_store_on_run'):
+            # #281: 本起動の間に置き場の launch-identity を symlink に差し替える（実体は名前を変えて残す）。リンク先には
+            # launcher（親の bash）の PID の名前のファイルを置き、後始末がリンクを辿って消さないかを見る。
+            spec = state['swap_store_on_run']
+            os.rename(spec['store'], spec['store'] + '.moved')
+            os.symlink(spec['outside'], spec['store'])
+            decoy = os.path.join(spec['outside'], spec['project'], 'launch.' + str(os.getppid()) + '.decoy')
+            os.makedirs(os.path.dirname(decoy), exist_ok=True)
+            open(decoy, 'w').close()
         if state.get('signal_parent'):
             # #281: 本起動の間に launcher（親の bash）が信号を受けた場面。
             os.kill(os.getppid(), getattr(signal, 'SIG' + state['signal_parent']))
@@ -1626,28 +1636,35 @@ RW_MOUNT_SOURCE_KEYS = {'CLAUDE_CONFIG_DIR', 'CONTEXT', 'EXTRA_MOUNT', 'SHARED_M
 
 def compose_rw_bind_sources(text):
     """compose の volumes の中の、:ro の付かない短い書式の bind と、read_only: true の無い長い書式の bind の
-    source から、${ の直後の変数名（無ければ source そのもの）を集める。"""
+    source から、${ の直後の変数名（無ければ source そのもの）を集める。コメント（行頭か空白の後の #）は落として読み、
+    volumes: と同じインデントのリストも volumes の中として読む。読めない書き方は ValueError にする。"""
     found = set()
-    lines = text.splitlines()
+    lines = [re.sub(r'(^|\s)#.*$', '', line).rstrip() for line in text.splitlines()]
     volumes_indent = None
     i = 0
     while i < len(lines):
         line = lines[i]
         indent = len(line) - len(line.lstrip(' '))
         stripped = line.strip()
-        if not stripped or stripped.startswith('#'):
+        if not stripped:
             i += 1
             continue
-        if volumes_indent is not None and indent <= volumes_indent:
+        if volumes_indent is not None and (indent < volumes_indent
+                                           or (indent == volumes_indent and not stripped.startswith('- '))):
             volumes_indent = None
         if stripped == 'volumes:':
             volumes_indent = indent
             i += 1
             continue
+        if stripped.startswith('volumes:'):
+            raise ValueError(f'volumes の書き方を読めません: {stripped}')
         if volumes_indent is None:
             i += 1
             continue
         if stripped.startswith('- type:'):
+            kind = stripped[len('- type:'):].strip()
+            if not re.fullmatch(r'[a-z]+', kind):
+                raise ValueError(f'volumes の書き方を読めません: {stripped}')
             fields = {}
             j = i + 1
             while j < len(lines):
@@ -1659,7 +1676,7 @@ def compose_rw_bind_sources(text):
                     key, _, value = inner.strip().partition(':')
                     fields[key.strip()] = value.strip()
                 j += 1
-            if stripped == '- type: bind' and fields.get('read_only') != 'true':
+            if kind == 'bind' and fields.get('read_only') != 'true':
                 source = fields.get('source', '')
                 match = re.match(r'\$\{(\w+)', source)
                 found.add(match.group(1) if match else source)
@@ -1724,10 +1741,11 @@ class LaunchIdentityTests(LaunchCase):
         return str(fake_bin) + ':' + self.env['PATH']
 
     def fake_mktemp(self, action):
-        """テンプレートに /launch-identity/ を含むときだけ、本物の mktemp でファイルを作ってから action を行う mktemp。"""
+        """起動の身元情報のテンプレート（launch. で始まる名前）のときだけ、本物の mktemp でファイルを作ってから action を
+        行う mktemp（f は mktemp が出した名前）。"""
         real = shutil.which('mktemp')
         return self.fake_command('mktemp', '#!/bin/sh\n'
-                                 'case "$*" in */launch-identity/*) ;; *) exec ' + real + ' "$@" ;; esac\n'
+                                 'case "$*" in launch.*|*/launch.*) ;; *) exec ' + real + ' "$@" ;; esac\n'
                                  'f=$(' + real + ' "$@") || exit 1\n' + action + '\n')
 
     def test_main_run_gets_launch_identity(self):
@@ -1818,6 +1836,28 @@ class LaunchIdentityTests(LaunchCase):
         self.assertRegex(reference, r'^[0-9a-f]{64}$')
         result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
         self.assertIsNone(self.main_identity(result)[2]['project_config_sha256'])
+
+    def test_identity_env_created_at_first_snapshot_is_read(self):
+        # .c3c/env を読むかは 1 回目の snapshot の後に決める（PR 後レビューの Codex I2）。1 回目の snapshot の最初の段
+        # （.c3c への道筋の最初の find）で env ができる場面: env を読まないまま env 入りの指紋を渡さない。
+        self.reset_conf()  # env の無い .c3c から始める
+        env_file = self.conf / 'env'
+        marker = self.root / 'env-created'
+        real = shutil.which('find')
+        path = self.fake_command('find', '#!/bin/sh\n'
+                                 'case "$*" in *"-maxdepth 0 -printf %y %i %C@"*)\n'
+                                 '  if [ ! -e ' + shlex.quote(str(marker)) + ' ]; then\n'
+                                 '    : > ' + shlex.quote(str(marker)) + '\n'
+                                 "    printf 'TZ=Etc/GMT+7\\n' > " + shlex.quote(str(env_file)) + '\n'
+                                 '  fi ;;\n'
+                                 'esac\n'
+                                 'exec ' + real + ' "$@"\n')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+        self.assertTrue(marker.exists())
+        run, _, doc = self.main_identity(result)
+        self.assertEqual(run['env']['TZ'], 'Etc/GMT+7', result.stderr)
+        self.assertEqual(reference_fingerprint(self.conf, self.env), (0, doc['project_config_sha256']))
+        self.assertIn('env', [p.name for p in self.conf.iterdir()])
 
     def test_identity_withheld_when_reachable_from_rw_mount(self):
         local = self.home / '.local'
@@ -2021,7 +2061,7 @@ class LaunchIdentityTests(LaunchCase):
     def test_identity_removed_when_signal_arrives_before_publish(self):
         for sig in ('TERM', 'INT', 'HUP'):
             with self.subTest(signal=sig):
-                path = self.fake_mktemp('pid=${f##*/launch.}; pid=${pid%%.*}\n'
+                path = self.fake_mktemp('pid=${f##*launch.}; pid=${pid%%.*}\n'
                                         'kill -s ' + sig + ' "$pid"\nsleep 0.5\nprintf \'%s\\n\' "$f"')
                 result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
                 self.assertNotEqual(result.returncode, 0, result.stderr)
@@ -2046,6 +2086,45 @@ class LaunchIdentityTests(LaunchCase):
         self.assertFalse(run['env']['C3C_LAUNCH_IDENTITY_FILE'], run['env'])
         self.assertIn('INFO: 起動の身元情報を渡しません（', result.stderr)
 
+    def outside_tree(self, top):
+        """top とその下の項目の（相対パス, mode）の一覧（symlink は辿らない）。"""
+        return sorted((str(p.relative_to(top)), oct(p.lstat().st_mode)) for p in [top, *top.rglob('*')])
+
+    def test_identity_store_symlink_is_not_followed(self):
+        # 置き場の途中（launch-identity かプロジェクトのディレクトリ）が symlink なら、辿って作らず・chmod せず、渡さない
+        # （PR 後レビューの Codex I3）。リンク先の中身と mode は変わらない。
+        store = self.state_dir / 'launch-identity'
+        for part in ('launch-identity', 'project'):
+            with self.subTest(part=part):
+                if store.is_symlink():
+                    store.unlink()
+                shutil.rmtree(store, ignore_errors=True)
+                outside = self.root / ('outside-' + part)
+                (outside / 'sub').mkdir(parents=True)
+                (outside / 'keep').write_text('keep\n')
+                outside.chmod(0o755)
+                if part == 'launch-identity':
+                    self.state_dir.mkdir(parents=True, exist_ok=True)
+                    store.symlink_to(outside)
+                else:
+                    store.mkdir(parents=True)
+                    self.identity_dir().symlink_to(outside)
+                before = self.outside_tree(outside)
+                result = self.run_c3c('claude', str(self.proj))
+                self.assert_withheld(result, 'symlink')
+                self.assertEqual(self.outside_tree(outside), before)
+
+    def test_identity_cleanup_does_not_follow_store_swapped_during_run(self):
+        # 本起動の間に launch-identity が symlink に差し替わっても、後始末はリンクを辿って launch.<PID>.* を消さない。
+        outside = self.root / 'outside'
+        outside.mkdir()
+        self.state['swap_store_on_run'] = {'store': str(self.state_dir / 'launch-identity'), 'outside': str(outside),
+                                           'project': self.project_name()}
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(list((outside / self.project_name()).glob('launch.*.decoy'))), 1)
+        self.assertIn('WARNING: 起動の身元情報のファイルを削除できません', result.stderr)
+
     def test_rw_mount_sources_are_all_checked(self):
         found = set()
         for path in sorted(REPO.glob('compose*.yml')):
@@ -2064,6 +2143,28 @@ class LaunchIdentityTests(LaunchCase):
             with self.subTest(entry=entry):
                 with self.assertRaises(ValueError):
                     compose_rw_bind_sources(head + '      ' + entry + '\n')
+        # volumes: と同じインデントのリスト、行末のコメント（PR 後レビューの Codex M1）も読む。
+        long_form = '      - type: bind{}\n        source: ${{CODEX_DIR}}{}\n        target: /x\n'
+        readable = {
+            'same indent': 'services:\n  a:\n    volumes:\n    - ${SHARED_MOUNT:-/dev/null}:/shared\n',
+            'comment after type': head + long_form.format('  # rw', ''),
+            'comment after source': head + long_form.format('', '  # rw'),
+            'comment after volumes': 'services:\n  a:\n    volumes:  # mounts\n      - ${EXTRA_MOUNT:-/dev/null}:/extra  # rw\n',
+        }
+        expected = {'same indent': {'SHARED_MOUNT'}, 'comment after type': {'CODEX_DIR'},
+                    'comment after source': {'CODEX_DIR'}, 'comment after volumes': {'EXTRA_MOUNT'}}
+        for label, text in readable.items():
+            with self.subTest(readable=label):
+                self.assertEqual(compose_rw_bind_sources(text), expected[label])
+        # 読めない書き方（流れの書式、引用した type）は止める。
+        unreadable = {
+            'flow': 'services:\n  a:\n    volumes: [${EXTRA_MOUNT}:/extra]\n',
+            'quoted type': head + '      - type: "bind"\n        source: ${CODEX_DIR}\n        target: /x\n',
+        }
+        for label, text in unreadable.items():
+            with self.subTest(unreadable=label):
+                with self.assertRaises(ValueError):
+                    compose_rw_bind_sources(text)
 
     def test_check_writes_no_identity(self):
         result = self.run_c3c('--check', str(self.proj))
@@ -2081,6 +2182,31 @@ class LaunchIdentityTests(LaunchCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(mine.exists())
         self.assertEqual((other / 'launch.1.x').read_text(), 'y')
+
+    def test_clean_does_not_follow_store_symlink(self):
+        # --clean <dir> は置き場の途中の symlink を辿らない（PR 後レビューの Codex I3）。launch-identity が symlink なら
+        # リンク先の <PROJECT_NAME> を消さず、プロジェクトのディレクトリが symlink ならリンクだけを消す。
+        store = self.state_dir / 'launch-identity'
+        for part in ('launch-identity', 'project'):
+            with self.subTest(part=part):
+                if store.is_symlink():
+                    store.unlink()
+                shutil.rmtree(store, ignore_errors=True)
+                outside = self.root / ('outside-' + part)
+                kept = outside / self.project_name() / 'keep'
+                kept.parent.mkdir(parents=True)
+                kept.write_text('keep\n')
+                if part == 'launch-identity':
+                    self.state_dir.mkdir(parents=True, exist_ok=True)
+                    store.symlink_to(outside)
+                else:
+                    store.mkdir(parents=True)
+                    self.identity_dir().symlink_to(outside / self.project_name())
+                result = self.run_c3c('--clean', str(self.proj))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(kept.read_text(), 'keep\n')
+                if part == 'project':
+                    self.assertFalse(os.path.lexists(self.identity_dir()))
 
     def test_clean_all_removes_every_launch_identity_dir(self):
         # 引数なしの --clean は、ほかの承認記録と同じく全プロジェクト分の置き場を消す（SIGKILL で残ったファイルも回収する）。

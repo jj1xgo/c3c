@@ -865,12 +865,14 @@ Claude は既定で `--permission-mode auto`（Claude Code の auto mode）で�
 
 - Codex で `bwrap: Can't mount proc on /proc: Operation not permitted` が出る場合は、[#140 の調査・診断手順](docs/codex-proc-investigation.md)を参照する。報告環境（Podman 5.8.6）では Codex 0.155.1 とシステム版 bubblewrap 0.12.0 の組合せで失敗し、システム版を外して Codex 同梱版を使う比較では成功した。#145 以降の c3c は、システム版が残っていても Codex 経路で同梱版を優先する（前述「Codex CLI を対話で使う」節の sandbox の bubblewrap）。依存パッケージを削除する必要はなく、旧イメージは `-b` で再ビルドする。`unmask=/proc/*` の既定追加は行わない。
 
-- ホストから `podman exec` で動いているコンテナに入るプロセスは、`Dockerfile.claude` の `ENTRYPOINT` の `setpriv` を通らない（[SECURITY-CLAIMS.md の C-1](SECURITY-CLAIMS.md#c-1) の限界 2）。そのため、`compose.yml` の `cap_add`（`NET_ADMIN`・`NET_RAW`）が inheritable・permitted・effective に残る。このままだと、そのプロセスは `sudo` を通さずに iptables を操作できる。また、Codex の sandbox（bubblewrap）が `bwrap: Unexpected capabilities but not setuid, old file caps config?` で起動を断る。`podman exec` で入るときは、`ENTRYPOINT` と同じ落とし方を付ける。
+- ホストから `podman exec` で動いているコンテナに入るプロセスは、`Dockerfile.claude` の `ENTRYPOINT` の `setpriv` を通らない（[SECURITY-CLAIMS.md の C-1](SECURITY-CLAIMS.md#c-1) の限界 2）。そのため、rootless Podman と `userns_mode: keep-id` の下では、`compose.yml` の `cap_add`（`NET_ADMIN`・`NET_RAW`）が、そのプロセスの inheritable・permitted・effective・ambient に残る（ambient にあるので、そのプロセスが起動する子にも受け継がれる）。このままだと、そのプロセスとその子は `sudo` を通さずに iptables を操作できる。また、Codex の sandbox（bubblewrap）が起動を断ることがある（下の確かめた記録）。`podman exec` で入るときは、`ENTRYPOINT` と同じ落とし方を付ける。
   - 対話で入るとき: `podman exec -it <コンテナ> /usr/bin/setpriv --ambient-caps=-all --inh-caps=-all bash -l`
   - 1 回だけ実行するとき: `podman exec <コンテナ> /usr/bin/setpriv --ambient-caps=-all --inh-caps=-all bash -lc '<コマンド>'`
-  
-  落ちたことは、中で `grep -E '^Cap(Inh|Prm|Eff|Amb)' /proc/self/status` を実行し、4 行とも `0000000000000000` になることで確かめる。2026-12-10 に、利用側プロジェクトのコンテナで次の 3 点を確かめた。
-  - `setpriv` を付けないと、bubblewrap が上のエラーで断る。
+
+  落ちたことは、対話で入ったシェルで `grep -E '^Cap(Inh|Prm|Eff|Amb):' "/proc/$$/status"` を実行し、4 行とも `0000000000000000` になることで確かめる。`/proc/self/status` は読んでいる `grep` 自身を指すので、シェルを測るには `$$` を使う。`bash -lc '<コマンド>'` の 1 つだけのコマンドは bash を置き換えて動くので、`$$` も置き換わった後のコマンドを指す。`ENTRYPOINT` と同じく bounding set（`CapBnd`）は残るので、file capability 付きのバイナリには C-1 の限界 1 がそのまま当てはまる。この手順がそろえるのは capability の扱いだけで、`c3c codex` の本起動が `entrypoint.sh` で行う起動時の MCP 審査（前述「[Codex CLI を対話で使う](#codex-cli-を対話で使う)」節。SECURITY-CLAIMS.md の C-3）などは通らない。
+
+  2026-12-10 に、利用側プロジェクトのコンテナ（Codex CLI 0.175.0）で次の 3 点を確かめた。エラー文はこの環境での観測で、版によって変わりうる。
+  - `setpriv` を付けないと、Codex の sandbox（bubblewrap）が `bwrap: Unexpected capabilities but not setuid, old file caps config?` で起動を断る。
   - 付けると、4 行とも 0 になる。
   - 付けると、Codex の sandbox の試験が通る。
 

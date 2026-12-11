@@ -365,3 +365,8 @@ PR 後の二重レビューで変えた点（5822f7a の後）。
 - 置き場の `launch-identity` と `<PROJECT_NAME>` の段で symlink を辿らない（Codex I3。jj1xgo が 2026-12-11 にこの PR で直すと決めた）: 作る・`chmod`・後始末・`--clean <dir>` を、`launch_identity_enter()` で state ディレクトリから 1 段ずつ、lstat でディレクトリと確かめた段に入り、入った先の device と inode を照らしてから相対パスで行う。bash 5.3 の `cd -P` は、パスを文字列で解決してから元の名前で `chdir` し、`$PWD` にはその文字列を入れる（strace で確かめた）ので、`$PWD` は照合に使わない。`launch_identity_check_dir()` は 2 つの段が symlink なら理由を付けて渡さない。1 行の書き込みと compose の bind は絶対パスのままで、置き場に届く rw のマウントを持つ別のコンテナが動いている間の向け替えは README の限界に足した。main の MCP 承認の置き場の同じ型は #284 に分けた。
 - rw の bind のパーサー（試験の側）が、`volumes:` と同じインデントのリストと行末のコメントを読み、流れの書式と引用した `type` を止めるようにした（Codex M1）。
 - 不変条件の文書を、PR 前の直し（道筋、引数なしの `--clean`、trap の位置と `LAUNCH_IDENTITY_CREATING`）と上の直しに合わせた（Claude M1・Codex M2）。
+
+PR 後の確認限定巡で変えた点（4549074 の後。直したのは PR 後の Claude 側の対話セッションで、どちらも Minor。jj1xgo が 2026-12-11 にマージ前に直すと決めた）。
+
+- rw の bind のパーサー（試験の側）が、`volumes:` と同じインデントで項目の `-` だけを 1 行に置く書き方を、volumes の中として読んで止めるようにした（Codex M1 の残り。同じインデントの項目を `- ` で始まる行だけで見分けていて、`-` だけの行で volumes を抜けて黙って読み落としていた）。
+- 不変条件の文書の、直す前の絶対パスの `mktemp` の形を、`launch_identity_enter()` で入った先の相対の名前に直した（Claude m1）。

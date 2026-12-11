@@ -1650,7 +1650,8 @@ def compose_rw_bind_sources(text):
             i += 1
             continue
         if volumes_indent is not None and (indent < volumes_indent
-                                           or (indent == volumes_indent and not stripped.startswith('- '))):
+                                           or (indent == volumes_indent
+                                               and not (stripped == '-' or stripped.startswith('- ')))):
             volumes_indent = None
         if stripped == 'volumes:':
             volumes_indent = indent
@@ -2215,6 +2216,9 @@ class LaunchIdentityTests(LaunchCase):
         unreadable = {
             'flow': 'services:\n  a:\n    volumes: [${EXTRA_MOUNT}:/extra]\n',
             'quoted type': head + '      - type: "bind"\n        source: ${CODEX_DIR}\n        target: /x\n',
+            # volumes: と同じインデントで、項目の - だけを 1 行に置く書き方（PR 後の確認限定巡の Codex M1）。
+            'dash alone same indent': 'services:\n  a:\n    volumes:\n    -\n      type: bind\n      source: ${CODEX_DIR}\n'
+                                      '      target: /x\n',
         }
         for label, text in unreadable.items():
             with self.subTest(unreadable=label):

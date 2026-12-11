@@ -311,7 +311,7 @@ elif command -v podman >/dev/null 2>&1; then
   # 承認記録の :ro と TTY/stdin 無効は provider の出力形式（短縮 / long syntax、false の省略）に
   # 依らず意味で検査する（compose_mount_is_ro / compose_tty_disabled）。
   if base=$(podman compose -f compose.yml config); then
-    for target in /etc/c3c/codex-mcp-approved.json /etc/c3c/mcp-approved-hash /etc/c3c/claude-project-approved.json /home/node/.gitconfig /home/node/.config/c3c/secrets; do
+    for target in /etc/c3c/codex-mcp-approved.json /etc/c3c/mcp-approved-hash /etc/c3c/claude-project-approved.json /etc/c3c/launch-identity.json /home/node/.gitconfig /home/node/.config/c3c/secrets; do
       compose_mount_is_ro "$target" <<<"$base" || status=1
     done
     # 改名 第 2 段: 旧名のパスへのマウントが残っていないこと（v16 のイメージは旧パスを読まない）。
@@ -346,6 +346,7 @@ elif command -v podman >/dev/null 2>&1; then
     compose_tty_disabled <<<"$merged" || status=1
     compose_mount_is_ro /etc/c3c/codex-mcp-approved.json <<<"$merged" || status=1
     compose_mount_is_ro /etc/c3c/claude-project-approved.json <<<"$merged" || status=1
+    compose_mount_is_ro /etc/c3c/launch-identity.json <<<"$merged" || status=1
   else
     status=1
   fi
@@ -360,8 +361,8 @@ elif command -v podman >/dev/null 2>&1; then
   else
     status=1
   fi
-  # --bypass の起動の固定（#278）: compose.image-pin.yml を重ねた config の image が C3C_IMAGE_REF の値になり、
-  # 検査用の override（tty: false）と重ねても image が残ること。
+  # 本起動の固定（#278 で --bypass に入れ、#281 ですべての本起動に広げた。pin_run_image()）: compose.image-pin.yml を
+  # 重ねた config の image が C3C_IMAGE_REF の値になり、検査用の override（tty: false）と重ねても image が残ること。
   lint_pin_id=$(printf '0%.0s' {1..64})
   for pin_stack in "compose.image-pin.yml" "compose.image-pin.yml compose.codex-preflight.yml"; do
     pin_files=()

@@ -836,6 +836,16 @@ case "\$1 \$2" in
     fi
     exit "\${TEST_IMAGE_EXISTS_RC-0}" ;;
   "image inspect")
+    # #281: 起動するイメージの固定（pin_run_image()）。--bypass は ID と 3 つの label を 1 行・4 欄で、
+    # そうでなければ ID だけを読む。TEST_IMAGE_ID でイメージの ID を変える（既定は 64 桁の a）。
+    if [[ "\$*" == *'{{.Id}}'* ]]; then
+      if [[ "\$*" == *io.c3c.claude-permission-mode-support* ]]; then
+        printf '%s|1|3|1\n' "\${TEST_IMAGE_ID-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
+      else
+        printf '%s\n' "\${TEST_IMAGE_ID-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
+      fi
+      exit 0
+    fi
     if [[ "\$*" == *io.c3c.image-layout* ]]; then printf '%s\n' "\${TEST_IMAGE_LAYOUT-3}"; fi
     if [[ "\$*" == *io.c3c.claude-managed-settings* ]]; then printf '%s\n' "\${TEST_CLAUDE_MANAGED_SETTINGS-1}"; fi
     if [[ "\$*" == *claude-container.* ]]; then printf '%s\n' "\$*" >> "$root/legacy-label-reads"; fi

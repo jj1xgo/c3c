@@ -2114,6 +2114,61 @@ class LaunchIdentityTests(LaunchCase):
                 self.assert_withheld(result, 'symlink')
                 self.assertEqual(self.outside_tree(outside), before)
 
+    def swap_target(self):
+        """差し替え先の外のディレクトリ（中身と mode を後で比べる）と、その時点の一覧を返す。"""
+        outside = self.root / 'outside'
+        (outside / 'sub').mkdir(parents=True)
+        (outside / 'keep').write_text('keep\n')
+        outside.chmod(0o755)
+        return outside, self.outside_tree(outside)
+
+    def assert_withheld_outside_kept(self, result, outside, before):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (run,) = self.main_runs()
+        self.assertFalse(run['env']['C3C_LAUNCH_IDENTITY_FILE'], run['env'])
+        self.assertIn('INFO: 起動の身元情報を渡しません（', result.stderr)
+        self.assertEqual(self.outside_tree(outside), before)
+
+    def test_identity_store_swapped_when_creation_starts_is_not_followed(self):
+        # 置き場を確かめた後、作る段の始め（state ディレクトリの mkdir -p。5822f7a では置き場の mkdir -p）で launch-identity が
+        # symlink に差し替わっても、作る段（launch_identity_enter()）が辿らない（launch_identity_check_dir() の判定より後）。
+        store = self.state_dir / 'launch-identity'
+        outside, before = self.swap_target()
+        marker = self.root / 'swapped'
+        q = shlex.quote
+        script = ('#!/bin/sh\n'
+                  'case "$*" in ' + q('-p -- ' + str(self.state_dir)) + '|' + q('-p -- ' + str(self.identity_dir())) + ')\n'
+                  '  if [ ! -e ' + q(str(marker)) + ' ]; then\n'
+                  '    : > ' + q(str(marker)) + '\n'
+                  '    if [ -d ' + q(str(store)) + ' ]; then mv ' + q(str(store)) + ' ' + q(str(store) + '.moved') + '; fi\n'
+                  '    ln -s ' + q(str(outside)) + ' ' + q(str(store)) + '\n'
+                  '  fi ;;\n'
+                  'esac\n'
+                  'exec ' + shutil.which('mkdir') + ' "$@"\n')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': self.fake_command('mkdir', script)})
+        self.assertTrue(marker.exists())
+        self.assert_withheld_outside_kept(result, outside, before)
+
+    def test_identity_store_swapped_after_lstat_is_not_followed(self):
+        # 置き場の段を lstat で確かめた直後に symlink へ差し替えても、入った先の device と inode を照らして辿らない
+        # （cd -P の PWD は文字列で解決した名前で、入った先を表さない）。
+        outside, before = self.swap_target()
+        marker = self.root / 'swapped'
+        q = shlex.quote
+        script = ('#!/bin/sh\n'
+                  'out=$(' + shutil.which('stat') + ' "$@"); rc=$?\n'
+                  'case "$*" in *"%F %d:%i -- ./launch-identity")\n'
+                  '  if [ ! -e ' + q(str(marker)) + ' ]; then\n'
+                  '    : > ' + q(str(marker)) + '\n'
+                  '    mv launch-identity launch-identity.moved && ln -s ' + q(str(outside)) + ' launch-identity\n'
+                  '  fi ;;\n'
+                  'esac\n'
+                  "printf '%s\\n' \"$out\"\n"
+                  'exit $rc\n')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': self.fake_command('stat', script)})
+        self.assertTrue(marker.exists())
+        self.assert_withheld_outside_kept(result, outside, before)
+
     def test_identity_cleanup_does_not_follow_store_swapped_during_run(self):
         # 本起動の間に launch-identity が symlink に差し替わっても、後始末はリンクを辿って launch.<PID>.* を消さない。
         outside = self.root / 'outside'

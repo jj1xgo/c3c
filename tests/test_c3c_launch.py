@@ -10,12 +10,14 @@ tests/test_codex_launch.py と同じ方式（隔離 HOME・fixture project・fak
 """
 
 import fcntl
+import itertools
 import json
 import os
 from pathlib import Path
 import pty
 import re
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -23,6 +25,8 @@ import tempfile
 import termios
 import time
 import unittest
+
+from test_codex_launch import EMPTY_C3C_FINGERPRINT, IDENTITY_KEYS, reference_fingerprint
 
 REPO = Path(__file__).resolve().parents[1]
 SUPPORTED = '0.156.0'
@@ -35,7 +39,7 @@ IMAGE_EXISTS_CALLS_CLAUDE_LAUNCH = 3
 # 実 Podman の代わり。状態ファイルで image の有無・label・preflight の応答・本 run と build の終了コードを
 # 切り替え、全呼び出しを記録する（旧 suite の fake に run_rc / build_rc を足したもの）。
 PODMAN = '''#!/usr/bin/env python3
-import json, os, re, sys, time
+import json, os, re, signal, sys, time
 state_path = %r
 root = os.path.dirname(state_path)
 with open(state_path) as handle:
@@ -51,7 +55,16 @@ record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY', 'CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF',
                                                   'CODEX_MCP_APPROVAL_FILE', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
-                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE')}}
+                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'TZ')}}
+# #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
+is_preflight = any(a.endswith('compose.codex-preflight.yml') for a in args)
+if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
+    identity_path = os.environ['C3C_LAUNCH_IDENTITY_FILE']
+    record['identity'] = {'exists': os.path.isfile(identity_path)}
+    if record['identity']['exists']:
+        record['identity']['mode'] = oct(os.stat(identity_path).st_mode & 0o777)
+        with open(identity_path, 'rb') as handle:
+            record['identity']['content'] = handle.read().decode('utf-8', 'replace')
 with open(os.path.join(root, 'calls'), 'a') as out:
     out.write(json.dumps(record) + '\\n')
 def save():
@@ -78,7 +91,7 @@ elif head == 'image inspect':
         sys.exit(125)
     fmt = args[args.index('--format') + 1] if '--format' in args else ''
     if '{{.Id}}' in fmt:
-        # #278: --bypass の起動を固定する inspect。format の {{...}} を 1 つずつ値に置き換えて出すので、
+        # #278・#281: 本起動をイメージの ID に固定する inspect。format の {{...}} を 1 つずつ値に置き換えて出すので、
         # 実装が format から label を落とすと、その値も出ない。
         if state.get('pin_inspect_rc'):
             sys.exit(state['pin_inspect_rc'])
@@ -144,12 +157,72 @@ elif args[:1] == ['compose']:
         sys.exit(spec.get('rc', 0))
     elif verb == 'run':
         rewrite_launcher()
+        if state.get('swap_store_on_run'):
+            # #281: 本起動の間に置き場の launch-identity を symlink に差し替える（実体は名前を変えて残す）。リンク先には
+            # launcher（親の bash）の PID の名前のファイルを置き、後始末がリンクを辿って消さないかを見る。
+            spec = state['swap_store_on_run']
+            os.rename(spec['store'], spec['store'] + '.moved')
+            os.symlink(spec['outside'], spec['store'])
+            decoy = os.path.join(spec['outside'], spec['project'], 'launch.' + str(os.getppid()) + '.decoy')
+            os.makedirs(os.path.dirname(decoy), exist_ok=True)
+            open(decoy, 'w').close()
+        if state.get('signal_parent'):
+            # #281: 本起動の間に launcher（親の bash）が信号を受けた場面。
+            os.kill(os.getppid(), getattr(signal, 'SIG' + state['signal_parent']))
+            if state.get('run_linger'):
+                # 信号の後も本起動の子が残る形。その間に launcher（親）がいなくなったら、何秒後かを書く（残れば null）。
+                ppid, start, gone = os.getppid(), time.perf_counter(), None
+                while time.perf_counter() - start < state['run_linger']:
+                    if os.getppid() != ppid:
+                        gone = round(time.perf_counter() - start, 3)
+                        break
+                    time.sleep(0.005)
+                with open(state['linger_out'], 'w') as handle:
+                    json.dump({'launcher_gone_after': gone}, handle)
+        if state.get('signal_group'):
+            # #281: 端末を閉じた場面。launcher のプロセスグループに信号が少しの間を空けて 2 回届く
+            # （実機では対話シェルの SIGHUP と、カーネルの SIGHUP が約 0.1ms の間で届いた）。
+            # sender が podman なら、偽の podman がその信号を無視して自分で送り、送り終えたら終わる（子が残る形）。
+            # sender が helper なら、プロセスグループの外の helper が送り、偽の podman は 1 回目で死ぬ
+            # （子が先に死に、2 回目が launcher の後始末の途中に当たりうる形）。
+            spec = state['signal_group']
+            sigs = [getattr(signal, 'SIG' + name) for name in spec['signals']]
+            if spec['sender'] == 'helper':
+                import subprocess
+                subprocess.Popen([sys.executable, '-I', spec['helper'], str(os.getpgrp()), *spec['signals'],
+                                  str(spec['gap'])], start_new_session=True)
+                time.sleep(30)
+            for sig in sigs:
+                signal.signal(sig, signal.SIG_IGN)
+            os.killpg(os.getpgrp(), sigs[0])
+            start = time.perf_counter()
+            while time.perf_counter() - start < spec['gap']:
+                pass
+            os.killpg(os.getpgrp(), sigs[1])
         sys.exit(state.get('run_rc', 0))
 elif args[:1] in (['rmi'], ['network'], ['image']):
     pass
 else:
     print('想定外の podman 呼び出し: ' + repr(args), file=sys.stderr)
     sys.exit(125)
+'''
+
+# #281: 本起動の子（偽の podman）の外から、launcher のプロセスグループに信号を間を空けて 2 回送る。
+# 引数: プロセスグループの ID、1 回目と 2 回目の信号の名前、間隔（秒）。
+# launcher が本起動の間に受けた信号の終了コード（README「起動の身元情報」。INT は冒頭の trap と同じ 1）。
+SIGNAL_EXIT = {'HUP': 129, 'TERM': 143, 'INT': 1}
+
+SIGNAL_HELPER = '''import os, signal, sys, time
+pgid, first, second, gap = int(sys.argv[1]), sys.argv[2], sys.argv[3], float(sys.argv[4])
+time.sleep(0.1)
+os.killpg(pgid, getattr(signal, 'SIG' + first))
+start = time.perf_counter()
+while time.perf_counter() - start < gap:
+    pass
+try:
+    os.killpg(pgid, getattr(signal, 'SIG' + second))
+except ProcessLookupError:
+    pass
 '''
 
 CURL = '''#!/bin/sh
@@ -346,6 +419,13 @@ class LaunchCase(unittest.TestCase):
 
     def main_runs(self):
         return [c for c in self.compose_calls('run') if not any(a.endswith(PREFLIGHT_OVERRIDE) for a in c['args'])]
+
+    def pin_args(self, call):
+        return [a for a in call['args'] if a.endswith('compose.image-pin.yml')]
+
+    def pin_inspects(self):
+        return [(i, c) for i, c in enumerate(self.calls)
+                if c['args'][:2] == ['image', 'inspect'] and '{{.Id}}' in ' '.join(c['args'])]
 
     def assert_no_containers(self):
         self.assertEqual(self.compose_calls(), [], [c['args'] for c in self.calls])
@@ -767,7 +847,9 @@ jq -cn --argjson args "$args_json" --arg agent "${CC_AGENT-}" --arg ctx "${CONTE
 case "${1:-} ${2:-}" in
   "images --all") echo '[]' ;;
   "image exists") exit 0 ;;
-  "image inspect") case "$*" in *io.c3c.image-layout*) echo 3 ;; *io.c3c.claude-managed-settings*) echo 1 ;; *) echo '' ;; esac ;;
+  # #281: 本起動を固定する inspect（{{.Id}}）。--bypass は ID と 3 つの label を 1 行で読む。
+  "image inspect") case "$*" in *{{.Id}}*io.c3c.claude-permission-mode-support*) echo "abababababababababababababababababababababababababababababababab|1|3|1" ;;
+    *{{.Id}}*) echo abababababababababababababababababababababababababababababababab ;; *io.c3c.image-layout*) echo 3 ;; *io.c3c.claude-managed-settings*) echo 1 ;; *) echo '' ;; esac ;;
 esac
 exit 0
 '''
@@ -1411,13 +1493,6 @@ class ClaudeBypassTests(LaunchCase):
         self.assert_single_run(result, 'claude')
         self.assertEqual(len(self.image_exists_calls()), IMAGE_EXISTS_CALLS_CLAUDE_LAUNCH)
 
-    def pin_args(self, call):
-        return [a for a in call['args'] if a.endswith('compose.image-pin.yml')]
-
-    def pin_inspects(self):
-        return [(i, c) for i, c in enumerate(self.calls)
-                if c['args'][:2] == ['image', 'inspect'] and '{{.Id}}' in ' '.join(c['args'])]
-
     def test_bypass_pins_main_run_to_checked_image_id(self):
         self.state['image_id'] = 'cd' * 32
         result = self.run_c3c('claude', '--bypass', str(self.proj))
@@ -1472,31 +1547,735 @@ class ClaudeBypassTests(LaunchCase):
                 self.assertEqual(self.pin_args(self.compose_calls('build')[0]), [])
                 self.assertEqual(self.main_runs()[0]['env']['C3C_IMAGE_REF'], 'ef' * 32)
 
-    def test_no_bypass_does_not_pin_even_with_shell_value(self):
-        result = self.run_c3c('claude', str(self.proj),
-                              env_extra={'C3C_IMAGE_REF': 'evil', 'RUN_IMAGE_PIN_ARGS': '-f /evil.yml'})
-        self.assert_single_run(result, 'claude')
-        run = self.main_runs()[0]
-        self.assertEqual(self.pin_args(run), [])
-        self.assertNotIn('/evil.yml', run['args'])
-        self.assertEqual(run['env']['C3C_IMAGE_REF'], '')
-        self.assertEqual(self.pin_inspects(), [])
-        self.state['image_id'] = '34' * 32
-        result = self.run_c3c('claude', '--bypass', str(self.proj), env_extra={'C3C_IMAGE_REF': 'evil'})
-        self.assert_single_run(result, 'claude')
-        self.assertEqual(self.main_runs()[0]['env']['C3C_IMAGE_REF'], '34' * 32)
-
-    def test_check_bypass_does_not_pin(self):
-        result = self.run_c3c('--check', '--bypass', str(self.proj))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.pin_inspects(), [])
-        self.assertEqual(self.compose_calls('run'), [])
-
     def test_help_documents_bypass(self):
         result = self.run_c3c('--help')
         self.assertEqual(result.returncode, 0)
         self.assertIn('--bypass', result.stdout)
         self.assertIn('Claude 専用', result.stdout)
+
+
+class RunImagePinTests(LaunchCase):
+    """#281: すべての本起動（Claude・Codex、--bypass の有無によらず）を、ビルドの後に読んだイメージの ID に固定する。
+    --bypass でない起動で ID を読めなければ、止めずに名前で起動する（--bypass の固定の失敗は ClaudeBypassTests）。"""
+
+    def test_every_main_run_pins_image_id(self):
+        self.approve_codex()
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.state['image_id'] = '9c' * 32
+                result = self.run_c3c(agent, str(self.proj))
+                run = self.assert_single_run(result, agent)
+                self.assertEqual(len(self.pin_args(run)), 1, run['args'])
+                self.assertEqual(run['env']['C3C_IMAGE_REF'], '9c' * 32)
+                inspects = self.pin_inspects()
+                self.assertEqual(len(inspects), 1, inspects)
+                fmt_args = inspects[0][1]['args']
+                self.assertEqual(fmt_args[fmt_args.index('--format') + 1], '{{.Id}}')
+                self.assertIn('INFO: 起動するイメージを ID ' + '9c' * 32 + ' に固定します。', result.stderr)
+                for pre in self.preflight_calls():
+                    self.assertEqual(self.pin_args(pre), [], pre['args'])
+                if agent == 'codex':
+                    self.assertEqual(len(self.preflight_calls()), 1)
+
+    def test_non_bypass_pin_failure_runs_by_name(self):
+        cases = (
+            ('inspect fails', {'pin_inspect_rc': 125}),
+            ('short id', {'image_id': 'abc'}),
+            ('prefixed id', {'image_id': 'sha256:' + 'ab' * 32}),
+            ('upper id', {'image_id': 'AB' * 32}),
+            ('two lines', {'pin_output': 'ab' * 32 + '\n' + 'cd' * 32 + '\n'}),
+        )
+        for label, state in cases:
+            with self.subTest(case=label):
+                for key in ('image_id', 'pin_output', 'pin_inspect_rc'):
+                    self.state.pop(key, None)
+                self.state.update(state)
+                result = self.run_c3c('claude', str(self.proj))
+                run = self.assert_single_run(result, 'claude')
+                self.assertEqual(self.pin_args(run), [], run['args'])
+                self.assertEqual(run['env']['C3C_IMAGE_REF'], '')
+                self.assertIn('起動するイメージを ID に固定せず、名前で起動します', result.stderr)
+        with self.subTest(case='no override file'):
+            # compose.image-pin.yml が無いときは、固定の前に境界アセットのハッシュの段で止まり、名前でも起動しない
+            # （pin_run_image() の「無ければ名前で起動」の道には届かない）。
+            for key in ('image_id', 'pin_output', 'pin_inspect_rc'):
+                self.state.pop(key, None)
+            (self.runner / 'compose.image-pin.yml').unlink()
+            result = self.run_c3c('claude', str(self.proj))
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.main_runs(), [])
+            self.assertIn('compose.image-pin.yml', result.stderr)
+            self.assertIn('境界アセットのハッシュを計算できませんでした', result.stderr)
+
+    def test_check_does_not_pin(self):
+        for args in (('--check',), ('--check', '--bypass')):
+            with self.subTest(args=args):
+                result = self.run_c3c(*args, str(self.proj))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.pin_inspects(), [])
+                self.assertEqual(self.compose_calls('run'), [])
+
+    def test_shell_value_cannot_choose_pinned_id(self):
+        self.state['image_id'] = '12' * 32
+        result = self.run_c3c('claude', str(self.proj),
+                              env_extra={'C3C_IMAGE_REF': 'evil', 'RUN_IMAGE_PIN_ARGS': '-f /evil.yml'})
+        run = self.assert_single_run(result, 'claude')
+        self.assertEqual(len(self.pin_args(run)), 1, run['args'])
+        self.assertNotIn('/evil.yml', run['args'])
+        self.assertEqual(run['env']['C3C_IMAGE_REF'], '12' * 32)
+        self.state['image_id'] = '34' * 32
+        result = self.run_c3c('claude', '--bypass', str(self.proj), env_extra={'C3C_IMAGE_REF': 'evil'})
+        self.assert_single_run(result, 'claude')
+        self.assertEqual(self.main_runs()[0]['env']['C3C_IMAGE_REF'], '34' * 32)
+
+
+
+# #281: compose*.yml の rw の bind の source に使う変数（c3c の RW_MOUNT_SOURCE_KEYS と一致させる）。
+RW_MOUNT_SOURCE_KEYS = {'CLAUDE_CONFIG_DIR', 'CONTEXT', 'EXTRA_MOUNT', 'SHARED_MOUNT', 'CODEX_DIR', 'C3C_HOME_MOUNT_SOURCE'}
+
+
+def compose_rw_bind_sources(text):
+    """compose の volumes の中の、:ro の付かない短い書式の bind と、read_only: true の無い長い書式の bind の
+    source から、${ の直後の変数名（無ければ source そのもの）を集める。コメント（行頭か空白の後の #）は落として読み、
+    volumes: と同じインデントのリストも volumes の中として読む。読めない書き方は ValueError にする。"""
+    found = set()
+    lines = [re.sub(r'(^|\s)#.*$', '', line).rstrip() for line in text.splitlines()]
+    volumes_indent = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        indent = len(line) - len(line.lstrip(' '))
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        if volumes_indent is not None and (indent < volumes_indent
+                                           or (indent == volumes_indent
+                                               and not (stripped == '-' or stripped.startswith('- ')))):
+            volumes_indent = None
+        if stripped == 'volumes:':
+            volumes_indent = indent
+            i += 1
+            continue
+        if stripped.startswith('volumes:'):
+            raise ValueError(f'volumes の書き方を読めません: {stripped}')
+        if volumes_indent is None:
+            i += 1
+            continue
+        if stripped.startswith('- type:'):
+            kind = stripped[len('- type:'):].strip()
+            if not re.fullmatch(r'[a-z]+', kind):
+                raise ValueError(f'volumes の書き方を読めません: {stripped}')
+            fields = {}
+            j = i + 1
+            while j < len(lines):
+                inner = lines[j]
+                inner_indent = len(inner) - len(inner.lstrip(' '))
+                if inner.strip() and (inner_indent <= indent or inner.strip().startswith('- ')):
+                    break
+                if ':' in inner:
+                    key, _, value = inner.strip().partition(':')
+                    fields[key.strip()] = value.strip()
+                j += 1
+            if kind == 'bind' and fields.get('read_only') != 'true':
+                source = fields.get('source', '')
+                match = re.match(r'\$\{(\w+)', source)
+                found.add(match.group(1) if match else source)
+            i = j
+            continue
+        # 引用・空白を含む書き方などは読めないので、黙って落とさずに止める（突き合わせが赤にならなくなるため）。
+        part = r'(?:\$\{[^}]*\}|[^:\s"\'$])+'
+        match = re.match(r'- (' + part + r'):((?:' + part + r'|:)+)$', stripped)
+        if not match:
+            raise ValueError(f'volumes の書き方を読めません: {stripped}')
+        if not re.search(r':ro$', match.group(2)):
+            name = re.match(r'\$\{(\w+)', match.group(1))
+            found.add(name.group(1) if name else match.group(1))
+        i += 1
+    return found
+
+
+class LaunchIdentityTests(LaunchCase):
+    """#281: 本起動のたびに起動の身元情報（イメージ ID・プロジェクト名・.c3c の指紋）を作り、本起動にだけ渡して後で消す。
+    置き場がその起動の rw のマウントから届くときは渡さない。渡すかどうかで起動は止めない。"""
+
+    def identity_dir(self, path=None):
+        return self.state_dir / 'launch-identity' / self.project_name(path)
+
+    def launch_files(self, path=None):
+        directory = self.identity_dir(path)
+        return sorted(p.name for p in directory.glob('launch.*')) if directory.is_dir() else []
+
+    def reset_conf(self, *, codex=False):
+        shutil.rmtree(self.conf, ignore_errors=True)
+        self.conf.mkdir()
+        (self.conf / 'packages.txt').write_text('htop\n')
+        if codex:
+            (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\n')
+            (self.conf / 'codex-version.txt').write_text(SUPPORTED + '\n')
+            (self.conf / 'node-version.txt').write_text('22\n')
+
+    def main_identity(self, result):
+        """本起動に渡った身元情報のパスと、記録した中身を返す。"""
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (run,) = self.main_runs()
+        path = run['env']['C3C_LAUNCH_IDENTITY_FILE']
+        self.assertTrue(path, result.stderr)
+        self.assertTrue(run.get('identity', {}).get('exists'), run)
+        return run, path, json.loads(run['identity']['content'])
+
+    def assert_withheld(self, result, key=None):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (run,) = self.main_runs()
+        self.assertFalse(run['env']['C3C_LAUNCH_IDENTITY_FILE'], run['env'])
+        lines = [line for line in result.stderr.splitlines() if line.startswith('INFO: 起動の身元情報を渡しません（')]
+        self.assertEqual(len(lines), 1, result.stderr)
+        if key:
+            self.assertIn(key, lines[0])
+        self.assertEqual(self.launch_files(), [])
+
+    def fake_command(self, name, script):
+        fake_bin = self.root / ('fake-' + name)
+        fake_bin.mkdir(exist_ok=True)
+        (fake_bin / name).write_text(script)
+        (fake_bin / name).chmod(0o755)
+        return str(fake_bin) + ':' + self.env['PATH']
+
+    def fake_mktemp(self, action):
+        """起動の身元情報のテンプレート（launch. で始まる名前）のときだけ、本物の mktemp でファイルを作ってから action を
+        行う mktemp（f は mktemp が出した名前）。"""
+        real = shutil.which('mktemp')
+        return self.fake_command('mktemp', '#!/bin/sh\n'
+                                 'case "$*" in launch.*|*/launch.*) ;; *) exec ' + real + ' "$@" ;; esac\n'
+                                 'f=$(' + real + ' "$@") || exit 1\n' + action + '\n')
+
+    def test_main_run_gets_launch_identity(self):
+        cases = (('claude', ('claude',)), ('claude -b', ('claude', '-b')), ('codex', ('codex',)))
+        for label, args in cases:
+            with self.subTest(case=label):
+                self.reset_conf(codex=label == 'codex')
+                if label == 'codex':
+                    self.approve_codex()
+                self.state['image_id'] = 'cd' * 32
+                rc, reference = reference_fingerprint(self.conf, self.env)
+                self.assertEqual(rc, 0)
+                result = self.run_c3c(*args, str(self.proj))
+                run, path, doc = self.main_identity(result)
+                content = run['identity']['content']
+                self.assertTrue(content.endswith('}\n'), content)
+                self.assertEqual(content.count('\n'), 1, content)
+                self.assertEqual(list(doc), IDENTITY_KEYS)
+                self.assertEqual(doc['version'], 1)
+                self.assertEqual(doc['image_id'], 'cd' * 32)
+                project = run['args'][run['args'].index('-p') + 1]
+                self.assertEqual(doc['project_name'], project)
+                self.assertEqual(doc['project_config_sha256'], reference)
+                self.assertEqual(run['identity']['mode'], '0o600')
+                self.assertTrue(path.startswith(str(self.state_dir / 'launch-identity' / project / 'launch.')), path)
+                self.assertFalse(os.path.lexists(path))
+                self.assertIn('INFO: 起動の身元情報を /etc/c3c/launch-identity.json に読み取り専用で渡します', result.stderr)
+
+    def test_identity_image_id_null_when_not_pinned(self):
+        self.state['pin_inspect_rc'] = 125
+        result = self.run_c3c('claude', str(self.proj))
+        run, path, doc = self.main_identity(result)
+        self.assertIsNone(doc['image_id'])
+        self.assertEqual(doc['project_name'], self.project_name())
+        self.assertRegex(doc['project_config_sha256'], r'^[0-9a-f]{64}$')
+
+    def test_identity_fingerprint_matches_reference_with_symlinks(self):
+        outside = self.root / 'outside'
+        (outside / 'dir').mkdir(parents=True)
+        (outside / 'file.txt').write_text('outside\n')
+        (outside / 'dir' / 'inner.txt').write_text('inner\n')
+        self.reset_conf()
+        (self.conf / 'fp-file-link').symlink_to(outside / 'file.txt')
+        (self.conf / 'fp-dir-link').symlink_to(outside / 'dir')
+        (self.conf / 'fp-nested' / 'deeper').mkdir(parents=True)
+        (self.conf / 'fp-nested' / 'deeper' / 'leaf.txt').write_text('leaf\n')
+        (self.conf / 'fp-empty').write_text('')
+        rc, reference = reference_fingerprint(self.conf, self.env)
+        self.assertEqual(rc, 0)
+        self.assertRegex(reference, r'^[0-9a-f]{64}$')
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertEqual(self.main_identity(result)[2]['project_config_sha256'], reference)
+        shutil.rmtree(self.conf)
+        self.conf.mkdir()
+        self.assertEqual(reference_fingerprint(self.conf, self.env), (0, EMPTY_C3C_FINGERPRINT))
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertEqual(self.main_identity(result)[2]['project_config_sha256'], EMPTY_C3C_FINGERPRINT)
+
+    def test_identity_fingerprint_null_cases(self):
+        cases = ['missing', 'broken symlink']
+        if os.geteuid() != 0:
+            cases.append('unreadable file')
+        for label in cases:
+            with self.subTest(case=label):
+                self.reset_conf()
+                if label == 'missing':
+                    shutil.rmtree(self.conf)
+                elif label == 'broken symlink':
+                    (self.conf / 'fp-broken').symlink_to(self.root / 'nonexistent')
+                else:
+                    (self.conf / 'fp-unreadable').write_text('secret\n')
+                    (self.conf / 'fp-unreadable').chmod(0)
+                self.assertNotEqual(reference_fingerprint(self.conf, self.env)[0], 0)
+                result = self.run_c3c('claude', str(self.proj))
+                run, path, doc = self.main_identity(result)
+                self.assertIsNone(doc['project_config_sha256'])
+                self.assertEqual(doc['project_name'], self.project_name())
+
+    def test_identity_fingerprint_null_when_a_scan_fails(self):
+        real = shutil.which('readlink')
+        path = self.fake_command('readlink', '#!/bin/sh\n'
+                                 'case "$(pwd -P)" in */.c3c) exit 1 ;; esac\n'
+                                 'exec ' + real + ' "$@"\n')
+        (self.root / 'outside.txt').write_text('outside\n')
+        (self.conf / 'fp-link').symlink_to(self.root / 'outside.txt')
+        rc, reference = reference_fingerprint(self.conf, dict(self.env, PATH=path))
+        self.assertEqual(rc, 0)  # 参照のコマンドは symlink の一覧の段の失敗を隠す
+        self.assertRegex(reference, r'^[0-9a-f]{64}$')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+        self.assertIsNone(self.main_identity(result)[2]['project_config_sha256'])
+
+    def test_identity_env_created_at_first_snapshot_is_read(self):
+        # .c3c/env を読むかは 1 回目の snapshot の後に決める（PR 後レビューの Codex I2）。1 回目の snapshot の最初の段
+        # （.c3c への道筋の最初の find）で env ができる場面: env を読まないまま env 入りの指紋を渡さない。
+        self.reset_conf()  # env の無い .c3c から始める
+        env_file = self.conf / 'env'
+        marker = self.root / 'env-created'
+        real = shutil.which('find')
+        path = self.fake_command('find', '#!/bin/sh\n'
+                                 'case "$*" in *"-maxdepth 0 -printf %y %i %C@"*)\n'
+                                 '  if [ ! -e ' + shlex.quote(str(marker)) + ' ]; then\n'
+                                 '    : > ' + shlex.quote(str(marker)) + '\n'
+                                 "    printf 'TZ=Etc/GMT+7\\n' > " + shlex.quote(str(env_file)) + '\n'
+                                 '  fi ;;\n'
+                                 'esac\n'
+                                 'exec ' + real + ' "$@"\n')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+        self.assertTrue(marker.exists())
+        run, _, doc = self.main_identity(result)
+        self.assertEqual(run['env']['TZ'], 'Etc/GMT+7', result.stderr)
+        self.assertEqual(reference_fingerprint(self.conf, self.env), (0, doc['project_config_sha256']))
+        self.assertIn('env', [p.name for p in self.conf.iterdir()])
+
+    def test_identity_withheld_when_reachable_from_rw_mount(self):
+        local = self.home / '.local'
+        extra = self.root / 'extra'
+
+        def reset():
+            if local.is_symlink():
+                local.unlink()
+            elif local.exists():
+                shutil.rmtree(local)
+            claude = self.home / '.claude'
+            if claude.is_symlink():
+                claude.unlink()
+                claude.mkdir()
+            shutil.rmtree(extra, ignore_errors=True)
+            shutil.rmtree(self.proj / 'local', ignore_errors=True)
+            shutil.rmtree(self.root / 'elsewhere', ignore_errors=True)
+            (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\n')
+
+        def extra_is_state():
+            (local / 'state').mkdir(parents=True)
+            (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nEXTRA_MOUNT={local / "state"}\n')
+            return 'claude'
+
+        def shared_is_local():
+            local.mkdir()
+            (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nSHARED_MOUNT={local}\n')
+            return 'claude'
+
+        def codex_dir_is_state():
+            (local / 'state').mkdir(parents=True, mode=0o700)
+            local.chmod(0o700)
+            (local / 'state').chmod(0o700)
+            (self.conf / 'env').write_text(f'CODEX_DIR={local / "state"}\n')
+            self.approve_codex()
+            return 'codex'
+
+        def local_points_into_project():
+            (self.proj / 'local').mkdir()
+            local.symlink_to(self.proj / 'local')
+            return 'claude'
+
+        def symlink_step_inside_extra():
+            # 置き場の実体は rw の外にあるが、途中の段（symlink）が EXTRA_MOUNT の中にある。
+            (self.root / 'elsewhere').mkdir()
+            extra.mkdir()
+            (extra / 'link').symlink_to(self.root / 'elsewhere')
+            local.symlink_to(extra / 'link')
+            (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nEXTRA_MOUNT={extra}\n')
+            return 'claude'
+
+        def claude_dir_points_at_state():
+            (local / 'state').mkdir(parents=True)
+            shutil.rmtree(self.home / '.claude')
+            (self.home / '.claude').symlink_to(local / 'state')
+            return 'claude'
+
+        cases = (
+            ('EXTRA_MOUNT', extra_is_state),
+            ('SHARED_MOUNT', shared_is_local),
+            ('CODEX_DIR', codex_dir_is_state),
+            ('CONTEXT', local_points_into_project),
+            ('EXTRA_MOUNT', symlink_step_inside_extra),
+            ('CLAUDE_CONFIG_DIR', claude_dir_points_at_state),
+        )
+        for key, setup in cases:
+            with self.subTest(case=setup.__name__):
+                reset()
+                agent = setup()
+                result = self.run_c3c(agent, str(self.proj))
+                self.assert_withheld(result, key)
+
+    def test_identity_withheld_when_rw_source_is_bind_alias(self):
+        local = self.home / '.local'
+        alias = self.root / 'alias'
+        local.mkdir()
+        alias.mkdir()
+        if shutil.which('unshare') is None:
+            self.skipTest('unshare がありません')
+        probe = subprocess.run(['unshare', '--user', '--map-root-user', '--mount', 'sh', '-c', 'mount --bind "$1" "$2"',
+                                'sh', str(local), str(alias)], capture_output=True, text=True)
+        if probe.returncode != 0:
+            self.skipTest('unshare --user --mount か mount --bind を使えません: ' + probe.stderr.strip())
+        (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nEXTRA_MOUNT={alias}\n')
+        prefix = ('unshare', '--user', '--map-root-user', '--mount', 'bash', '-c',
+                  'mount --bind "$1" "$2" && shift 2 && exec bash "$@"', 'sh', str(local), str(alias))
+        result = self.run_entry(self.c3c, 'claude', str(self.proj), command_prefix=prefix)
+        self.assert_withheld(result, 'EXTRA_MOUNT')
+
+    def test_identity_path_cannot_be_injected(self):
+        (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nC3C_LAUNCH_IDENTITY_FILE=/evil\n')
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertIn('キー C3C_LAUNCH_IDENTITY_FILE は c3c が解釈しないため無視します', result.stderr)
+        run, path, doc = self.main_identity(result)
+        self.assertTrue(path.startswith(str(self.identity_dir()) + '/launch.'), path)
+        (self.home / '.local/state').mkdir(parents=True, exist_ok=True)
+        (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nEXTRA_MOUNT={self.home / ".local/state"}\n')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'C3C_LAUNCH_IDENTITY_FILE': '/evil'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (run,) = self.main_runs()
+        self.assertEqual(run['env']['C3C_LAUNCH_IDENTITY_FILE'], '')
+
+    def test_identity_leaves_other_launch_files(self):
+        directory = self.identity_dir()
+        directory.mkdir(parents=True)
+        (directory / 'launch.other').write_text('x')
+        result = self.run_c3c('claude', str(self.proj))
+        run, path, doc = self.main_identity(result)
+        self.assertNotEqual(path, str(directory / 'launch.other'))
+        self.assertEqual((directory / 'launch.other').read_text(), 'x')
+        self.assertEqual(self.launch_files(), ['launch.other'])
+
+    def test_identity_removed_after_failed_run(self):
+        self.state['run_rc'] = 3
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertEqual(result.returncode, 3, result.stderr)
+        (run,) = self.main_runs()
+        self.assertTrue(run['identity']['exists'], run)
+        self.assertFalse(os.path.lexists(run['env']['C3C_LAUNCH_IDENTITY_FILE']))
+        self.assertEqual(self.launch_files(), [])
+
+    def test_identity_removed_when_launcher_gets_signal(self):
+        for sig in ('INT', 'TERM', 'HUP'):
+            with self.subTest(signal=sig):
+                self.state['signal_parent'] = sig
+                result = self.run_c3c('claude', str(self.proj))
+                self.assertEqual(result.returncode, SIGNAL_EXIT[sig], result.stderr)
+                (run,) = self.main_runs()
+                self.assertTrue(run['identity']['exists'], run)
+                self.assertFalse(os.path.lexists(run['env']['C3C_LAUNCH_IDENTITY_FILE']))
+                self.assertEqual(self.launch_files(), [])
+
+    def test_identity_removed_when_launcher_gets_two_signals(self):
+        # 端末を閉じると、launcher に SIGHUP が 2 回続けて届く。1 回目の後始末の途中に 2 回目が来ても残さない。
+        # 残るかどうかは間隔で変わるので、いくつかの間隔でくり返す（ログアウトの TERM の後の HUP も見る）。
+        # 信号の trap が無いと 0.05〜0.5ms で、後始末の先頭の無視だけだと 0.01〜0.05ms で残った（このホストで測った）。
+        # 補助の試験: 赤になるかは間隔とホストの速さで変わる。後始末の途中に信号が届く場面は、結果の決まる
+        # test_identity_removed_when_signal_arrives_during_cleanup が見る。
+        # 本起動の子が信号の後も残る形と、1 回目で死ぬ形の両方で見る（偽の podman の signal_group）。
+        helper = self.root / 'signal-helper.py'
+        helper.write_text(SIGNAL_HELPER)
+        for sender, signals, gap, attempt in itertools.product(
+                ('podman', 'helper'), (('HUP', 'HUP'), ('TERM', 'HUP')),
+                (0.00001, 0.00002, 0.00003, 0.00005, 0.0001, 0.0002, 0.0005), range(2)):
+            with self.subTest(sender=sender, signals=signals, gap=gap, attempt=attempt):
+                for left in self.identity_dir().glob('launch.*'):
+                    left.unlink()  # 前の回に残ったものを数えない
+                self.state['signal_group'] = {'sender': sender, 'signals': list(signals), 'gap': gap,
+                                              'helper': str(helper)}
+                result = self.run_c3c('claude', str(self.proj))
+                # 2 つの信号が本起動の終わる前に揃うと、bash は番号の小さい HUP の trap を先に走らせる。
+                self.assertIn(result.returncode, {SIGNAL_EXIT[s] for s in signals}, result.stderr)
+                (run,) = self.main_runs()
+                self.assertTrue(run['identity']['exists'], run)
+                self.assertEqual(self.launch_files(), [])
+
+    def test_launcher_waits_for_main_run_on_signal(self):
+        # launcher にだけ INT・TERM・HUP が届いても、本起動のコマンドが終わるまで待ってから終わる（2026-12-11 に jj1xgo が
+        # この振る舞いを選んだ）。渡す起動・渡さない起動・ファイルを作れない起動のどれでも同じにする。
+        local = self.home / '.local'
+        paths = {
+            'published': ({}, None),
+            'withheld': ({}, f'CODEX_DIR={self.codex_dir}\nEXTRA_MOUNT={local / "state"}\n'),
+            'creation failed': ({'PATH': self.fake_mktemp('exit 1')}, None),
+        }
+        original_env = (self.conf / 'env').read_text()
+        out = self.root / 'linger.json'
+        for label, (env_extra, conf_env) in paths.items():
+            (self.conf / 'env').write_text(conf_env or original_env)
+            for sig in ('INT', 'TERM', 'HUP'):
+                with self.subTest(path=label, signal=sig):
+                    self.state.update({'signal_parent': sig, 'run_linger': 0.5, 'linger_out': str(out)})
+                    result = self.run_c3c('claude', str(self.proj), env_extra=env_extra)
+                    self.assertEqual(json.loads(out.read_text()), {'launcher_gone_after': None}, result.stderr)
+                    self.assertEqual(result.returncode, SIGNAL_EXIT[sig], result.stderr)
+                    self.assertEqual(len(self.main_runs()), 1)
+                    self.assertEqual(self.launch_files(), [])
+
+    def test_identity_removed_when_signal_arrives_during_cleanup(self):
+        # 本起動が普通に終わった後の後始末（EXIT の trap の rm）の途中に信号が来ても、rm が死なずにファイルを消す。
+        # 偽の rm は、身元情報の置き場を消すときだけ、自分のプロセスグループ（launcher を含む）に信号を送ってから本物の rm になる。
+        real = shutil.which('rm')
+        for sig in ('HUP', 'TERM', 'INT'):
+            with self.subTest(signal=sig):
+                for left in self.identity_dir().glob('launch.*'):
+                    left.unlink()  # 前の回に残ったものを数えない
+                path = self.fake_command('rm', '#!/bin/sh\n'
+                                         'case "$*" in */launch-identity/*) kill -s ' + sig + ' 0 ;; esac\n'
+                                         'exec ' + real + ' "$@"\n')
+                result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+                (run,) = self.main_runs()
+                self.assertTrue(run['identity']['exists'], run)
+                self.assertEqual(self.launch_files(), [])
+                self.assertEqual(result.returncode, 0, result.stderr)  # 終了コードは本 run のまま
+
+    def test_identity_removed_when_creation_fails_midway(self):
+        path = self.fake_mktemp('exit 1')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+        self.assert_withheld(result)
+
+    def test_identity_removed_when_signal_arrives_before_publish(self):
+        for sig in ('TERM', 'INT', 'HUP'):
+            with self.subTest(signal=sig):
+                path = self.fake_mktemp('pid=${f##*launch.}; pid=${pid%%.*}\n'
+                                        'kill -s ' + sig + ' "$pid"\nsleep 0.5\nprintf \'%s\\n\' "$f"')
+                result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.main_runs(), [])
+                time.sleep(1)
+                self.assertTrue(self.identity_dir().is_dir())
+                self.assertEqual(self.launch_files(), [])
+
+    def test_identity_removed_when_write_fails(self):
+        if os.geteuid() == 0:
+            self.skipTest('root は mode 400 のファイルにも書ける')
+        path = self.fake_mktemp('chmod 400 "$f"\nprintf \'%s\\n\' "$f"')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+        self.assert_withheld(result)
+
+    def test_identity_withheld_when_dir_cannot_be_made(self):
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / 'launch-identity').write_text('')
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (run,) = self.main_runs()
+        self.assertFalse(run['env']['C3C_LAUNCH_IDENTITY_FILE'], run['env'])
+        self.assertIn('INFO: 起動の身元情報を渡しません（', result.stderr)
+
+    def outside_tree(self, top):
+        """top とその下の項目の（相対パス, mode）の一覧（symlink は辿らない）。"""
+        return sorted((str(p.relative_to(top)), oct(p.lstat().st_mode)) for p in [top, *top.rglob('*')])
+
+    def test_identity_store_symlink_is_not_followed(self):
+        # 置き場の途中（launch-identity かプロジェクトのディレクトリ）が symlink なら、辿って作らず・chmod せず、渡さない
+        # （PR 後レビューの Codex I3）。リンク先の中身と mode は変わらない。
+        store = self.state_dir / 'launch-identity'
+        for part in ('launch-identity', 'project'):
+            with self.subTest(part=part):
+                if store.is_symlink():
+                    store.unlink()
+                shutil.rmtree(store, ignore_errors=True)
+                outside = self.root / ('outside-' + part)
+                (outside / 'sub').mkdir(parents=True)
+                (outside / 'keep').write_text('keep\n')
+                outside.chmod(0o755)
+                if part == 'launch-identity':
+                    self.state_dir.mkdir(parents=True, exist_ok=True)
+                    store.symlink_to(outside)
+                else:
+                    store.mkdir(parents=True)
+                    self.identity_dir().symlink_to(outside)
+                before = self.outside_tree(outside)
+                result = self.run_c3c('claude', str(self.proj))
+                self.assert_withheld(result, 'symlink')
+                self.assertEqual(self.outside_tree(outside), before)
+
+    def swap_target(self):
+        """差し替え先の外のディレクトリ（中身と mode を後で比べる）と、その時点の一覧を返す。"""
+        outside = self.root / 'outside'
+        (outside / 'sub').mkdir(parents=True)
+        (outside / 'keep').write_text('keep\n')
+        outside.chmod(0o755)
+        return outside, self.outside_tree(outside)
+
+    def assert_withheld_outside_kept(self, result, outside, before):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (run,) = self.main_runs()
+        self.assertFalse(run['env']['C3C_LAUNCH_IDENTITY_FILE'], run['env'])
+        self.assertIn('INFO: 起動の身元情報を渡しません（', result.stderr)
+        self.assertEqual(self.outside_tree(outside), before)
+
+    def test_identity_store_swapped_when_creation_starts_is_not_followed(self):
+        # 置き場を確かめた後、作る段の始め（state ディレクトリの mkdir -p。5822f7a では置き場の mkdir -p）で launch-identity が
+        # symlink に差し替わっても、作る段（launch_identity_enter()）が辿らない（launch_identity_check_dir() の判定より後）。
+        store = self.state_dir / 'launch-identity'
+        outside, before = self.swap_target()
+        marker = self.root / 'swapped'
+        q = shlex.quote
+        script = ('#!/bin/sh\n'
+                  'case "$*" in ' + q('-p -- ' + str(self.state_dir)) + '|' + q('-p -- ' + str(self.identity_dir())) + ')\n'
+                  '  if [ ! -e ' + q(str(marker)) + ' ]; then\n'
+                  '    : > ' + q(str(marker)) + '\n'
+                  '    if [ -d ' + q(str(store)) + ' ]; then mv ' + q(str(store)) + ' ' + q(str(store) + '.moved') + '; fi\n'
+                  '    ln -s ' + q(str(outside)) + ' ' + q(str(store)) + '\n'
+                  '  fi ;;\n'
+                  'esac\n'
+                  'exec ' + shutil.which('mkdir') + ' "$@"\n')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': self.fake_command('mkdir', script)})
+        self.assertTrue(marker.exists())
+        self.assert_withheld_outside_kept(result, outside, before)
+
+    def test_identity_store_swapped_after_lstat_is_not_followed(self):
+        # 置き場の段を lstat で確かめた直後に symlink へ差し替えても、入った先の device と inode を照らして辿らない
+        # （cd -P の PWD は文字列で解決した名前で、入った先を表さない）。
+        outside, before = self.swap_target()
+        marker = self.root / 'swapped'
+        q = shlex.quote
+        script = ('#!/bin/sh\n'
+                  'out=$(' + shutil.which('stat') + ' "$@"); rc=$?\n'
+                  'case "$*" in *"%F %d:%i -- ./launch-identity")\n'
+                  '  if [ ! -e ' + q(str(marker)) + ' ]; then\n'
+                  '    : > ' + q(str(marker)) + '\n'
+                  '    mv launch-identity launch-identity.moved && ln -s ' + q(str(outside)) + ' launch-identity\n'
+                  '  fi ;;\n'
+                  'esac\n'
+                  "printf '%s\\n' \"$out\"\n"
+                  'exit $rc\n')
+        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': self.fake_command('stat', script)})
+        self.assertTrue(marker.exists())
+        self.assert_withheld_outside_kept(result, outside, before)
+
+    def test_identity_cleanup_does_not_follow_store_swapped_during_run(self):
+        # 本起動の間に launch-identity が symlink に差し替わっても、後始末はリンクを辿って launch.<PID>.* を消さない。
+        outside = self.root / 'outside'
+        outside.mkdir()
+        self.state['swap_store_on_run'] = {'store': str(self.state_dir / 'launch-identity'), 'outside': str(outside),
+                                           'project': self.project_name()}
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(list((outside / self.project_name()).glob('launch.*.decoy'))), 1)
+        self.assertIn('WARNING: 起動の身元情報のファイルを削除できません', result.stderr)
+
+    def test_rw_mount_sources_are_all_checked(self):
+        found = set()
+        for path in sorted(REPO.glob('compose*.yml')):
+            found |= compose_rw_bind_sources(path.read_text())
+        self.assertEqual(found, RW_MOUNT_SOURCE_KEYS)
+        match = re.search(r'^RW_MOUNT_SOURCE_KEYS=\(([^)]*)\)', (REPO / 'c3c').read_text(), re.M)
+        self.assertIsNotNone(match, 'c3c に RW_MOUNT_SOURCE_KEYS がありません')
+        self.assertEqual(set(match.group(1).split()), RW_MOUNT_SOURCE_KEYS)
+
+    def test_rw_bind_parser_rejects_unknown_volume_syntax(self):
+        # 読めない書き方（引用した短い書式など）の rw の bind を黙って落とすと、上の突き合わせが赤にならない。
+        head = 'services:\n  a:\n    volumes:\n'
+        self.assertEqual(compose_rw_bind_sources(head + '      - ${EXTRA_MOUNT:-/dev/null}:/extra\n'), {'EXTRA_MOUNT'})
+        self.assertEqual(compose_rw_bind_sources(head + '      - /dev/null:/x:ro\n'), set())
+        for entry in ('- "/tmp/with space:/data"', "- '${X}:/data'", '- /tmp/with space:/data', '- named'):
+            with self.subTest(entry=entry):
+                with self.assertRaises(ValueError):
+                    compose_rw_bind_sources(head + '      ' + entry + '\n')
+        # volumes: と同じインデントのリスト、行末のコメント（PR 後レビューの Codex M1）も読む。
+        long_form = '      - type: bind{}\n        source: ${{CODEX_DIR}}{}\n        target: /x\n'
+        readable = {
+            'same indent': 'services:\n  a:\n    volumes:\n    - ${SHARED_MOUNT:-/dev/null}:/shared\n',
+            'comment after type': head + long_form.format('  # rw', ''),
+            'comment after source': head + long_form.format('', '  # rw'),
+            'comment after volumes': 'services:\n  a:\n    volumes:  # mounts\n      - ${EXTRA_MOUNT:-/dev/null}:/extra  # rw\n',
+        }
+        expected = {'same indent': {'SHARED_MOUNT'}, 'comment after type': {'CODEX_DIR'},
+                    'comment after source': {'CODEX_DIR'}, 'comment after volumes': {'EXTRA_MOUNT'}}
+        for label, text in readable.items():
+            with self.subTest(readable=label):
+                self.assertEqual(compose_rw_bind_sources(text), expected[label])
+        # 読めない書き方（流れの書式、引用した type）は止める。
+        unreadable = {
+            'flow': 'services:\n  a:\n    volumes: [${EXTRA_MOUNT}:/extra]\n',
+            'quoted type': head + '      - type: "bind"\n        source: ${CODEX_DIR}\n        target: /x\n',
+            # volumes: と同じインデントで、項目の - だけを 1 行に置く書き方（PR 後の確認限定巡の Codex M1）。
+            'dash alone same indent': 'services:\n  a:\n    volumes:\n    -\n      type: bind\n      source: ${CODEX_DIR}\n'
+                                      '      target: /x\n',
+        }
+        for label, text in unreadable.items():
+            with self.subTest(unreadable=label):
+                with self.assertRaises(ValueError):
+                    compose_rw_bind_sources(text)
+
+    def test_check_writes_no_identity(self):
+        result = self.run_c3c('--check', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.state_dir / 'launch-identity').exists())
+
+    def test_clean_removes_launch_identity_dir(self):
+        mine = self.identity_dir()
+        mine.mkdir(parents=True)
+        (mine / 'launch.1.x').write_text('x')
+        other = self.state_dir / 'launch-identity' / 'other-0123abcd'
+        other.mkdir()
+        (other / 'launch.1.x').write_text('y')
+        result = self.run_c3c('--clean', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(mine.exists())
+        self.assertEqual((other / 'launch.1.x').read_text(), 'y')
+
+    def test_clean_does_not_follow_store_symlink(self):
+        # --clean <dir> は置き場の途中の symlink を辿らない（PR 後レビューの Codex I3）。launch-identity が symlink なら
+        # リンク先の <PROJECT_NAME> を消さず、プロジェクトのディレクトリが symlink ならリンクだけを消す。
+        store = self.state_dir / 'launch-identity'
+        for part in ('launch-identity', 'project'):
+            with self.subTest(part=part):
+                if store.is_symlink():
+                    store.unlink()
+                shutil.rmtree(store, ignore_errors=True)
+                outside = self.root / ('outside-' + part)
+                kept = outside / self.project_name() / 'keep'
+                kept.parent.mkdir(parents=True)
+                kept.write_text('keep\n')
+                if part == 'launch-identity':
+                    self.state_dir.mkdir(parents=True, exist_ok=True)
+                    store.symlink_to(outside)
+                else:
+                    store.mkdir(parents=True)
+                    self.identity_dir().symlink_to(outside / self.project_name())
+                result = self.run_c3c('--clean', str(self.proj))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(kept.read_text(), 'keep\n')
+                if part == 'project':
+                    self.assertFalse(os.path.lexists(self.identity_dir()))
+
+    def test_clean_all_removes_every_launch_identity_dir(self):
+        # 引数なしの --clean は、ほかの承認記録と同じく全プロジェクト分の置き場を消す（SIGKILL で残ったファイルも回収する）。
+        for name in (self.project_name(), 'other-0123abcd'):
+            directory = self.state_dir / 'launch-identity' / name
+            directory.mkdir(parents=True)
+            (directory / 'launch.1.x').write_text('x')
+        result = self.run_c3c('--clean')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.state_dir / 'launch-identity').exists())
 
 
 DIGEST = '0123456789abcdef' * 4

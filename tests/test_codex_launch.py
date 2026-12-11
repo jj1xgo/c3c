@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -44,14 +45,61 @@ record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_AGENT', 'CC_CODEX_START_MODE', 'CC_CODEX_READ_ONLY',
                                                   'CODEX_MCP_APPROVAL_FILE', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'C3C_CODEX_PLUGINS_SOURCE', 'CC_CLAUDE_START_MODE',
-                                                  'CLAUDE_PROJECT_APPROVAL_FILE', 'CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF')},
+                                                  'CLAUDE_PROJECT_APPROVAL_FILE', 'CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF',
+                                                  'C3C_LAUNCH_IDENTITY_FILE')},
           'plugins_mountpoint': os.path.isdir(os.path.join(os.environ.get('CODEX_DIR') or '/nonexistent',
                                                            'plugins', 'cache'))}
+# #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
+is_preflight = any(a.endswith('compose.codex-preflight.yml') for a in args)
+if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
+    identity_path = os.environ['C3C_LAUNCH_IDENTITY_FILE']
+    record['identity'] = {'exists': os.path.isfile(identity_path)}
+    if record['identity']['exists']:
+        record['identity']['mode'] = oct(os.stat(identity_path).st_mode & 0o777)
+        with open(identity_path, 'rb') as handle:
+            record['identity']['content'] = handle.read().decode('utf-8', 'replace')
 with open(os.path.join(root, 'calls'), 'a') as out:
     out.write(json.dumps(record) + '\\n')
 def save():
     with open(state_path, 'w') as handle:
         json.dump(state, handle)
+def change_during_preflight():
+    # #281: 検査用コンテナの間に .c3c が変わる場面。modify は 1 行足し、restore は別の中身を書いてから元に戻す。
+    if state.get('modify_on_preflight'):
+        with open(state['modify_on_preflight'], 'a') as handle:
+            handle.write('# changed during launch\\n')
+    if state.get('restore_on_preflight'):
+        with open(state['restore_on_preflight'], 'rb') as handle:
+            original = handle.read()
+        with open(state['restore_on_preflight'], 'wb') as handle:
+            handle.write(b'# changed during launch\\n')
+        with open(state['restore_on_preflight'], 'wb') as handle:
+            handle.write(original)
+    # swap は symlink を別の先へ張り替えてから元の先へ戻す（new は新しい symlink で、mv は元の symlink を名前の変更で戻す）。
+    swap = state.get('swap_on_preflight')
+    if swap:
+        link, other = swap['link'], swap['other']
+        original = os.readlink(link)
+        if swap['how'] == 'mv':
+            os.rename(link, link + '.saved')
+            os.symlink(other, link)
+            os.unlink(link)
+            os.rename(link + '.saved', link)
+        else:
+            os.symlink(other, link + '.tmp')
+            os.replace(link + '.tmp', link)
+            os.symlink(original, link + '.tmp')
+            os.replace(link + '.tmp', link)
+    # rename_swap はディレクトリを、名前の変更で中身の違うディレクトリと入れ替えてから元に戻す。
+    rename_swap = state.get('rename_swap_on_preflight')
+    if rename_swap:
+        directory, other = rename_swap['dir'], rename_swap['other']
+        os.rename(directory, directory + '.saved')
+        os.rename(other, directory)
+        os.rename(directory, other)
+        os.rename(directory + '.saved', directory)
+    if state.get('touch_on_preflight'):
+        open(state['touch_on_preflight'], 'w').close()
 head = ' '.join(args[:2])
 if head == 'images --all':
     print('[]')
@@ -62,7 +110,7 @@ elif head == 'image inspect':
         sys.exit(125)
     fmt = args[args.index('--format') + 1] if '--format' in args else ''
     if '{{.Id}}' in fmt:
-        # #278: --bypass の起動を固定する inspect。format の {{...}} を 1 つずつ値に置き換えて出すので、
+        # #278・#281: 本起動をイメージの ID に固定する inspect。format の {{...}} を 1 つずつ値に置き換えて出すので、
         # 実装が format から label を落とすと、その値も出ない。
         if state.get('pin_inspect_rc'):
             sys.exit(state['pin_inspect_rc'])
@@ -112,6 +160,7 @@ elif args[:1] == ['compose']:
         state['claude_label'] = state.get('build_claude_label', '1')
         save()
     elif verb == 'run' and any(a.endswith('compose.codex-preflight.yml') for a in args):
+        change_during_preflight()
         spec = state.get('claude_preflight' if os.environ.get('CC_AGENT') == 'claude' else 'preflight', {})
         sys.stdout.write(spec.get('stdout', ''))
         sys.stdout.flush()
@@ -151,6 +200,21 @@ def protocol(hash_value=HASH_A, count=None, servers=None, protocol_version=2, ex
            'count': len(servers) if count is None else count, 'servers': servers}
     doc.update(extra or {})
     return json.dumps(doc, ensure_ascii=False) + '\n'
+
+
+# #281: 起動の身元情報の .c3c の指紋の参照のコマンド（README「起動の身元情報」と同じもの。$1 は .c3c のパス）。
+# 期待値は c3c の実装を使わず、このコマンドで出す。
+REFERENCE_FINGERPRINT = r'''cd "$1" && [ -z "$(find -L . -type l)" ] && { find . -type l -print0 | LC_ALL=C sort -z | xargs -0 -r -I{} sh -c 'printf "%s -> " "$1"; readlink -f -- "$1"' sh {}; find -L . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; } | sha256sum'''
+# 空の .c3c の指紋（計画者が参照のコマンドで出した値。sha256sum が空の入力に出す 1 行の sha256）。
+EMPTY_C3C_FINGERPRINT = 'abcfa6a9d4df344d1781bc2560b5e4cdcae08b39ed303063535e7e1e926a304a'
+IDENTITY_KEYS = ['version', 'image_id', 'project_name', 'project_config_sha256']
+
+
+def reference_fingerprint(conf_dir, env):
+    """参照のコマンドを試験と同じ環境（PATH）で実行し、(終了コード, 先頭の欄) を返す。"""
+    result = subprocess.run(['bash', '-o', 'pipefail', '-c', REFERENCE_FINGERPRINT, 'sh', str(conf_dir)],
+                            env=env, capture_output=True, text=True)
+    return result.returncode, result.stdout.split(' ', 1)[0]
 
 
 class LaunchCase(unittest.TestCase):
@@ -388,7 +452,11 @@ class ImageLabelTests(LaunchCase):
                 self.assertEqual(len(self.compose_calls('build')), expect_builds)
                 self.assertEqual(len(self.preflight_calls()), 1)
                 self.assertEqual(len(self.main_runs()), 1)
-                order = [('build' if 'build' in c['args'] else 'inspect' if c['args'][:2] == ['image', 'inspect']
+                # #281: 本起動を固定する ID の inspect（{{.Id}}）は label の照合でなく、Codex の検査用コンテナの後に
+                # 走るので、label の inspect と分けて数える。
+                order = [('build' if 'build' in c['args']
+                          else 'pin' if c['args'][:2] == ['image', 'inspect'] and '{{.Id}}' in c['args']
+                          else 'inspect' if c['args'][:2] == ['image', 'inspect']
                           else 'run' if 'run' in c['args'] else 'other') for c in self.calls]
                 self.assertLess(max(i for i, o in enumerate(order) if o == 'inspect'),
                                 min(i for i, o in enumerate(order) if o == 'run'))
@@ -450,9 +518,11 @@ class PreflightTests(LaunchCase):
         idx = [i for i, a in enumerate(pre['args']) if a == '-f']
         self.assertTrue(pre['args'][idx[0] + 1].endswith('compose.yml'))
         self.assertTrue(any(pre['args'][i + 1].endswith(PREFLIGHT_OVERRIDE) for i in idx[1:]))
-        # #278: 起動するイメージの ID への固定は Claude の --bypass だけ。Codex の検査用コンテナと本起動には付けない。
-        for call in (pre, run):
-            self.assertFalse(any(x.endswith('compose.image-pin.yml') for x in call['args']), call['args'])
+        # #281: 本起動はビルドの後に読んだイメージの ID に固定する。Codex の検査用コンテナは固定の前に走るので名前で起動する。
+        self.assertFalse(any(x.endswith('compose.image-pin.yml') for x in pre['args']), pre['args'])
+        self.assertEqual(pre['env']['C3C_IMAGE_REF'], '')
+        self.assertEqual(sum(x.endswith('compose.image-pin.yml') for x in run['args']), 1, run['args'])
+        self.assertEqual(run['env']['C3C_IMAGE_REF'], 'ab' * 32)
 
     def test_read_only_flag_reaches_preflight_and_run(self):
         self.approve()
@@ -858,6 +928,175 @@ class HostPluginsTests(LaunchCase):
                                            env_extra={'EXTRA_MOUNT': '/' + str(self.home)})
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('WARNING: CODEX_HOST_PLUGINS の source', result.stdout + result.stderr)
+
+
+class LaunchIdentityPreflightTests(LaunchCase):
+    """#281: 起動の身元情報は本起動だけに渡し、起動の途中で .c3c が変わったら指紋を null にする。"""
+
+    def launch_codex(self):
+        self.approve()
+        return self.run_launcher('--agent', 'codex', str(self.proj))
+
+    def main_identity(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (run,) = self.main_runs()
+        self.assertTrue(run['env']['C3C_LAUNCH_IDENTITY_FILE'], result.stderr)
+        self.assertTrue(run['identity']['exists'], run)
+        return json.loads(run['identity']['content'])
+
+    def test_preflights_get_no_identity(self):
+        # 検査用コンテナに渡らないことだけを見る（本起動に渡ることは、ほかの試験が見る）。
+        result = self.launch_codex()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (pre,) = self.preflight_calls()
+        self.assertFalse(pre['env']['C3C_LAUNCH_IDENTITY_FILE'], pre)
+        # ゲートありの Claude の検査用コンテナ（対象 0 件の protocol は記録なしで通る）。
+        (self.proj / '.claude').mkdir()
+        (self.proj / '.claude' / 'settings.json').write_text('{"hooks": {}}')
+        gate = json.dumps({'protocol_version': 1, 'hash': HASH_A, 'count': 0, 'lines': []}) + '\n'
+        self.state.update({'claude_label': '1', 'claude_preflight': {'stdout': gate}})
+        result = self.run_launcher('--agent', 'claude', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (pre,) = self.preflight_calls()
+        self.assertEqual(pre['env']['CC_AGENT'], 'claude')
+        self.assertFalse(pre['env']['C3C_LAUNCH_IDENTITY_FILE'], pre)
+
+    def test_identity_fingerprint_null_when_c3c_changes_during_launch(self):
+        (self.conf / 'packages.txt').write_text('htop\n')
+        self.state['modify_on_preflight'] = str(self.conf / 'packages.txt')
+        result = self.launch_codex()
+        doc = self.main_identity(result)
+        self.assertIsNone(doc['project_config_sha256'])
+        self.assertEqual(doc['image_id'], 'ab' * 32)
+        self.assertIn('WARNING: .c3c が起動の途中で変わりました', result.stderr)
+
+    def test_identity_fingerprint_null_when_c3c_changed_and_restored(self):
+        # .c3c/env は Codex の起動に要る CODEX_DIR を残し、TZ=UTC の 1 行を足す。刻みを越えるため 0.1 秒待つ。
+        env_file = self.conf / 'env'
+        env_file.write_text(env_file.read_text() + 'TZ=UTC\n')
+        time.sleep(0.1)
+        before = reference_fingerprint(self.conf, self.env)
+        self.assertEqual(before[0], 0)
+        self.state['restore_on_preflight'] = str(env_file)
+        result = self.launch_codex()
+        self.assertEqual(reference_fingerprint(self.conf, self.env), before)
+        doc = self.main_identity(result)
+        self.assertIsNone(doc['project_config_sha256'])
+        self.assertIn('WARNING: .c3c が起動の途中で変わりました', result.stderr)
+
+    def link_conf(self):
+        """.c3c をプロジェクトの中の conf-a への symlink にし、中身の違う conf-b を並べる（conf-b の env は TZ を足す）。"""
+        real, other = self.proj / 'conf-a', self.proj / 'conf-b'
+        shutil.move(str(self.conf), str(real))
+        self.conf.symlink_to('conf-a')
+        shutil.copytree(real, other)
+        (other / 'env').write_text((real / 'env').read_text() + 'TZ=UTC\n')
+        return real, other
+
+    def assert_swap_detected(self, swap, target=None):
+        for how in ('new', 'mv'):
+            with self.subTest(how=how):
+                before = reference_fingerprint(target or self.conf, self.env)
+                self.assertEqual(before[0], 0)
+                self.state['swap_on_preflight'] = dict(swap, how=how)
+                result = self.launch_codex()
+                self.assertEqual(reference_fingerprint(target or self.conf, self.env), before)
+                doc = self.main_identity(result)
+                self.assertIsNone(doc['project_config_sha256'])
+                self.assertIn('WARNING: .c3c が起動の途中で変わりました', result.stderr)
+
+    def test_identity_fingerprint_null_when_c3c_link_swapped_and_restored(self):
+        # .c3c 自体が symlink のとき、起動の途中で張り替えて戻すと、中の項目は変わらなくても指紋を null にする。
+        _, other = self.link_conf()
+        self.assert_swap_detected({'link': str(self.conf), 'other': other.name})
+
+    def test_identity_fingerprint_null_when_intermediate_link_swapped_and_restored(self):
+        # 2 段の symlink（.c3c -> hop -> ../proj/conf-a）の途中の段を張り替えて戻しても見分ける。
+        _, other = self.link_conf()
+        self.conf.unlink()
+        self.conf.symlink_to('hop')
+        (self.proj / 'hop').symlink_to('../proj/conf-a')
+        self.assert_swap_detected({'link': str(self.proj / 'hop'), 'other': '../proj/' + other.name})
+
+    def test_identity_fingerprint_null_when_project_link_swapped_and_restored(self):
+        # プロジェクトを symlink のパスで起動したとき（WORKING_DIR は pwd -L）、そのパスの途中の symlink を張り替えて戻す。
+        shutil.copytree(self.proj, self.root / 'proj2', symlinks=True)
+        env2 = self.root / 'proj2' / '.c3c' / 'env'
+        env2.write_text(env2.read_text() + 'TZ=UTC\n')
+        link = self.root / 'plink'
+        link.symlink_to('proj')
+        self.proj = link  # 承認記録と launcher の引数を、symlink のパスのプロジェクト名にする
+        self.assert_swap_detected({'link': str(link), 'other': 'proj2'}, target=link / '.c3c')
+
+    def link_env(self):
+        """.c3c/env を、プロジェクト直下の hop を通した env-a への symlink にし（.c3c/env -> ../hop、hop -> env-a）、
+        TZ を足した env-b を並べる。"""
+        real, other = self.proj / 'env-a', self.proj / 'env-b'
+        shutil.move(str(self.conf / 'env'), str(real))
+        other.write_text(real.read_text() + 'TZ=UTC\n')
+        (self.proj / 'hop').symlink_to('env-a')
+        (self.conf / 'env').symlink_to('../hop')
+
+    def test_identity_fingerprint_null_when_link_beyond_c3c_swapped_and_restored(self):
+        # .c3c の中の symlink の先の途中の段（.c3c の外の hop）を張り替えて戻しても見分ける（PR 後レビューの Codex I1）。
+        self.link_env()
+        self.assert_swap_detected({'link': str(self.proj / 'hop'), 'other': 'env-b'})
+
+    def test_identity_fingerprint_null_when_dir_beyond_c3c_swapped_and_restored(self):
+        # .c3c/env -> ../conf/env の conf を、名前の変更で中身の違うディレクトリと入れ替えて戻しても見分ける。
+        conf, other = self.proj / 'conf', self.proj / 'conf-b'
+        conf.mkdir()
+        other.mkdir()
+        shutil.move(str(self.conf / 'env'), str(conf / 'env'))
+        (other / 'env').write_text((conf / 'env').read_text() + 'TZ=UTC\n')
+        (self.conf / 'env').symlink_to('../conf/env')
+        before = reference_fingerprint(self.conf, self.env)
+        self.assertEqual(before[0], 0)
+        self.state['rename_swap_on_preflight'] = {'dir': str(conf), 'other': str(other)}
+        result = self.launch_codex()
+        self.assertEqual(reference_fingerprint(self.conf, self.env), before)
+        doc = self.main_identity(result)
+        self.assertIsNone(doc['project_config_sha256'])
+        self.assertIn('WARNING: .c3c が起動の途中で変わりました', result.stderr)
+
+    def test_identity_fingerprint_null_when_link_inside_linked_dir_swapped_and_restored(self):
+        # symlink にしたディレクトリの中の symlink（.c3c/extra -> ../shared、shared/data -> ../hop2、hop2 -> data-a）の先の段を
+        # 張り替えて戻しても見分ける（.c3c の直下に無い symlink も、辿って届くものは数える）。
+        shared = self.proj / 'shared'
+        shared.mkdir()
+        (self.proj / 'data-a').write_text('a\n')
+        (self.proj / 'data-b').write_text('b\n')
+        (self.proj / 'hop2').symlink_to('data-a')
+        (shared / 'data').symlink_to('../hop2')
+        (self.conf / 'extra').symlink_to('../shared')
+        self.assert_swap_detected({'link': str(self.proj / 'hop2'), 'other': 'data-b'})
+
+    def test_identity_fingerprint_kept_when_project_root_gets_new_file_with_env_link(self):
+        # .c3c の中の symlink の先がプロジェクト直下を通っても、プロジェクト直下にファイルができただけなら指紋を出す
+        # （プロジェクトのディレクトリは道筋で ctime を数えない）。
+        self.link_env()
+        expected = reference_fingerprint(self.conf, self.env)
+        self.assertEqual(expected[0], 0)
+        self.state['touch_on_preflight'] = str(self.proj / 'new-file')
+        result = self.launch_codex()
+        doc = self.main_identity(result)
+        self.assertEqual(doc['project_config_sha256'], expected[1])
+        self.assertNotIn('起動の途中で変わりました', result.stderr)
+
+    def test_identity_fingerprint_kept_when_project_root_gets_new_file(self):
+        # プロジェクト直下に起動の途中でファイルができても（プロジェクトのディレクトリの ctime が進む）、.c3c が同じなら
+        # 指紋を出す。.c3c が実体のときと symlink のときの両方で見る。
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                if linked:
+                    self.link_conf()
+                expected = reference_fingerprint(self.conf, self.env)
+                self.assertEqual(expected[0], 0)
+                self.state['touch_on_preflight'] = str(self.proj / f'new-file-{linked}')
+                result = self.launch_codex()
+                doc = self.main_identity(result)
+                self.assertEqual(doc['project_config_sha256'], expected[1])
+                self.assertNotIn('起動の途中で変わりました', result.stderr)
 
 
 if __name__ == '__main__':

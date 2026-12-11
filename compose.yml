@@ -142,5 +142,9 @@ services:
       - ${CODEX_MCP_APPROVAL_FILE:-/dev/null}:/etc/c3c/codex-mcp-approved.json:ro
       # Claude の project 設定ゲートの承認記録（#163）。launcher が全分岐で明示 export した値だけを使う。
       - ${CLAUDE_PROJECT_APPROVAL_FILE:-/dev/null}:/etc/c3c/claude-project-approved.json:ro
+      # 起動の身元情報（#281）。launcher が本起動の直前にホストで作る 1 行の JSON（イメージ ID・プロジェクト名・
+      # .c3c の指紋）で、本起動の後に消す。:ro 必須（コンテナの中から自分の名乗りを書き換えられないため）。
+      # 検査用コンテナと、置き場が rw のマウントから届くときなど渡さないときは /dev/null。
+      - ${C3C_LAUNCH_IDENTITY_FILE:-/dev/null}:/etc/c3c/launch-identity.json:ro
       - /etc/localtime:/etc/localtime:ro
     working_dir: /workspace

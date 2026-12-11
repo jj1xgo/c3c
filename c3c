@@ -26,11 +26,17 @@ READ_ONLY_SET=0
 # CC_CLAUDE_PERMISSION_MODE では選べない（ここで無条件に 0 にし、finalize_agent() で readonly にする）。
 BYPASS=0
 BYPASS_SET=0
-# --bypass の起動を固定するイメージの ID と、その -f 引数列（#278。pin_claude_bypass_image() だけが入れる）。
+# 本起動を固定するイメージの ID と、その -f 引数列（#278・#281。pin_run_image() だけが入れる）。
 # シェル環境の同名の値を使わないよう、ここで無条件に空にする（.c3c/env の許可リストにも入れない）。
 C3C_IMAGE_REF=""
 export C3C_IMAGE_REF
 RUN_IMAGE_PIN_ARGS=()
+# 本起動に渡す起動の身元情報のファイル（#281。prepare_launch_identity() だけが入れ、値を入れた後に readonly にする）。
+# C3C_IMAGE_REF と同じく、シェル環境の同名の値を使わないようここで無条件に空にする（.c3c/env の許可リストにも入れない）。
+C3C_LAUNCH_IDENTITY_FILE=""
+export C3C_LAUNCH_IDENTITY_FILE
+# 置き場にファイルを作る段に入ったら 1（cleanup_launch_identity() はそのときだけ消す。渡さない起動では置き場に触れない）。
+LAUNCH_IDENTITY_CREATING=0
 # Codex の起動時 MCP 審査の protocol（codex-mcp-audit.py・Dockerfile.claude の label と同期）。
 # protocol 2（#150）から Codex の版には依存しない。未知 protocol は同じ審査方式として黙認しない。
 CODEX_AUDIT_PROTOCOL_VERSION=2
@@ -71,7 +77,7 @@ CHECK_HAS_WARN=0
 # dispatch の build と run の両方へ同じ配列を渡す（片方だけだと -b の build と直後の
 # run で構成が食い違う）。--check は check_one_project() の冒頭でプロジェクトごとに
 # リセットする。任意の podman 引数は受け付けない。起動するイメージを ID に固定する compose.image-pin.yml（#278）は
-# この配列に入れない（build にも渡ってしまうため）。RUN_IMAGE_PIN_ARGS で --bypass の run にだけ渡す。
+# この配列に入れない（build にも渡ってしまうため）。RUN_IMAGE_PIN_ARGS で Claude の検査用コンテナと本起動の run にだけ渡す。
 COMPOSE_OVERRIDE_ARGS=()
 
 # fail-closed 終端の共通化。通常起動: 従来と同一（stderr へ全行出力し exit 1）。
@@ -404,6 +410,9 @@ clean_all() {
   local approval_store="$CC_STATE_DIR/mcp-approvals"
   echo "MCP 承認記録を削除します: $approval_store"
   rm -rf "$approval_store" && echo "削除しました。" || echo "見つからないのでスキップします。"
+  local identity_store="$CC_STATE_DIR/launch-identity"
+  echo "起動の身元情報の置き場を削除します: $identity_store"
+  rm -rf -- "$identity_store" && echo "削除しました。" || echo "見つからないのでスキップします。"
   echo "起動台帳を削除します: $CC_LEDGER_FILE"
   rm -f "$CC_LEDGER_FILE" && echo "削除しました。" || echo "見つからないのでスキップします。"
   echo "dangling イメージを整理しています..."
@@ -425,6 +434,18 @@ clean_project() {
   rm -rf "$CODEX_APPROVAL_DIR" && echo "削除しました。" || echo "見つからないのでスキップします。"
   echo "Claude project 設定の承認記録を削除します: $CLAUDE_PROJECT_APPROVAL_RECORD"
   rm -f "$CLAUDE_PROJECT_APPROVAL_RECORD" && echo "削除しました。" || echo "見つからないのでスキップします。"
+  # 起動の身元情報（#281）は本起動の後に消すが、SIGKILL などで残ったものをこのプロジェクトの置き場ごと消す（他プロジェクトは残す）。
+  # launch-identity には launch_identity_enter() で symlink を辿らずに入り、その中の <PROJECT_NAME> を消す（symlink ならリンクだけ）。
+  echo "起動の身元情報の置き場を削除します: $LAUNCH_IDENTITY_DIR"
+  local identity_rc=0
+  ( launch_identity_enter 0 launch-identity || exit $?
+    rm -rf -- "./$PROJECT_NAME" || exit 3 ) 2>/dev/null || identity_rc=$?
+  case $identity_rc in
+    0) echo "削除しました。" ;;
+    2) echo "見つからないのでスキップします。" ;;
+    3) echo "削除できないのでスキップします。" ;;
+    *) echo "置き場の途中（launch-identity）が symlink かディレクトリでないので、辿らずにスキップします。" ;;
+  esac
   if [[ -f "$CC_LEDGER_FILE" ]]; then
     echo "起動台帳から $WORKING_DIR を削除します: $CC_LEDGER_FILE"
     # 一時台帳は毎回別名・生成時から所有者のみ。旧版の固定 .tmp は再利用しない。
@@ -549,7 +570,9 @@ freeze_project_paths() {
   # ランダムパスは使わず固定パスにすることで、ビルドキャッシュを安定させ、trap による
   # クリーンアップも不要にする。
   BUILD_CONTEXT_DIR="$RUN_DIR/.build-context/$PROJECT_NAME"
-  readonly MCP_APPROVAL_STORE MCP_APPROVAL_RECORD CODEX_APPROVAL_DIR CODEX_APPROVAL_RECORD CLAUDE_PROJECT_APPROVAL_DIR CLAUDE_PROJECT_APPROVAL_RECORD BUILD_CONTEXT_DIR
+  # 起動の身元情報（#281）の置き場。起動ごとに別のファイル（launch.<launcher の PID>.*）をこの下に作り、本起動の後に消す。
+  LAUNCH_IDENTITY_DIR="$CC_STATE_DIR/launch-identity/$PROJECT_NAME"
+  readonly MCP_APPROVAL_STORE MCP_APPROVAL_RECORD CODEX_APPROVAL_DIR CODEX_APPROVAL_RECORD CLAUDE_PROJECT_APPROVAL_DIR CLAUDE_PROJECT_APPROVAL_RECORD BUILD_CONTEXT_DIR LAUNCH_IDENTITY_DIR
   # compose へはコマンド前置代入でなく export で渡す（readonly 変数への前置代入は
   # 一時上書きでなく代入エラーになり、set -euo pipefail 下で起動が abort する。
   # #39。compose.yml の context: ${BUILD_CONTEXT_DIR} が環境から解決する）
@@ -1242,7 +1265,7 @@ check_claude_managed_settings() {
 # exists は呼び直さない。--bypass でなければ何もしない（旧イメージでも auto の起動は今どおり）。対応前の entrypoint は
 # CC_CLAUDE_PERMISSION_MODE を読まずに auto で起動するので、明示した --bypass が黙って無視されないよう止める。
 # 通常起動では、これは名前で読む早期の検査（ビルドの前に旧イメージを止めて -b を案内する）。起動するイメージを
-# 守るのは、ビルドの後に ID と一緒に label を読み直す pin_claude_bypass_image()。どちらも消さない。
+# 守るのは、ビルドの後に ID と一緒に label を読み直す pin_run_image()。どちらも消さない。
 check_claude_permission_mode_support() {
   [[ $BYPASS -eq 1 ]] || return 0
   local v
@@ -1256,15 +1279,35 @@ check_claude_permission_mode_support() {
   return 0
 }
 
-# --bypass（#278）の起動を、label を確かめたイメージの ID に固定する。check_claude_permission_mode_support() は名前で
-# 読むので、その後に同じプロジェクトを古い c3c で作り直すと、名前で起動し直す検査用コンテナと本起動が古い entrypoint
-# （CC_CLAUDE_PERMISSION_MODE を読まない）で動き、黙って auto になる。ビルドの後・最初の run の前に 1 回だけ inspect し、
-# ID と、--bypass・配置・managed settings の label を同じ出力から読んで照合する。通れば compose.image-pin.yml で
-# 検査用コンテナと本起動の両方をその ID で起動する。ID のイメージが後で消えたときは、podman-compose が試みる
-# build -t <ID> を podman が拒み（64 桁の 16 進はタグにできない）、run も image not known で止まる（2026-12-06 実測）。
-pin_claude_bypass_image() {
+# 起動するイメージを、ビルドの後に読んだ ID に固定する（#278 で --bypass に入れ、#281 ですべての本起動に広げた）。
+# 名前は、検査や起動の身元情報の後に別のイメージを指しうる（同じプロジェクトを別の c3c -b で作り直すなど）。ビルドの後・
+# 最初の run の前に 1 回だけ inspect し、通れば compose.image-pin.yml で Claude の検査用コンテナと本起動（Claude・Codex）を
+# その ID で起動する（Codex の検査用コンテナは、これより前に名前で起動する）。ID のイメージが後で消えたときは、
+# podman-compose が試みる build -t <ID> を podman が拒み（64 桁の 16 進はタグにできない）、run も image not known で
+# 止まる（2026-12-06 実測）。
+# --bypass でない起動は ID だけを読み、読めなければ WARNING を出して今までどおり名前で起動する（C3C_IMAGE_REF は空）。
+# --bypass では、check_claude_permission_mode_support() が名前で読んだ後に古い c3c で作り直されると、古い entrypoint
+# （CC_CLAUDE_PERMISSION_MODE を読まない）で黙って auto になるので、ID と、--bypass・配置・managed settings の label を
+# 同じ出力から読んで照合し、読めないか外れたら止める。
+pin_run_image() {
   local out id v_mode v_layout v_managed extra
   local pin_file="$RUN_DIR/compose.image-pin.yml"
+  if [[ $BYPASS -ne 1 ]]; then
+    # 番兵 x で末尾の改行を残し、改行 1 つで終わるちょうど 1 行だけを受ける（$(...) は末尾の改行をすべて落とすため。
+    # 2 行以上なら id に改行が残り、下の形の検査で外れる）。
+    id=""
+    if [[ -f "$pin_file" ]] && out=$(podman image inspect --format '{{.Id}}' "$IMAGE_NAME" 2>/dev/null && printf x); then
+      out=${out%x}
+      [[ "$out" == *$'\n' ]] && id=${out%$'\n'}
+    fi
+    if [[ ! "$id" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "WARNING: イメージ $IMAGE_NAME の ID を読めないため、起動するイメージを ID に固定せず、名前で起動します（起動の身元情報のイメージ ID は null）。" >&2
+      readonly C3C_IMAGE_REF
+      return 0
+    fi
+    apply_run_image_pin "$id" "$pin_file"
+    return 0
+  fi
   if [[ ! -f "$pin_file" ]]; then
     echo "ERROR: 起動するイメージを固定する Compose override がありません: $pin_file。起動を中止します" >&2
     exit 1
@@ -1299,11 +1342,16 @@ pin_claude_bypass_image() {
       exit 1
     fi
   done
-  C3C_IMAGE_REF="$id"
+  apply_run_image_pin "$id" "$pin_file"
+}
+
+# pin_run_image() の固定を入れる。$1 は形を確かめた 64 桁の ID、$2 は compose.image-pin.yml のパス。
+apply_run_image_pin() {
+  C3C_IMAGE_REF="$1"
   readonly C3C_IMAGE_REF
   export C3C_IMAGE_REF
-  RUN_IMAGE_PIN_ARGS=(-f "$pin_file")
-  echo "INFO: 起動するイメージを ID $id に固定します。" >&2
+  RUN_IMAGE_PIN_ARGS=(-f "$2")
+  echo "INFO: 起動するイメージを ID $1 に固定します。" >&2
 }
 
 # 承認記録の正本の形。launcher が書き、コンテナ内の codex-mcp-audit.py verify が :ro で読む。
@@ -1567,7 +1615,7 @@ claude_project_gate_needed() {
 guard_claude_project_image_support() {
   local label img_desc="$IMAGE_NAME"
   [[ -n "$C3C_IMAGE_REF" ]] && img_desc="$IMAGE_NAME（固定した ID ${C3C_IMAGE_REF:0:12}）"
-  # --bypass（#278）では、pin_claude_bypass_image() が固定した ID で読む（名前は検査の後に別のイメージを指しうる）。
+  # 固定できた起動（#278・#281）では、pin_run_image() が固定した ID で読む（名前は検査の後に別のイメージを指しうる）。
   if ! label=$(podman image inspect --format "{{index .Labels \"$CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL\"}}" "${C3C_IMAGE_REF:-$IMAGE_NAME}" 2>/dev/null); then
     guard_fail "ERROR: イメージ $img_desc を inspect できないため、Claude の project 設定ゲートへの対応を確認できません。起動を中止します。" || return 1
   fi
@@ -2608,6 +2656,311 @@ guard_home_mounts() {
   return 0
 }
 
+# ============================================================
+# 起動の身元情報（#281）: 本起動のたびに、イメージ ID・プロジェクト名・.c3c の指紋を 1 行の JSON にして、
+# コンテナの /etc/c3c/launch-identity.json へ :ro で渡す（README「起動の身元情報」）。境界ではなく、コンテナの中の
+# セッションが自分の起動を名乗る材料。渡すかどうかで起動は止めない。
+# ============================================================
+
+# compose*.yml の rw の bind（:ro・read_only: true の無いもの）の source に使う変数名。compose に rw の bind を
+# 足したら、ここと launch_identity_rw_sources() の対応を足す（tests/test_c3c_launch.py が compose と突き合わせる）。
+RW_MOUNT_SOURCE_KEYS=(CLAUDE_CONFIG_DIR CONTEXT EXTRA_MOUNT SHARED_MOUNT CODEX_DIR C3C_HOME_MOUNT_SOURCE)
+readonly -a RW_MOUNT_SOURCE_KEYS
+
+# .c3c（PROJECT_CONF_DIR）の「<指紋> <stamp>」（どちらも 64 桁の 16 進）を 1 行で出す。取れなければ何も出さずに rc 1。
+# 指紋は README の参照のコマンドと同じバイト列（symlink の「名前 -> 実体のパス」の一覧と、find -L で辿れるファイルの
+# sha256sum の一覧をつないだもの）の sha256。参照のコマンドは symlink の一覧の段の失敗を後の段の成功で隠すが、ここでは
+# 段ごとに終了コードを見る。$(...) が末尾の改行を落とさないよう番兵 x を付ける。
+# stamp は .c3c への道筋（project_config_chain() の一覧）と、.c3c の中で辿れる symlink（symlink にしたディレクトリの中のものを
+# 含む。find -L の -xtype l）ごとの、根から行き着く先までの道筋と、.c3c の中のすべての項目の inode と ctime の一覧をつないだ
+# ものの sha256。本起動の直前にもう一度取って比べ、起動の途中で書き換えて元に戻した変更も、.c3c やその途中の symlink を
+# 張り替えて元に戻した変更も、.c3c の中の symlink の先の途中の段（.c3c の外の symlink とディレクトリ）を張り替えて元に戻した
+# 変更も見分ける（ctime は書き込み・chmod・名前の変更で進み、利用者が戻せない）。道筋は入る前と後で同じこと、入った先
+# （cd -P の PWD）が道筋の行き着く先と同じことを確かめる。
+project_config_snapshot() {
+  (
+    set -o pipefail
+    local bad links files fp stamp chain targets
+    chain=$(project_config_chain "$WORKING_DIR" "$PROJECT_CONF_NEW_NAME") || exit 1
+    CDPATH='' cd -P -- "$PROJECT_CONF_DIR" >/dev/null 2>&1 || exit 1
+    [[ "$(project_config_chain "$WORKING_DIR" "$PROJECT_CONF_NEW_NAME")" == "$chain" ]] || exit 1
+    [[ "${chain##*$'\n'}" == "= $(printf '%q' "$PWD")" ]] || exit 1
+    bad=$(find -L . -type l 2>/dev/null && printf x) || exit 1
+    [[ "$bad" == x ]] || exit 1
+    # shellcheck disable=SC2016  # $1 は sh -c の中で展開する（参照のコマンドと同じ書き方）
+    links=$(find . -type l -print0 2>/dev/null | LC_ALL=C sort -z \
+      | xargs -0 -r -I{} sh -c 'printf "%s -> " "$1"; readlink -f -- "$1"' sh {} && printf x) || exit 1
+    files=$(find -L . -type f -print0 2>/dev/null | LC_ALL=C sort -z | xargs -0 sha256sum 2>/dev/null && printf x) || exit 1
+    fp=$(printf '%s%s' "${links%x}" "${files%x}" | sha256sum) || exit 1
+    targets=$(find -L . -xtype l -print0 2>/dev/null | LC_ALL=C sort -z | while IFS= read -r -d '' item; do
+        printf '%q\n' "$item" && project_config_chain "$WORKING_DIR" "$PROJECT_CONF_NEW_NAME/${item#./}" || exit 1
+      done && printf x) || exit 1
+    stamp=$({ printf '%s\0' "$chain" "${targets%x}" && { find . -printf '%i %C@ %p\0' && find -L . -printf '%i %C@ %p\0'; } \
+      | LC_ALL=C sort -z; } 2>/dev/null | sha256sum) || exit 1
+    fp=${fp%% *}; stamp=${stamp%% *}
+    [[ "$fp" =~ ^[0-9a-f]{64}$ && "$stamp" =~ ^[0-9a-f]{64}$ ]] || exit 1
+    printf '%s %s\n' "$fp" "$stamp"
+  )
+}
+
+# <WORKING_DIR>/<name>（.c3c）への道筋を、パスの先頭から 1 段ずつ辿って 1 行ずつ出す（名前は printf %q で 1 行にする）。
+# symlink は「l <inode> <ctime> <パス> <リンク先>」で、リンク先を残りの段の前に足して辿り続ける（40 段まで）。ディレクトリは
+# 「d <inode> <パス>」で、WORKING_DIR を辿り終えた後のディレクトリのうち、WORKING_DIR の実体とその祖先でないものだけ
+# ctime も付ける（プロジェクトとその上は、中の項目が増えるだけで ctime が進むため）。.. は辿った実体の親へ戻る。最後の段に限り、
+# ディレクトリでも symlink でもない項目（.c3c の中の symlink の行き着く先のファイルなど）を「o <種類> <inode> <ctime> <パス>」で
+# 受け付ける。最後の行は「= <行き着いた実体のパス>」。辿れない（読めない、途中の段がディレクトリでも symlink でもない、段が
+# 多すぎる）ときは rc 1。
+project_config_chain() {
+  local cur="" rest="$1" tail="$2" phase=1 wd="" comp next info y i c target hops=0
+  [[ "$rest" == /* ]] || return 1
+  while :; do
+    if [[ -z "$rest" ]]; then
+      [[ $phase -eq 1 ]] || break
+      phase=2 wd="$cur" rest="$tail"
+    fi
+    comp="${rest%%/*}"
+    if [[ "$comp" == "$rest" ]]; then rest=""; else rest="${rest#*/}"; fi
+    case "$comp" in
+      "" | .) continue ;;
+      ..) cur="${cur%/*}"; continue ;;
+    esac
+    next="$cur/$comp"
+    info=$(find "$next" -maxdepth 0 -printf '%y %i %C@' 2>/dev/null) || return 1
+    read -r y i c <<< "$info"
+    case "$y" in
+      l)
+        (( ++hops <= 40 )) || return 1
+        target=$(readlink -- "$next" && printf x) || return 1
+        target="${target%$'\n'x}"
+        [[ -n "$target" ]] || return 1
+        printf 'l %s %s %q %q\n' "$i" "$c" "$next" "$target"
+        [[ "$target" == /* ]] && cur=""
+        rest="$target${rest:+/$rest}" ;;
+      d)
+        if [[ $phase -eq 2 && "$wd/" != "$next/"* ]]; then
+          printf 'd %s %s %q\n' "$i" "$c" "$next"
+        else
+          printf 'd %s %q\n' "$i" "$next"
+        fi
+        cur="$next" ;;
+      *)
+        [[ $phase -eq 2 && -z "$rest" ]] || return 1
+        printf 'o %s %s %s %q\n' "$y" "$i" "$c" "$next"
+        cur="$next" ;;
+    esac
+  done
+  printf '= %q\n' "${cur:-/}"
+}
+
+# rw のマウントのキー（RW_MOUNT_SOURCE_KEYS の要素）を、compose がそのキーで載せる source のパスにして _li_sources に置く
+# （呼び出し側が local で宣言する）。compose の補間と同じ値にする: CONTEXT は launcher が渡す WORKING_DIR、
+# CLAUDE_CONFIG_DIR は ${CLAUDE_CONFIG_DIR:-~} の下の .claude と .claude.json（prepare_claude_config_ro() の後なので、設定
+# されていれば実体に正規化済み）。値が空のキーは compose が載せない（/dev/null か override を積まない）ので何も置かない。
+# 対応の無いキーは rc 1（比べられない）。
+launch_identity_rw_sources() {
+  local key="$1" base
+  _li_sources=()
+  case "$key" in
+    CLAUDE_CONFIG_DIR)
+      base="${CLAUDE_CONFIG_DIR:-$HOME}"
+      _li_sources=("${base%/}/.claude" "${base%/}/.claude.json") ;;
+    CONTEXT) _li_sources=("$WORKING_DIR") ;;
+    EXTRA_MOUNT | SHARED_MOUNT | CODEX_DIR | C3C_HOME_MOUNT_SOURCE)
+      if [[ -n "${!key:-}" ]]; then _li_sources=("${!key}"); fi ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
+# 起動の身元情報の置き場へ、state ディレクトリ（CC_STATE_DIR。ここは symlink を辿ってよい）から 1 段ずつ入る。cwd を変えるので
+# subshell の中で呼ぶ。引数は、作るなら 1・作らないなら 0 と、入る段の名前（launch-identity、<PROJECT_NAME>）。各段は symlink を
+# 辿らずに読んだ（lstat）実体のディレクトリに限り、入った先（カーネルの cwd）がその device と inode と同じことを確かめる（bash の
+# cd -P の PWD は文字列で解決した名前で、chdir した先を表さないため。間に symlink へ差し替えられても辿った先で何もしない）。
+# 作るときは無い段を 700 で作り、入った後に chmod 700 する。入れたら rc 0。state ディレクトリか段が無いときは rc 2、それ以外（symlink、
+# ディレクトリでない、入れない、入った先が違う、chmod できない）は rc 1。
+launch_identity_enter() {
+  local create="$1" comp info
+  shift
+  CDPATH='' cd -P -- "$CC_STATE_DIR" 2>/dev/null || return 2
+  for comp in "$@"; do
+    if [[ "$create" == 1 ]]; then
+      mkdir -m 700 -- "./$comp" 2>/dev/null || true
+    fi
+    info=$(LC_ALL=C stat -c '%F %d:%i' -- "./$comp" 2>/dev/null) || return 2
+    [[ "$info" == "directory "* ]] || return 1
+    CDPATH='' cd -P -- "./$comp" 2>/dev/null || return 1
+    [[ "$(stat -c '%d:%i' . 2>/dev/null)" == "${info#directory }" ]] || return 1
+    if [[ "$create" == 1 ]]; then
+      chmod 700 . 2>/dev/null || return 1
+    fi
+  done
+  return 0
+}
+
+# 置き場（LAUNCH_IDENTITY_DIR）を渡してよいかを確かめる。よければ rc 0。渡さないときは理由を _li_reason に置いて rc 1
+# （呼び出し側が local で宣言する）。渡さないのは、置き場がその起動のコンテナの rw のマウントの source から届くとき、
+# 比べられないとき、パスにコロンか制御文字を含むとき（compose の volumes の書式を壊す）、プロジェクト名の形が違うとき、
+# 置き場の途中（launch-identity かプロジェクトのディレクトリ）が symlink のとき（辿らない。作る段の launch_identity_enter() も
+# 確かめるが、ここで先に理由を付けて止める）。
+# 「届く」の比べ方: パスは guard_home_mounts() と同じ（両端どうしの重なりと、source が置き場の途中の段を含むか）。
+# 加えて device と inode で、置き場の実体とその祖先のうち存在するものが、存在する source そのものか（ホストの bind mount の
+# 別名）を見る。rw の source の中の別のディレクトリが置き場の途中に bind mount で載る構成は見分けない（README の限界）。
+launch_identity_check_dir() {
+  local -a _hm_forms=() _hm_mids=() _li_sources=() dir_forms=() dir_mids=() dir_ids=()
+  local key source form mid path id rc=0
+  if [[ "$LAUNCH_IDENTITY_DIR" == *:* || "$LAUNCH_IDENTITY_DIR" =~ [[:cntrl:]] ]]; then
+    _li_reason="置き場のパスにコロンか制御文字があります"
+    return 1
+  fi
+  if [[ ! "$PROJECT_NAME" =~ ^[a-z0-9_-]+-[0-9a-f]{8}$ ]]; then
+    _li_reason="プロジェクト名の形が想定と違います"
+    return 1
+  fi
+  if [[ -L "$CC_STATE_DIR/launch-identity" || -L "$LAUNCH_IDENTITY_DIR" ]]; then
+    _li_reason="置き場の途中（launch-identity かプロジェクトのディレクトリ）が symlink です"
+    return 1
+  fi
+  home_mount_forms "$LAUNCH_IDENTITY_DIR" || rc=$?
+  if [[ $rc -ne 0 || ${#_hm_forms[@]} -ne 2 ]]; then
+    _li_reason="置き場のパスを解決できず、rw のマウントと比べられません"
+    return 1
+  fi
+  dir_forms=("${_hm_forms[@]}")
+  dir_mids=(${_hm_mids[@]+"${_hm_mids[@]}"})
+  path="${dir_forms[1]}"
+  while :; do
+    if [[ -e "$path" ]]; then
+      if ! id=$(stat -c '%d:%i' -- "$path" 2>/dev/null); then
+        _li_reason="置き場の祖先 $path の device と inode を読めず、rw のマウントと比べられません"
+        return 1
+      fi
+      dir_ids+=("$id")
+    fi
+    [[ "$path" != / ]] || break
+    path="${path%/*}"
+    [[ -n "$path" ]] || path=/
+  done
+  for key in "${RW_MOUNT_SOURCE_KEYS[@]}"; do
+    if ! launch_identity_rw_sources "$key"; then
+      _li_reason="rw のマウント $key の source が分からず、比べられません"
+      return 1
+    fi
+    for source in ${_li_sources[@]+"${_li_sources[@]}"}; do
+      _hm_forms=()
+      _hm_mids=()
+      rc=0
+      home_mount_forms "$source" || rc=$?
+      if [[ $rc -ne 0 || ${#_hm_forms[@]} -ne 2 ]]; then
+        _li_reason="rw のマウント $key のパスを解決できず、比べられません"
+        return 1
+      fi
+      for form in "${_hm_forms[@]}"; do
+        for path in "${dir_forms[@]}"; do
+          if home_mount_overlap "$form" "$path"; then
+            _li_reason="置き場が rw のマウント $key から届きます"
+            return 1
+          fi
+        done
+        for mid in ${dir_mids[@]+"${dir_mids[@]}"}; do
+          if home_mount_contains "$form" "$mid"; then
+            _li_reason="置き場への途中の段（$mid）が rw のマウント $key の中にあります"
+            return 1
+          fi
+        done
+      done
+      [[ -e "${_hm_forms[1]}" ]] || continue
+      if ! id=$(stat -L -c '%d:%i' -- "${_hm_forms[1]}" 2>/dev/null); then
+        _li_reason="rw のマウント $key の device と inode を読めず、比べられません"
+        return 1
+      fi
+      for path in "${dir_ids[@]}"; do
+        if [[ "$id" == "$path" ]]; then
+          _li_reason="置き場が rw のマウント $key（同じディレクトリの別名）から届きます"
+          return 1
+        fi
+      done
+    done
+  done
+  return 0
+}
+
+# 本起動の直前に 1 回呼ぶ。起動の身元情報のファイルを作って C3C_LAUNCH_IDENTITY_FILE に入れ、readonly にする。
+# 渡さないときは空のまま readonly にする（コンテナには /dev/null が載る）。どの道でも rc 0（起動を止めない）。
+# 信号の trap と EXIT の trap は、渡すかどうかによらず最初に掛ける（本起動の間に launcher が INT・TERM・HUP を受けたときは、
+# どの道でも本起動のコマンドが終わるのを待ってから終わる）。ファイルは、作る段に入った起動だけが消す（mktemp がファイルを
+# 作ってから変数に入るまでの間に止まっても残さない）。
+# 1 行の書き込みは本体のシェルで行う（subshell で書くと、launcher が信号で止まって trap が消した後に作り直しうる）。
+prepare_launch_identity() {
+  local _li_reason="" snapshot fp="" image_json=null fp_json=null image_desc=なし fp_desc=なし file="" name="" rc=0
+  # 端末を閉じると SIGHUP が続けて 2 回届き、bash の既定の処理では 2 回目で EXIT の trap を走らせずに死ぬ。
+  # 信号の trap は、先頭で HUP・INT・TERM を無視にしてから exit する（後始末の rm も無視を受け継ぎ、2 回目で死なない）。
+  # 無視にするのは trap の中だけで、bash は前面のコマンドが終わってから trap を走らせ、そのまま exit するので、
+  # 本起動の子は無視を受け継がない。INT の終了コードは冒頭の trap と同じ 1。
+  trap 'trap "" HUP INT TERM; exit 129' HUP
+  trap 'trap "" HUP INT TERM; exit 1' INT
+  trap 'trap "" HUP INT TERM; exit 143' TERM
+  trap 'cleanup_launch_identity' EXIT
+  if ! launch_identity_check_dir; then
+    echo "INFO: 起動の身元情報を渡しません（$_li_reason）。" >&2
+    readonly C3C_LAUNCH_IDENTITY_FILE
+    return 0
+  fi
+  snapshot=$(project_config_snapshot) || snapshot=""
+  if [[ -z "$PROJECT_CONFIG_SNAPSHOT_AT_LOAD" || -z "$snapshot" ]]; then
+    echo "INFO: .c3c の指紋を取れません（.c3c が無いか入れない、読めない項目かリンク先の無い symlink がある、など）。起動の身元情報の指紋は null にします。" >&2
+  elif [[ "$snapshot" != "$PROJECT_CONFIG_SNAPSHOT_AT_LOAD" ]]; then
+    echo "WARNING: .c3c が起動の途中で変わりました。起動の身元情報の指紋を null にします。" >&2
+  else
+    fp="${snapshot%% *}"
+  fi
+  if [[ "$C3C_IMAGE_REF" =~ ^[0-9a-f]{64}$ ]]; then image_json="\"$C3C_IMAGE_REF\""; image_desc="${C3C_IMAGE_REF:0:12}"; fi
+  if [[ "$fp" =~ ^[0-9a-f]{64}$ ]]; then fp_json="\"$fp\""; fp_desc="${fp:0:12}"; fi
+  LAUNCH_IDENTITY_CREATING=1
+  # 置き場は launch_identity_enter() で symlink を辿らずに作って入り、ファイルはその中に相対の名前で作る。
+  name=$(
+    umask 077
+    mkdir -p -- "$CC_STATE_DIR" 2>/dev/null
+    launch_identity_enter 1 launch-identity "$PROJECT_NAME" || exit 3
+    mktemp "launch.$$.XXXXXX" 2>/dev/null
+  ) || rc=$?
+  if [[ $rc -eq 3 ]]; then
+    LAUNCH_IDENTITY_CREATING=0  # 置き場に入れず、ファイルは作っていない（後始末は置き場に触れない）
+    echo "INFO: 起動の身元情報を渡しません（置き場を作れないか、置き場に入れません）。" >&2
+    readonly C3C_LAUNCH_IDENTITY_FILE
+    return 0
+  fi
+  file="$LAUNCH_IDENTITY_DIR/$name"
+  if [[ $rc -ne 0 || "$name" != launch.$$.* || "$name" == */* ]] ||
+     ! { printf '{"version":1,"image_id":%s,"project_name":"%s","project_config_sha256":%s}\n' \
+           "$image_json" "$PROJECT_NAME" "$fp_json" > "$file"; } 2>/dev/null; then
+    echo "INFO: 起動の身元情報を渡しません（ファイルを作れません）。" >&2
+    readonly C3C_LAUNCH_IDENTITY_FILE
+    return 0
+  fi
+  C3C_LAUNCH_IDENTITY_FILE="$file"
+  readonly C3C_LAUNCH_IDENTITY_FILE
+  export C3C_LAUNCH_IDENTITY_FILE
+  echo "INFO: 起動の身元情報を /etc/c3c/launch-identity.json に読み取り専用で渡します（イメージ ID $image_desc、.c3c の指紋 $fp_desc）。" >&2
+  return 0
+}
+
+# この launcher の PID の名前のファイル（launch.<PID>.*）だけを消す（同じプロジェクトのほかの起動のファイルは消さない）。
+# EXIT の trap から呼ぶ。失敗は WARNING だけにし、常に rc 0（launcher の終了コード〈本 run のもの〉を変えない）。
+# shellcheck disable=SC2329  # prepare_launch_identity() が掛ける EXIT の trap からだけ呼ぶ
+cleanup_launch_identity() {
+  trap '' HUP INT TERM  # 普通に終わる途中に信号が来ても、rm が死なない（rm は無視を受け継ぐ）。終了コードも変えない
+  [[ "$LAUNCH_IDENTITY_CREATING" == 1 ]] || return 0
+  local rc=0
+  # 置き場には launch_identity_enter() で symlink を辿らずに入る（本起動の間に途中を symlink へ差し替えられても、リンク先の
+  # launch.<PID>.* を消さない）。置き場が無ければ何もしない。
+  ( launch_identity_enter 0 launch-identity "$PROJECT_NAME" || exit $?
+    rm -f -- ./launch."$$".* ) 2>/dev/null || rc=$?
+  if [[ $rc -ne 0 && $rc -ne 2 ]]; then
+    echo "WARNING: 起動の身元情報のファイルを削除できません: $LAUNCH_IDENTITY_DIR/launch.$$.*（置き場の途中が symlink か、ディレクトリでないか、消せません）" >&2
+  fi
+  return 0
+}
+
 # プロジェクト設定の env（.c3c/env）は運用者が書く信頼入力として扱う（`#29`）。
 # ただし信頼入力であっても、そのプロジェクトの env が境界に影響するキーへ実際に
 # 触れているかは起動前に一覧できる方が安全なため、可視化する。値そのもの
@@ -3572,6 +3925,12 @@ record_project_in_ledger
 # 二重配置・型不正はここで fail-closed に止まる（ビルドや env 読込へ進まない）。
 select_project_conf_dir
 
+# 起動の身元情報（#281）の 1 回目の .c3c の snapshot。.c3c/env を読むかを決める前（下の ENV_FILE の判定の前）に取り、本起動の
+# 直前の 2 回目と比べる（どちらかで取れないか違えば、渡す指紋を null にする）。判定の後に取ると、その間にできた env を
+# 読まないのに指紋に含めうる。取った後に readonly にする（.c3c/env では変えられない）。
+PROJECT_CONFIG_SNAPSHOT_AT_LOAD=$(project_config_snapshot) || PROJECT_CONFIG_SNAPSHOT_AT_LOAD=""
+readonly PROJECT_CONFIG_SNAPSHOT_AT_LOAD
+
 ENV_FILE=""
 if [[ -f "$PROJECT_CONF_DIR/env" ]]; then
   ENV_FILE="$PROJECT_CONF_DIR/env"
@@ -3682,10 +4041,9 @@ if [[ "$AGENT" == codex ]]; then
   export CC_CODEX_START_MODE
 fi
 
-# --bypass（#278）: ビルドの後・検査用コンテナと本起動の前に、label を確かめたイメージの ID へ固定する。
-if [[ $BYPASS -eq 1 ]]; then
-  pin_claude_bypass_image
-fi
+# ビルドの後・Claude の検査用コンテナと本起動の前に、起動するイメージを ID へ固定する（#278・#281）。Codex の検査用
+# コンテナ（上）は固定の前に名前で起動する。--bypass は label も確かめ、読めなければ止める。それ以外は名前で起動を続ける。
+pin_run_image
 
 if [[ $CLAUDE_PROJECT_GATE -eq 1 ]]; then
   if ! command -v python3 >/dev/null 2>&1; then
@@ -3700,6 +4058,9 @@ fi
 # 本起動（run_main_compose() の説明を参照）。終了コードは常に本 run のものを保持する。
 # 通常起動では、本 run が終了コード 0 で戻った後だけ CLI 選択を記憶する（「最後に正常終了した
 # CLI」。preflight・build・承認拒否・中断・CLI の非ゼロ終了では旧値を保持し、保存失敗は WARNING）。
+# 起動の身元情報（#281）は本起動の直前に作り、本起動にだけ渡す（検査用コンテナには渡さない）。EXIT の trap が後で消す。
+# この後に EXIT の trap を掛け外しする処理を足さない（消す trap が外れる）。
+prepare_launch_identity
 run_rc=0
 run_main_compose || run_rc=$?
 if [[ $run_rc -eq 0 ]]; then

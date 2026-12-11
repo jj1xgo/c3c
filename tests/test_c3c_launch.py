@@ -80,18 +80,6 @@ def rewrite_launcher():
         cut = data.index(b'\\n', data.index(b'\\n') + 1) + 1
         handle.seek(0)
         handle.write(data[:cut] + b'# rewritten while running\\n' * 20 + data[cut:])
-def change_during_preflight():
-    # #281: 検査用コンテナの間に .c3c が変わる場面。modify は 1 行足し、restore は別の中身を書いてから元に戻す。
-    if state.get('modify_on_preflight'):
-        with open(state['modify_on_preflight'], 'a') as handle:
-            handle.write('# changed during launch\\n')
-    if state.get('restore_on_preflight'):
-        with open(state['restore_on_preflight'], 'rb') as handle:
-            original = handle.read()
-        with open(state['restore_on_preflight'], 'wb') as handle:
-            handle.write(b'# changed during launch\\n')
-        with open(state['restore_on_preflight'], 'wb') as handle:
-            handle.write(original)
 head = ' '.join(args[:2])
 if head == 'images --all':
     print('[]')
@@ -102,7 +90,7 @@ elif head == 'image inspect':
         sys.exit(125)
     fmt = args[args.index('--format') + 1] if '--format' in args else ''
     if '{{.Id}}' in fmt:
-        # #278: --bypass の起動を固定する inspect。format の {{...}} を 1 つずつ値に置き換えて出すので、
+        # #278・#281: 本起動をイメージの ID に固定する inspect。format の {{...}} を 1 つずつ値に置き換えて出すので、
         # 実装が format から label を落とすと、その値も出ない。
         if state.get('pin_inspect_rc'):
             sys.exit(state['pin_inspect_rc'])
@@ -160,7 +148,6 @@ elif args[:1] == ['compose']:
         state['permission_mode_support'] = state.get('build_permission_mode_support', '1')
         save()
     elif verb == 'run' and any(a.endswith('compose.codex-preflight.yml') for a in args):
-        change_during_preflight()
         spec = state.get('preflight', {})
         sys.stdout.write(spec.get('stdout', ''))
         sys.stdout.flush()
@@ -172,6 +159,16 @@ elif args[:1] == ['compose']:
         if state.get('signal_parent'):
             # #281: 本起動の間に launcher（親の bash）が信号を受けた場面。
             os.kill(os.getppid(), getattr(signal, 'SIG' + state['signal_parent']))
+            if state.get('run_linger'):
+                # 信号の後も本起動の子が残る形。その間に launcher（親）がいなくなったら、何秒後かを書く（残れば null）。
+                ppid, start, gone = os.getppid(), time.perf_counter(), None
+                while time.perf_counter() - start < state['run_linger']:
+                    if os.getppid() != ppid:
+                        gone = round(time.perf_counter() - start, 3)
+                        break
+                    time.sleep(0.005)
+                with open(state['linger_out'], 'w') as handle:
+                    json.dump({'launcher_gone_after': gone}, handle)
         if state.get('signal_group'):
             # #281: 端末を閉じた場面。launcher のプロセスグループに信号が少しの間を空けて 2 回届く
             # （実機では対話シェルの SIGHUP と、カーネルの SIGHUP が約 0.1ms の間で届いた）。
@@ -202,6 +199,9 @@ else:
 
 # #281: 本起動の子（偽の podman）の外から、launcher のプロセスグループに信号を間を空けて 2 回送る。
 # 引数: プロセスグループの ID、1 回目と 2 回目の信号の名前、間隔（秒）。
+# launcher が本起動の間に受けた信号の終了コード（README「起動の身元情報」。INT は冒頭の trap と同じ 1）。
+SIGNAL_EXIT = {'HUP': 129, 'TERM': 143, 'INT': 1}
+
 SIGNAL_HELPER = '''import os, signal, sys, time
 pgid, first, second, gap = int(sys.argv[1]), sys.argv[2], sys.argv[3], float(sys.argv[4])
 time.sleep(0.1)
@@ -1585,6 +1585,17 @@ class RunImagePinTests(LaunchCase):
                 self.assertEqual(self.pin_args(run), [], run['args'])
                 self.assertEqual(run['env']['C3C_IMAGE_REF'], '')
                 self.assertIn('起動するイメージを ID に固定せず、名前で起動します', result.stderr)
+        with self.subTest(case='no override file'):
+            # compose.image-pin.yml が無いときは、固定の前に境界アセットのハッシュの段で止まり、名前でも起動しない
+            # （pin_run_image() の「無ければ名前で起動」の道には届かない）。
+            for key in ('image_id', 'pin_output', 'pin_inspect_rc'):
+                self.state.pop(key, None)
+            (self.runner / 'compose.image-pin.yml').unlink()
+            result = self.run_c3c('claude', str(self.proj))
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.main_runs(), [])
+            self.assertIn('compose.image-pin.yml', result.stderr)
+            self.assertIn('境界アセットのハッシュを計算できませんでした', result.stderr)
 
     def test_check_does_not_pin(self):
         for args in (('--check',), ('--check', '--bypass')):
@@ -1654,8 +1665,12 @@ def compose_rw_bind_sources(text):
                 found.add(match.group(1) if match else source)
             i = j
             continue
-        match = re.match(r'- ((?:\$\{[^}]*\})?[^:\s]*):(.+)$', stripped)
-        if match and not re.search(r':ro$', match.group(2)):
+        # 引用・空白を含む書き方などは読めないので、黙って落とさずに止める（突き合わせが赤にならなくなるため）。
+        part = r'(?:\$\{[^}]*\}|[^:\s"\'$])+'
+        match = re.match(r'- (' + part + r'):((?:' + part + r'|:)+)$', stripped)
+        if not match:
+            raise ValueError(f'volumes の書き方を読めません: {stripped}')
+        if not re.search(r':ro$', match.group(2)):
             name = re.match(r'\$\{(\w+)', match.group(1))
             found.add(name.group(1) if name else match.group(1))
         i += 1
@@ -1929,7 +1944,7 @@ class LaunchIdentityTests(LaunchCase):
             with self.subTest(signal=sig):
                 self.state['signal_parent'] = sig
                 result = self.run_c3c('claude', str(self.proj))
-                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.returncode, SIGNAL_EXIT[sig], result.stderr)
                 (run,) = self.main_runs()
                 self.assertTrue(run['identity']['exists'], run)
                 self.assertFalse(os.path.lexists(run['env']['C3C_LAUNCH_IDENTITY_FILE']))
@@ -1939,6 +1954,8 @@ class LaunchIdentityTests(LaunchCase):
         # 端末を閉じると、launcher に SIGHUP が 2 回続けて届く。1 回目の後始末の途中に 2 回目が来ても残さない。
         # 残るかどうかは間隔で変わるので、いくつかの間隔でくり返す（ログアウトの TERM の後の HUP も見る）。
         # 信号の trap が無いと 0.05〜0.5ms で、後始末の先頭の無視だけだと 0.01〜0.05ms で残った（このホストで測った）。
+        # 補助の試験: 赤になるかは間隔とホストの速さで変わる。後始末の途中に信号が届く場面は、結果の決まる
+        # test_identity_removed_when_signal_arrives_during_cleanup が見る。
         # 本起動の子が信号の後も残る形と、1 回目で死ぬ形の両方で見る（偽の podman の signal_group）。
         helper = self.root / 'signal-helper.py'
         helper.write_text(SIGNAL_HELPER)
@@ -1951,10 +1968,33 @@ class LaunchIdentityTests(LaunchCase):
                 self.state['signal_group'] = {'sender': sender, 'signals': list(signals), 'gap': gap,
                                               'helper': str(helper)}
                 result = self.run_c3c('claude', str(self.proj))
-                self.assertNotEqual(result.returncode, 0, result.stderr)
+                # 2 つの信号が本起動の終わる前に揃うと、bash は番号の小さい HUP の trap を先に走らせる。
+                self.assertIn(result.returncode, {SIGNAL_EXIT[s] for s in signals}, result.stderr)
                 (run,) = self.main_runs()
                 self.assertTrue(run['identity']['exists'], run)
                 self.assertEqual(self.launch_files(), [])
+
+    def test_launcher_waits_for_main_run_on_signal(self):
+        # launcher にだけ INT・TERM・HUP が届いても、本起動のコマンドが終わるまで待ってから終わる（2026-12-11 に jj1xgo が
+        # この振る舞いを選んだ）。渡す起動・渡さない起動・ファイルを作れない起動のどれでも同じにする。
+        local = self.home / '.local'
+        paths = {
+            'published': ({}, None),
+            'withheld': ({}, f'CODEX_DIR={self.codex_dir}\nEXTRA_MOUNT={local / "state"}\n'),
+            'creation failed': ({'PATH': self.fake_mktemp('exit 1')}, None),
+        }
+        original_env = (self.conf / 'env').read_text()
+        out = self.root / 'linger.json'
+        for label, (env_extra, conf_env) in paths.items():
+            (self.conf / 'env').write_text(conf_env or original_env)
+            for sig in ('INT', 'TERM', 'HUP'):
+                with self.subTest(path=label, signal=sig):
+                    self.state.update({'signal_parent': sig, 'run_linger': 0.5, 'linger_out': str(out)})
+                    result = self.run_c3c('claude', str(self.proj), env_extra=env_extra)
+                    self.assertEqual(json.loads(out.read_text()), {'launcher_gone_after': None}, result.stderr)
+                    self.assertEqual(result.returncode, SIGNAL_EXIT[sig], result.stderr)
+                    self.assertEqual(len(self.main_runs()), 1)
+                    self.assertEqual(self.launch_files(), [])
 
     def test_identity_removed_when_signal_arrives_during_cleanup(self):
         # 本起動が普通に終わった後の後始末（EXIT の trap の rm）の途中に信号が来ても、rm が死なずにファイルを消す。
@@ -2015,6 +2055,16 @@ class LaunchIdentityTests(LaunchCase):
         self.assertIsNotNone(match, 'c3c に RW_MOUNT_SOURCE_KEYS がありません')
         self.assertEqual(set(match.group(1).split()), RW_MOUNT_SOURCE_KEYS)
 
+    def test_rw_bind_parser_rejects_unknown_volume_syntax(self):
+        # 読めない書き方（引用した短い書式など）の rw の bind を黙って落とすと、上の突き合わせが赤にならない。
+        head = 'services:\n  a:\n    volumes:\n'
+        self.assertEqual(compose_rw_bind_sources(head + '      - ${EXTRA_MOUNT:-/dev/null}:/extra\n'), {'EXTRA_MOUNT'})
+        self.assertEqual(compose_rw_bind_sources(head + '      - /dev/null:/x:ro\n'), set())
+        for entry in ('- "/tmp/with space:/data"', "- '${X}:/data'", '- /tmp/with space:/data', '- named'):
+            with self.subTest(entry=entry):
+                with self.assertRaises(ValueError):
+                    compose_rw_bind_sources(head + '      ' + entry + '\n')
+
     def test_check_writes_no_identity(self):
         result = self.run_c3c('--check', str(self.proj))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2031,6 +2081,16 @@ class LaunchIdentityTests(LaunchCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(mine.exists())
         self.assertEqual((other / 'launch.1.x').read_text(), 'y')
+
+    def test_clean_all_removes_every_launch_identity_dir(self):
+        # 引数なしの --clean は、ほかの承認記録と同じく全プロジェクト分の置き場を消す（SIGKILL で残ったファイルも回収する）。
+        for name in (self.project_name(), 'other-0123abcd'):
+            directory = self.state_dir / 'launch-identity' / name
+            directory.mkdir(parents=True)
+            (directory / 'launch.1.x').write_text('x')
+        result = self.run_c3c('--clean')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.state_dir / 'launch-identity').exists())
 
 
 DIGEST = '0123456789abcdef' * 4

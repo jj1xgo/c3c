@@ -35,6 +35,8 @@ RUN_IMAGE_PIN_ARGS=()
 # C3C_IMAGE_REF と同じく、シェル環境の同名の値を使わないようここで無条件に空にする（.c3c/env の許可リストにも入れない）。
 C3C_LAUNCH_IDENTITY_FILE=""
 export C3C_LAUNCH_IDENTITY_FILE
+# 置き場にファイルを作る段に入ったら 1（cleanup_launch_identity() はそのときだけ消す。渡さない起動では置き場に触れない）。
+LAUNCH_IDENTITY_CREATING=0
 # Codex の起動時 MCP 審査の protocol（codex-mcp-audit.py・Dockerfile.claude の label と同期）。
 # protocol 2（#150）から Codex の版には依存しない。未知 protocol は同じ審査方式として黙認しない。
 CODEX_AUDIT_PROTOCOL_VERSION=2
@@ -408,6 +410,9 @@ clean_all() {
   local approval_store="$CC_STATE_DIR/mcp-approvals"
   echo "MCP 承認記録を削除します: $approval_store"
   rm -rf "$approval_store" && echo "削除しました。" || echo "見つからないのでスキップします。"
+  local identity_store="$CC_STATE_DIR/launch-identity"
+  echo "起動の身元情報の置き場を削除します: $identity_store"
+  rm -rf -- "$identity_store" && echo "削除しました。" || echo "見つからないのでスキップします。"
   echo "起動台帳を削除します: $CC_LEDGER_FILE"
   rm -f "$CC_LEDGER_FILE" && echo "削除しました。" || echo "見つからないのでスキップします。"
   echo "dangling イメージを整理しています..."
@@ -2657,13 +2662,18 @@ readonly -a RW_MOUNT_SOURCE_KEYS
 # 指紋は README の参照のコマンドと同じバイト列（symlink の「名前 -> 実体のパス」の一覧と、find -L で辿れるファイルの
 # sha256sum の一覧をつないだもの）の sha256。参照のコマンドは symlink の一覧の段の失敗を後の段の成功で隠すが、ここでは
 # 段ごとに終了コードを見る。$(...) が末尾の改行を落とさないよう番兵 x を付ける。
-# stamp は .c3c の中のすべての項目の inode と ctime の一覧の sha256。本起動の直前にもう一度取って比べ、起動の途中で
-# 書き換えて元に戻した変更も見分ける（ctime は書き込み・chmod・名前の変更で進み、利用者が戻せない）。
+# stamp は .c3c への道筋（project_config_chain() の一覧）と、.c3c の中のすべての項目の inode と ctime の一覧をつないだ
+# ものの sha256。本起動の直前にもう一度取って比べ、起動の途中で書き換えて元に戻した変更も、.c3c やその途中の symlink を
+# 張り替えて元に戻した変更も見分ける（ctime は書き込み・chmod・名前の変更で進み、利用者が戻せない）。道筋は入る前と後で
+# 同じこと、入った先（cd -P の PWD）が道筋の行き着く先と同じことを確かめる。
 project_config_snapshot() {
   (
     set -o pipefail
-    local bad links files fp stamp
-    CDPATH='' cd -- "$PROJECT_CONF_DIR" >/dev/null 2>&1 || exit 1
+    local bad links files fp stamp chain
+    chain=$(project_config_chain "$WORKING_DIR" "$PROJECT_CONF_NEW_NAME") || exit 1
+    CDPATH='' cd -P -- "$PROJECT_CONF_DIR" >/dev/null 2>&1 || exit 1
+    [[ "$(project_config_chain "$WORKING_DIR" "$PROJECT_CONF_NEW_NAME")" == "$chain" ]] || exit 1
+    [[ "${chain##*$'\n'}" == "= $(printf '%q' "$PWD")" ]] || exit 1
     bad=$(find -L . -type l 2>/dev/null && printf x) || exit 1
     [[ "$bad" == x ]] || exit 1
     # shellcheck disable=SC2016  # $1 は sh -c の中で展開する（参照のコマンドと同じ書き方）
@@ -2671,11 +2681,56 @@ project_config_snapshot() {
       | xargs -0 -r -I{} sh -c 'printf "%s -> " "$1"; readlink -f -- "$1"' sh {} && printf x) || exit 1
     files=$(find -L . -type f -print0 2>/dev/null | LC_ALL=C sort -z | xargs -0 sha256sum 2>/dev/null && printf x) || exit 1
     fp=$(printf '%s%s' "${links%x}" "${files%x}" | sha256sum) || exit 1
-    stamp=$({ find . -printf '%i %C@ %p\0' && find -L . -printf '%i %C@ %p\0'; } 2>/dev/null | LC_ALL=C sort -z | sha256sum) || exit 1
+    stamp=$({ printf '%s\0' "$chain" && { find . -printf '%i %C@ %p\0' && find -L . -printf '%i %C@ %p\0'; } \
+      | LC_ALL=C sort -z; } 2>/dev/null | sha256sum) || exit 1
     fp=${fp%% *}; stamp=${stamp%% *}
     [[ "$fp" =~ ^[0-9a-f]{64}$ && "$stamp" =~ ^[0-9a-f]{64}$ ]] || exit 1
     printf '%s %s\n' "$fp" "$stamp"
   )
+}
+
+# <WORKING_DIR>/<name>（.c3c）への道筋を、パスの先頭から 1 段ずつ辿って 1 行ずつ出す（名前は printf %q で 1 行にする）。
+# symlink は「l <inode> <ctime> <パス> <リンク先>」で、リンク先を残りの段の前に足して辿り続ける（40 段まで）。ディレクトリは
+# 「d <inode> <パス>」で、WORKING_DIR を辿り終えた後のディレクトリのうち、WORKING_DIR の実体とその祖先でないものだけ
+# ctime も付ける（プロジェクトとその上は、中の項目が増えるだけで ctime が進むため）。.. は辿った実体の親へ戻る。最後の行は
+# 「= <行き着いた実体のパス>」。辿れない（読めない、ディレクトリでも symlink でもない、段が多すぎる）ときは rc 1。
+project_config_chain() {
+  local cur="" rest="$1" tail="$2" phase=1 wd="" comp next info y i c target hops=0
+  [[ "$rest" == /* ]] || return 1
+  while :; do
+    if [[ -z "$rest" ]]; then
+      [[ $phase -eq 1 ]] || break
+      phase=2 wd="$cur" rest="$tail"
+    fi
+    comp="${rest%%/*}"
+    if [[ "$comp" == "$rest" ]]; then rest=""; else rest="${rest#*/}"; fi
+    case "$comp" in
+      "" | .) continue ;;
+      ..) cur="${cur%/*}"; continue ;;
+    esac
+    next="$cur/$comp"
+    info=$(find "$next" -maxdepth 0 -printf '%y %i %C@' 2>/dev/null) || return 1
+    read -r y i c <<< "$info"
+    case "$y" in
+      l)
+        (( ++hops <= 40 )) || return 1
+        target=$(readlink -- "$next" && printf x) || return 1
+        target="${target%$'\n'x}"
+        [[ -n "$target" ]] || return 1
+        printf 'l %s %s %q %q\n' "$i" "$c" "$next" "$target"
+        [[ "$target" == /* ]] && cur=""
+        rest="$target${rest:+/$rest}" ;;
+      d)
+        if [[ $phase -eq 2 && "$wd/" != "$next/"* ]]; then
+          printf 'd %s %s %q\n' "$i" "$c" "$next"
+        else
+          printf 'd %s %q\n' "$i" "$next"
+        fi
+        cur="$next" ;;
+      *) return 1 ;;
+    esac
+  done
+  printf '= %q\n' "${cur:-/}"
 }
 
 # rw のマウントのキー（RW_MOUNT_SOURCE_KEYS の要素）を、compose がそのキーで載せる source のパスにして _li_sources に置く
@@ -2781,10 +2836,20 @@ launch_identity_check_dir() {
 
 # 本起動の直前に 1 回呼ぶ。起動の身元情報のファイルを作って C3C_LAUNCH_IDENTITY_FILE に入れ、readonly にする。
 # 渡さないときは空のまま readonly にする（コンテナには /dev/null が載る）。どの道でも rc 0（起動を止めない）。
-# EXIT の trap はファイルを作る前に掛ける（mktemp がファイルを作ってから変数に入るまでの間に止まっても残さない）。
+# 信号の trap と EXIT の trap は、渡すかどうかによらず最初に掛ける（本起動の間に launcher が INT・TERM・HUP を受けたときは、
+# どの道でも本起動のコマンドが終わるのを待ってから終わる）。ファイルは、作る段に入った起動だけが消す（mktemp がファイルを
+# 作ってから変数に入るまでの間に止まっても残さない）。
 # 1 行の書き込みは本体のシェルで行う（subshell で書くと、launcher が信号で止まって trap が消した後に作り直しうる）。
 prepare_launch_identity() {
   local _li_reason="" snapshot fp="" image_json=null fp_json=null image_desc=なし fp_desc=なし file=""
+  # 端末を閉じると SIGHUP が続けて 2 回届き、bash の既定の処理では 2 回目で EXIT の trap を走らせずに死ぬ。
+  # 信号の trap は、先頭で HUP・INT・TERM を無視にしてから exit する（後始末の rm も無視を受け継ぎ、2 回目で死なない）。
+  # 無視にするのは trap の中だけで、bash は前面のコマンドが終わってから trap を走らせ、そのまま exit するので、
+  # 本起動の子は無視を受け継がない。INT の終了コードは冒頭の trap と同じ 1。
+  trap 'trap "" HUP INT TERM; exit 129' HUP
+  trap 'trap "" HUP INT TERM; exit 1' INT
+  trap 'trap "" HUP INT TERM; exit 143' TERM
+  trap 'cleanup_launch_identity' EXIT
   if ! launch_identity_check_dir; then
     echo "INFO: 起動の身元情報を渡しません（$_li_reason）。" >&2
     readonly C3C_LAUNCH_IDENTITY_FILE
@@ -2800,14 +2865,7 @@ prepare_launch_identity() {
   fi
   if [[ "$C3C_IMAGE_REF" =~ ^[0-9a-f]{64}$ ]]; then image_json="\"$C3C_IMAGE_REF\""; image_desc="${C3C_IMAGE_REF:0:12}"; fi
   if [[ "$fp" =~ ^[0-9a-f]{64}$ ]]; then fp_json="\"$fp\""; fp_desc="${fp:0:12}"; fi
-  # 端末を閉じると SIGHUP が続けて 2 回届き、bash の既定の処理では 2 回目で EXIT の trap を走らせずに死ぬ。
-  # 信号の trap は、先頭で HUP・INT・TERM を無視にしてから exit する（後始末の rm も無視を受け継ぎ、2 回目で死なない）。
-  # 無視にするのは trap の中だけで、bash は前面のコマンドが終わってから trap を走らせ、そのまま exit するので、
-  # 本起動の子は無視を受け継がない。INT の終了コードは冒頭の trap と同じ 1。
-  trap 'trap "" HUP INT TERM; exit 129' HUP
-  trap 'trap "" HUP INT TERM; exit 1' INT
-  trap 'trap "" HUP INT TERM; exit 143' TERM
-  trap 'cleanup_launch_identity' EXIT
+  LAUNCH_IDENTITY_CREATING=1
   if ! ( umask 077 && mkdir -p -- "$LAUNCH_IDENTITY_DIR" && chmod 700 -- "${LAUNCH_IDENTITY_DIR%/*}" "$LAUNCH_IDENTITY_DIR" ) 2>/dev/null ||
      ! file=$(umask 077 && mktemp "$LAUNCH_IDENTITY_DIR/launch.$$.XXXXXX" 2>/dev/null) ||
      [[ "$file" != "$LAUNCH_IDENTITY_DIR"/launch.$$.* ]] ||
@@ -2829,6 +2887,7 @@ prepare_launch_identity() {
 # shellcheck disable=SC2329  # prepare_launch_identity() が掛ける EXIT の trap からだけ呼ぶ
 cleanup_launch_identity() {
   trap '' HUP INT TERM  # 普通に終わる途中に信号が来ても、rm が死なない（rm は無視を受け継ぐ）。終了コードも変えない
+  [[ "$LAUNCH_IDENTITY_CREATING" == 1 ]] || return 0
   if ! rm -f -- "$LAUNCH_IDENTITY_DIR"/launch."$$".* 2>/dev/null; then
     echo "WARNING: 起動の身元情報のファイルを削除できません: $LAUNCH_IDENTITY_DIR/launch.$$.*" >&2
   fi

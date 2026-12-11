@@ -10,6 +10,7 @@ tests/test_codex_launch.py と同じ方式（隔離 HOME・fixture project・fak
 """
 
 import fcntl
+import itertools
 import json
 import os
 from pathlib import Path
@@ -171,12 +172,47 @@ elif args[:1] == ['compose']:
         if state.get('signal_parent'):
             # #281: 本起動の間に launcher（親の bash）が信号を受けた場面。
             os.kill(os.getppid(), getattr(signal, 'SIG' + state['signal_parent']))
+        if state.get('signal_group'):
+            # #281: 端末を閉じた場面。launcher のプロセスグループに信号が少しの間を空けて 2 回届く
+            # （実機では対話シェルの SIGHUP と、カーネルの SIGHUP が約 0.1ms の間で届いた）。
+            # sender が podman なら、偽の podman がその信号を無視して自分で送り、送り終えたら終わる（子が残る形）。
+            # sender が helper なら、プロセスグループの外の helper が送り、偽の podman は 1 回目で死ぬ
+            # （子が先に死に、2 回目が launcher の後始末の途中に当たりうる形）。
+            spec = state['signal_group']
+            sigs = [getattr(signal, 'SIG' + name) for name in spec['signals']]
+            if spec['sender'] == 'helper':
+                import subprocess
+                subprocess.Popen([sys.executable, '-I', spec['helper'], str(os.getpgrp()), *spec['signals'],
+                                  str(spec['gap'])], start_new_session=True)
+                time.sleep(30)
+            for sig in sigs:
+                signal.signal(sig, signal.SIG_IGN)
+            os.killpg(os.getpgrp(), sigs[0])
+            start = time.perf_counter()
+            while time.perf_counter() - start < spec['gap']:
+                pass
+            os.killpg(os.getpgrp(), sigs[1])
         sys.exit(state.get('run_rc', 0))
 elif args[:1] in (['rmi'], ['network'], ['image']):
     pass
 else:
     print('想定外の podman 呼び出し: ' + repr(args), file=sys.stderr)
     sys.exit(125)
+'''
+
+# #281: 本起動の子（偽の podman）の外から、launcher のプロセスグループに信号を間を空けて 2 回送る。
+# 引数: プロセスグループの ID、1 回目と 2 回目の信号の名前、間隔（秒）。
+SIGNAL_HELPER = '''import os, signal, sys, time
+pgid, first, second, gap = int(sys.argv[1]), sys.argv[2], sys.argv[3], float(sys.argv[4])
+time.sleep(0.1)
+os.killpg(pgid, getattr(signal, 'SIG' + first))
+start = time.perf_counter()
+while time.perf_counter() - start < gap:
+    pass
+try:
+    os.killpg(pgid, getattr(signal, 'SIG' + second))
+except ProcessLookupError:
+    pass
 '''
 
 CURL = '''#!/bin/sh
@@ -1898,6 +1934,44 @@ class LaunchIdentityTests(LaunchCase):
                 self.assertTrue(run['identity']['exists'], run)
                 self.assertFalse(os.path.lexists(run['env']['C3C_LAUNCH_IDENTITY_FILE']))
                 self.assertEqual(self.launch_files(), [])
+
+    def test_identity_removed_when_launcher_gets_two_signals(self):
+        # 端末を閉じると、launcher に SIGHUP が 2 回続けて届く。1 回目の後始末の途中に 2 回目が来ても残さない。
+        # 残るかどうかは間隔で変わるので、いくつかの間隔でくり返す（ログアウトの TERM の後の HUP も見る）。
+        # 信号の trap が無いと 0.05〜0.5ms で、後始末の先頭の無視だけだと 0.01〜0.05ms で残った（このホストで測った）。
+        # 本起動の子が信号の後も残る形と、1 回目で死ぬ形の両方で見る（偽の podman の signal_group）。
+        helper = self.root / 'signal-helper.py'
+        helper.write_text(SIGNAL_HELPER)
+        for sender, signals, gap, attempt in itertools.product(
+                ('podman', 'helper'), (('HUP', 'HUP'), ('TERM', 'HUP')),
+                (0.00001, 0.00002, 0.00003, 0.00005, 0.0001, 0.0002, 0.0005), range(2)):
+            with self.subTest(sender=sender, signals=signals, gap=gap, attempt=attempt):
+                for left in self.identity_dir().glob('launch.*'):
+                    left.unlink()  # 前の回に残ったものを数えない
+                self.state['signal_group'] = {'sender': sender, 'signals': list(signals), 'gap': gap,
+                                              'helper': str(helper)}
+                result = self.run_c3c('claude', str(self.proj))
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                (run,) = self.main_runs()
+                self.assertTrue(run['identity']['exists'], run)
+                self.assertEqual(self.launch_files(), [])
+
+    def test_identity_removed_when_signal_arrives_during_cleanup(self):
+        # 本起動が普通に終わった後の後始末（EXIT の trap の rm）の途中に信号が来ても、rm が死なずにファイルを消す。
+        # 偽の rm は、身元情報の置き場を消すときだけ、自分のプロセスグループ（launcher を含む）に信号を送ってから本物の rm になる。
+        real = shutil.which('rm')
+        for sig in ('HUP', 'TERM', 'INT'):
+            with self.subTest(signal=sig):
+                for left in self.identity_dir().glob('launch.*'):
+                    left.unlink()  # 前の回に残ったものを数えない
+                path = self.fake_command('rm', '#!/bin/sh\n'
+                                         'case "$*" in */launch-identity/*) kill -s ' + sig + ' 0 ;; esac\n'
+                                         'exec ' + real + ' "$@"\n')
+                result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+                (run,) = self.main_runs()
+                self.assertTrue(run['identity']['exists'], run)
+                self.assertEqual(self.launch_files(), [])
+                self.assertEqual(result.returncode, 0, result.stderr)  # 終了コードは本 run のまま
 
     def test_identity_removed_when_creation_fails_midway(self):
         path = self.fake_mktemp('exit 1')

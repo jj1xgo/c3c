@@ -2800,6 +2800,13 @@ prepare_launch_identity() {
   fi
   if [[ "$C3C_IMAGE_REF" =~ ^[0-9a-f]{64}$ ]]; then image_json="\"$C3C_IMAGE_REF\""; image_desc="${C3C_IMAGE_REF:0:12}"; fi
   if [[ "$fp" =~ ^[0-9a-f]{64}$ ]]; then fp_json="\"$fp\""; fp_desc="${fp:0:12}"; fi
+  # 端末を閉じると SIGHUP が続けて 2 回届き、bash の既定の処理では 2 回目で EXIT の trap を走らせずに死ぬ。
+  # 信号の trap は、先頭で HUP・INT・TERM を無視にしてから exit する（後始末の rm も無視を受け継ぎ、2 回目で死なない）。
+  # 無視にするのは trap の中だけで、bash は前面のコマンドが終わってから trap を走らせ、そのまま exit するので、
+  # 本起動の子は無視を受け継がない。INT の終了コードは冒頭の trap と同じ 1。
+  trap 'trap "" HUP INT TERM; exit 129' HUP
+  trap 'trap "" HUP INT TERM; exit 1' INT
+  trap 'trap "" HUP INT TERM; exit 143' TERM
   trap 'cleanup_launch_identity' EXIT
   if ! ( umask 077 && mkdir -p -- "$LAUNCH_IDENTITY_DIR" && chmod 700 -- "${LAUNCH_IDENTITY_DIR%/*}" "$LAUNCH_IDENTITY_DIR" ) 2>/dev/null ||
      ! file=$(umask 077 && mktemp "$LAUNCH_IDENTITY_DIR/launch.$$.XXXXXX" 2>/dev/null) ||
@@ -2821,6 +2828,7 @@ prepare_launch_identity() {
 # EXIT の trap から呼ぶ。失敗は WARNING だけにし、常に rc 0（launcher の終了コード〈本 run のもの〉を変えない）。
 # shellcheck disable=SC2329  # prepare_launch_identity() が掛ける EXIT の trap からだけ呼ぶ
 cleanup_launch_identity() {
+  trap '' HUP INT TERM  # 普通に終わる途中に信号が来ても、rm が死なない（rm は無視を受け継ぐ）。終了コードも変えない
   if ! rm -f -- "$LAUNCH_IDENTITY_DIR"/launch."$$".* 2>/dev/null; then
     echo "WARNING: 起動の身元情報のファイルを削除できません: $LAUNCH_IDENTITY_DIR/launch.$$.*" >&2
   fi

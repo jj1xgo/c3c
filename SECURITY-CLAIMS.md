@@ -74,7 +74,7 @@ v22 で Codex の対話起動（`c3c codex`・`--agent codex`）と起動時 MCP
 **対象**: Codex 専用 home（`CODEX_DIR`）と既存 Claude 状態の共有。
 
 **保証する動作**: `CODEX_DIR` を設定したときだけ、その専用ディレクトリを `/home/node/.codex` に rw で
-載せる（未設定なら `/home/node/.codex` には `/dev/null` が載り、専用 home は無い）。ホストの実 `~/.codex`、またはホストのシェル環境の `CODEX_HOME` と同一の実体を指定した場合は拒否する。コンテナの中の
+載せる（未設定なら `/home/node/.codex` には `/dev/null` が載り、専用 home は無い）。ホストの実 `~/.codex`、またはホストのシェル環境の `CODEX_HOME` と同一の実体を指定した場合は拒否する（`CODEX_HOME` が相対パスなら比べられないので拒否する）。コンテナの中の
 Codex CLI（Claude のセッションから呼ぶ `codex exec` など）は、設定・認証・履歴等をこの専用 home に保存する。
 launcher は認証の本文を解析・表示・ホストから自動コピーしない。新規 ChatGPT 認証は
 [第0B-4](docs/superpowers/plans/2026-09-20-c3c-phase0b4-results.md) の専用 fixture で成立した。
@@ -86,6 +86,7 @@ Claude の認証・履歴等を読み書きできる。既存の Claude 設定 1
 CLI 間の認証・状態の隔離はしない。Codex 専用 home 自体もコンテナ内から変更可能なので、
 ホストの通常作業でその home を使えば、変更された設定をホストで読み込むことになる。
 第0B-4 の認証成功は現在の launcher 全体の受入や、期限切れ認証の refresh 成功を保証しない。
+c3c が比べる `CODEX_HOME` は c3c を起動したシェル環境の値だけで、ホストの Codex を起動するときだけ設定する値は見えない。
 
 **根拠**: `c3c` の `guard_codex_dir()`、`compose.yml` のマウント。
 

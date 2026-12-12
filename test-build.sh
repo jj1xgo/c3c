@@ -1630,6 +1630,12 @@ run_codex_dir_launcher_tests() {
   reject_case "H14: ~/ 始まりのホストの CODEX_HOME"           "$home/host-codex-home" CODEX_HOME="~/host-codex-home"
   run_launcher CODEX_HOME="$home/host-codex-home" CODEX_DIR="$home/.codex-container"
   check "H15: ホストの CODEX_HOME と別の専用ディレクトリは起動が進む（rc=$rc）" [ "$rc" -eq 0 ]
+  # H16: 相対パスの CODEX_HOME は、ホストの Codex を起動する場所で指す先が変わり、同じ実体かを比べられないので止める
+  # （c3c の作業ディレクトリ〈対象のプロジェクト〉を基準に比べて、別の場所から起動するホストの Codex の設定を見逃さない）。
+  mkdir -p "$proj/host-codex-home"
+  # ホストの Codex を ~ で起動すれば ~/host-codex-home を読む値を、CODEX_DIR にも書いた形（プロジェクトの中の同じ名前は別物）。
+  reject_case "H16: 相対パスのホストの CODEX_HOME"           "$home/host-codex-home" CODEX_HOME="host-codex-home"
+  rm -rf -- "${proj:?}/host-codex-home"
 
   # 通過側: 正規化済み絶対パスが compose へ渡る（正規化を実装しないと落ちる対照）
   expected="$(cd "$home/.codex-container" && pwd -P)"
@@ -2778,11 +2784,11 @@ SHIM
   for key in HOME_MOUNT HOME_MOUNT_RO; do
     for value in '~/chome' '~/chome/plugins'; do
       printf '%s=%s\n' "$key" "$value" > "$proj/.c3c/env"
-      run_launcher CODEX_HOME="$home/chome"
+      run_launcher CODEX_HOME="$real_home/chome"
       check "ホストの CODEX_HOME と重なると止まる: $key=$value（起動）" \
         bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（$4/chome）" && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root" "$real_home"
       printf '%s\n' "$out" >> "$LOG_FILE"
-      run_launcher_check CODEX_HOME="$home/chome"
+      run_launcher_check CODEX_HOME="$real_home/chome"
       check "ホストの CODEX_HOME と重なると止まる: $key=$value（--check）" \
         bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（$3/chome）"' _ "$rc" "$out" "$real_home"
     done

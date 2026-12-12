@@ -640,6 +640,8 @@ class CheckMigrationInfoTests(LaunchCase):
     INFO = '[INFO] 入口: v21 までの c3c claude / c3c codex / --agent / --read-only は v22 で外しました'
     # Codex を起動していた外部の呼び出しを Claude の書き方へ直させない（v22 の c3c は Claude を起動するため）。
     CODEX_CALLS = 'Codex を起動していたもの（c3c codex …・--agent codex・--read-only）は外してください'
+    # 検査だけの呼び出しは、外さずに c3c --check へ直す（README の移行の表と同じ）。
+    CHECK_CALL = 'c3c codex --check <ディレクトリ> は c3c --check <ディレクトリ> に直します'
 
     def test_check_reports_migration_info_without_mutating_projects_or_home(self):
         self.conf.rename(self.proj / '.c3c')
@@ -674,6 +676,7 @@ class CheckMigrationInfoTests(LaunchCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(self.INFO, result.stdout)
         self.assertIn(self.CODEX_CALLS, result.stdout)
+        self.assertIn(self.CHECK_CALL, result.stdout)
         self.assertNotIn('WARNING: 旧入口', result.stdout + result.stderr)
         self.assertIn('検査対象: 0 プロジェクト', result.stdout)
         self.assertEqual(self.snapshot(self.home), before)

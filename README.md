@@ -35,7 +35,6 @@ apt/pip パッケージは `.c3c/`（後述。旧名 `.claude-container.d/` は 
 - [Podman](https://podman.io/) および `podman-compose`
 - ホストの取得処理に `curl`、`jq`、GNU coreutils の `timeout`
 - 残存イメージの診断・清掃にホストの Python 3.9 以上とローカル Podman（`rmi --no-prune` / `ps --external` 対応版）
-- `c3c` の CLI 選択の記憶（前回の CLI を同じリポジトリで既定にする機能）に同じホストの Python 3。無くても `c3c claude` / `c3c codex` の明示指定は動く（後述「c3c 入口」節）
   - 実機検証は Podman 5.8.6。非対応オプションや未知の JSON 形式は清掃を失敗として報告し、強制削除へ切り替えない。
 - ホストに `~/.claude.json`（Claude Code の設定。`CLAUDE_CONFIG_DIR` を設定した場合はその基点の `.claude.json`）が通常ファイル（通常ファイルへの symlink も可）として存在すること。ホストで Claude Code に一度ログインすれば作られる。Codex だけを使う場合は、中身が `{}` のファイルを置けばよい。欠けている・壊れた symlink・ディレクトリ・通常ファイル以外のときは、通常起動（`c3c claude`・`c3c codex`）と `--check` が compose より前に `ERROR` で止まる（[`#159`](https://github.com/jj1xgo/c3c/issues/159)。以前は podman が空のディレクトリを作り、`crun: ... Not a directory` の rc=126 で分かりにくく失敗していた）
 
@@ -83,7 +82,7 @@ git fetch origin
 ./c3c --check --clean-missing /path/to/deleted-project
 ```
 
-入口は通常ファイルの `c3c` だけ。サブコマンドで CLI を選ぶ・無指定なら前回の CLI を使う・ディレクトリ省略で現在のディレクトリを使う（詳細は後述「[c3c 入口（CLI の選択と記憶）](#c3c-入口cli-の選択と記憶)」）。旧入口 `claude-container` は削除済み。旧実行ファイルを指していた symlink・wrapper は `c3c` へ向け直す必要があり、向け直した後は旧名で呼んでも `c3c` と同じ解釈になる（後述「[旧コマンドからの移行](#旧コマンドからの移行)」）。
+入口は通常ファイルの `c3c` だけ。サブコマンドで CLI を選ぶ・無指定なら Claude Code を起動する・ディレクトリ省略で現在のディレクトリを使う（詳細は後述「[c3c 入口（CLI の選択と記憶）](#c3c-入口cli-の選択と記憶)」）。旧入口 `claude-container` は削除済み。旧実行ファイルを指していた symlink・wrapper は `c3c` へ向け直す必要があり、向け直した後は旧名で呼んでも `c3c` と同じ解釈になる（後述「[旧コマンドからの移行](#旧コマンドからの移行)」）。
 
 ```bash
 # インストール例（PATH 上に symlink を置く。相対・絶対・多段のどれでもよい）
@@ -92,11 +91,11 @@ ln -s /path/to/checkout/c3c ~/.local/bin/c3c
 # CLI を明示して起動（ディレクトリ省略時は現在のディレクトリ）
 c3c claude /path/to/project
 c3c codex
-# 無指定: 同じリポジトリで前回正常終了した CLI を使う。初回は端末で 1（Claude）/ 2（Codex）を尋ねる
+# 無指定: Claude Code を起動する（v22 で CLI の選択の記憶と初回選択を外した）
 c3c /path/to/project
 # Codex を read-only sandbox で（最終的に選ばれた CLI が Claude なら終了コード 2）
 c3c codex --read-only
-# 診断・清掃は CLI を尋ねず、前回の選択も読まない・変えない
+# 診断・清掃
 c3c --check
 c3c codex --check /path/to/project
 c3c --clean /path/to/project
@@ -113,7 +112,7 @@ c3c --clean /path/to/project
 旧入口 `claude-container` の実行ファイルは削除済み（旧入口を残した最後のメジャー版は v11 系。廃止予告と移行診断は v11.1.0 で提供した）。`c3c` が唯一の入口である。
 
 - 削除済みの `<checkout>/claude-container` を指していた symlink・wrapper・alias は、リンク先が無くなるため起動できない（シェルの「No such file or directory」で止まり、launcher の案内は出ない）。`<checkout>/c3c` へ向け直す。
-- `c3c` を指す旧名の symlink・alias から呼んだ場合は起動できるが、引数解釈は `c3c` と同じになる（無指定なら前回の CLI、旧 parser は復活しない）。
+- `c3c` を指す旧名の symlink・alias から呼んだ場合は起動できるが、引数解釈は `c3c` と同じになる（無指定なら Claude、旧 parser は復活しない）。
 
 PATH 上の入口を checkout の `c3c` に向け、alias・wrapper・Makefile・CI・cron 等の呼び出しを次の表で更新する。
 
@@ -128,11 +127,20 @@ PATH 上の入口を checkout の `c3c` に向け、alias・wrapper・Makefile�
 | `claude-container --clean [<dir>]` | `c3c --clean [<dir>]` |
 | `claude-container --check --clean-missing` | `c3c --check --clean-missing` |
 
-従来の Claude 固定の呼び出しは **`c3c claude` と明示する**。`c3c` 無指定は前回の CLI を使う（記憶が無く端末も無ければ終了コード 2）ため、単なるコマンド名の置換では同じ動作にならない。`claude` / `codex` という相対ディレクトリは `./claude` / `./codex`、先頭が `-` のパスは `--` の後に指定する。通常起動のディレクトリは最大1件で、未知オプションは拒否する。
+従来の Claude 固定の呼び出しは **`c3c claude` と明示する**（v22 では `c3c` 無指定も Claude を起動する。後述「[v21 からの移行（v22）](#v21-からの移行v22)」）。`claude` / `codex` という相対ディレクトリは `./claude` / `./codex`、先頭が `-` のパスは `--` の後に指定する。通常起動のディレクトリは最大1件で、未知オプションは拒否する。
 
 `--check` は入口移行の案内（旧入口は削除済み、外部の呼び出しは `c3c claude` / `c3c codex` へ）を表示する。外部のスクリプト・alias・PATH を自動走査する機能ではなく、案内が出ないことは利用側すべての移行完了を意味しない。
 
-切替後は `c3c --check` と各 CLI の起動を確認する。問題があれば、旧入口を残した v11 系（v11.1.0 以降）の checkout に戻す。`c3c claude` / `c3c codex` は互換版でも利用できる。設定・認証・承認記録・CLI 選択の記憶の削除や再作成は不要（コマンド削除だけを戻す場合の話。v16 の移行を済ませた後に v15.0 以前へ戻したときの挙動は、後述の移行節の「v15.1 系へ戻したとき」を参照）。旧設定 `.claude-container.d/` や内部の保存先（env キー、state directory、イメージ label）はこのコマンド削除とは別の話で、旧名の識別子の改名は後述「[旧名 claude-container からの移行（v16）](#旧名-claude-container-からの移行v16)」で扱う。
+切替後は `c3c --check` と各 CLI の起動を確認する。問題があれば、旧入口を残した v11 系（v11.1.0 以降）の checkout に戻す。`c3c claude` / `c3c codex` は互換版でも利用できる。設定・認証・承認記録の削除や再作成は不要（コマンド削除だけを戻す場合の話。v16 の移行を済ませた後に v15.0 以前へ戻したときの挙動は、後述の移行節の「v15.1 系へ戻したとき」を参照）。旧設定 `.claude-container.d/` や内部の保存先（env キー、state directory、イメージ label）はこのコマンド削除とは別の話で、旧名の識別子の改名は後述「[旧名 claude-container からの移行（v16）](#旧名-claude-container-からの移行v16)」で扱う。
+
+
+### v21 からの移行（v22）
+
+v22 で、CLI の選択の記憶と初回選択を外した。CLI を指定しない `c3c <dir>` は、端末の有無や前回の選択によらず Claude Code を起動する。
+
+| v21 まで | v22 |
+| --- | --- |
+| CLI の選択の記憶（`~/.local/state/c3c/agent-preferences`） | 使わない。前回 Codex を選んだリポジトリでも、`c3c <dir>` は何も言わずに Claude Code を起動する。`c3c --check` が残った置き場を `[INFO]` で知らせる。消してよい（全消しの `c3c --clean` でも消える。`c3c --clean <dir>` は消さない） |
 
 ## 起動前チェック（`--check`）
 
@@ -335,7 +343,7 @@ brave-browser https://brave-browser-apt-release.s3.brave.com/brave-browser-archi
 
 移行の手順は「旧名 claude-container からの移行（v16）」節にまとめている。
 
-MCP の承認記録・イメージ・起動台帳は起動パス単位、CLI 選択の記憶は Git common directory 単位（非 Git はパスの実体単位）で管理する。いずれも設定ディレクトリの名前には依存しないため移行で変わらない（設定名の変更だけで MCP を再承認済みにはしない — `.mcp.json` や Codex の MCP 定義が変わっていれば従来どおり確認プロンプトが出る）。
+MCP の承認記録・イメージ・起動台帳は起動パス単位で管理する。いずれも設定ディレクトリの名前には依存しないため移行で変わらない（設定名の変更だけで MCP を再承認済みにはしない — `.mcp.json` や Codex の MCP 定義が変わっていれば従来どおり確認プロンプトが出る）。
 
 ### 旧名 claude-container からの移行（v16）
 
@@ -353,7 +361,7 @@ v16 で、旧製品名 `claude-container` を含む識別子の互換読み取�
 1. **v16 へ上げる前に**（v15.1 系のうちに）`c3c --check --clean-missing` で、削除済みのプロジェクトのイメージを清掃する。v16 は旧 label を読まないので、v15.0 以前のイメージは自動清掃の対象から外れる（`--check` が ID と削除の手順を示す）。
 2. **env キー**: `.c3c/env` とシェルの起動ファイル（`export CLAUDE_CONTAINER_...`）の両方を確かめ、新キーに書き換える。
 3. **設定ディレクトリ**: プロジェクト直下で `mv -T -- .claude-container.d .c3c`（Git 追跡対象なら `git mv`）。`.gitignore` の `.claude-container.d/env` は `.c3c/env` に書き換える（ホスト固有パスを含む `env` を追跡しないため）。`.c3c/` が既にある場合は、中身を確かめてから旧名をプロジェクトの外へ退避する（直下に両方を並べると起動を拒否する）。
-4. **state directory**: v15.1 系で一度でも通常起動していれば、自動で移っている。旧が残っているときは、先に `c3c --check` を実行すると、そのまま打てる `mv -T -- <旧> <新>` が案内に出る（`--check` は何も書かないので新はまだ無い）。v16 で通常起動した後は新が作られているので、案内に従って新を退避（`mv -T -- <新> <新>.v16-new`）してから旧を移す。旧が不要なら、中身を確かめて削除する。移さずに起動すると、MCP 等の承認の確認がもう一度出て、起動台帳と CLI の記憶は空から始まる。`mv -T` は旧を新の中へ入れ子にしない（新が空でなければ失敗する）。`--clean`（全体）は旧 state を消さない。
+4. **state directory**: v15.1 系で一度でも通常起動していれば、自動で移っている。旧が残っているときは、先に `c3c --check` を実行すると、そのまま打てる `mv -T -- <旧> <新>` が案内に出る（`--check` は何も書かないので新はまだ無い）。v16 で通常起動した後は新が作られているので、案内に従って新を退避（`mv -T -- <新> <新>.v16-new`）してから旧を移す。旧が不要なら、中身を確かめて削除する。移さずに起動すると、MCP 等の承認の確認がもう一度出て、起動台帳は空から始まる。`mv -T` は旧を新の中へ入れ子にしない（新が空でなければ失敗する）。`--clean`（全体）は旧 state を消さない。
 5. **イメージ**: 各プロジェクトを `-b` で再ビルドする（`c3c claude -b <dir>` / `c3c codex -b <dir>`）。
 6. **秘密のパス**: 自分のスクリプトや MCP 設定がコンテナ内の `~/.config/claude-container/secrets` を読んでいれば、`~/.config/c3c/secrets` に直す（v15.1 系は両方に載せていた。v16 は新パスだけ）。
 7. `c3c --check` で結果が `FAIL` にならず、旧名の `[WARN]` が無いことを確かめる。
@@ -614,23 +622,18 @@ CLI が表示する公式 HTTPS URL をホストのブラウザで開き、一�
 | 入力 | 動作 |
 |---|---|
 | `c3c claude [<dir>]` / `c3c codex [<dir>]` | 明示した CLI。dir 省略時は現在のディレクトリ |
-| `c3c [<dir>]` | 記憶があれば使用（`INFO: 前回の選択: codex` のように表示）。なければ対話選択 |
+| `c3c [<dir>]` | Claude Code を起動する（v22。端末の有無によらず尋ねない） |
 | `c3c --agent codex [<dir>]` | 既存オプションの別表記。サブコマンドとの重複は同値でも終了コード 2 |
 | `c3c --read-only [<dir>]` | 最終的に選ばれた CLI が Codex の場合だけ有効。Claude なら終了コード 2 |
-| `c3c claude --bypass [<dir>]` | Claude を `--permission-mode bypassPermissions` で起動する（[#278](https://github.com/jj1xgo/c3c/issues/278)）。最終的に選ばれた CLI が Claude の場合だけ有効で、Codex なら終了コード 2。`--clean`/`--clean-missing` との併用も終了コード 2。CLI 選択の記憶には残さない（次の起動は指定しなければ auto）。`.c3c/env`・シェル環境（`CC_CLAUDE_PERMISSION_MODE`・`BYPASS`）では指定できない。この機能より前にビルドしたイメージ（label `io.c3c.claude-permission-mode-support` が 1 でないもの）では起動前に止まるので `-b` で再ビルドする。`--check --bypass <dir>` はこの label も診断する。起動のときは、すべての本起動と同じく、ビルドの後に読んだイメージの ID（`INFO: 起動するイメージを ID … に固定します。`）で検査用コンテナと本起動を起動し（`compose.image-pin.yml`。後述「アーキテクチャ」節の `compose.yml`）、`--bypass` ではその ID と同じ出力から label も確かめて、読めないか合わなければ起動前に止まる（確かめた後に同じプロジェクトを古い c3c で作り直しても、古いイメージで auto に化けない）。扱いは後述「セキュリティモデル」節 |
-| `c3c --check [<dir>...]` | 選択待ちをしない・記憶を更新しない。無指定は既存の台帳全件診断、CLI 無指定は現行どおり Claude の診断 |
-| `c3c codex --check <dir>` / `c3c --agent codex --check <dir>` | 既存の Codex 診断。記憶による選択はしない |
-| `c3c --clean [<dir>]` / `c3c --check --clean-missing [<dir>...]` | 既存の清掃範囲。選択・記憶の更新なし、CLI の指定は終了コード 2。記憶は削除しない |
+| `c3c claude --bypass [<dir>]` | Claude を `--permission-mode bypassPermissions` で起動する（[#278](https://github.com/jj1xgo/c3c/issues/278)）。最終的に選ばれた CLI が Claude の場合だけ有効で、Codex なら終了コード 2。`--clean`/`--clean-missing` との併用も終了コード 2。次の起動は指定しなければ auto。`.c3c/env`・シェル環境（`CC_CLAUDE_PERMISSION_MODE`・`BYPASS`）では指定できない。この機能より前にビルドしたイメージ（label `io.c3c.claude-permission-mode-support` が 1 でないもの）では起動前に止まるので `-b` で再ビルドする。`--check --bypass <dir>` はこの label も診断する。起動のときは、すべての本起動と同じく、ビルドの後に読んだイメージの ID（`INFO: 起動するイメージを ID … に固定します。`）で検査用コンテナと本起動を起動し（`compose.image-pin.yml`。後述「アーキテクチャ」節の `compose.yml`）、`--bypass` ではその ID と同じ出力から label も確かめて、読めないか合わなければ起動前に止まる（確かめた後に同じプロジェクトを古い c3c で作り直しても、古いイメージで auto に化けない）。扱いは後述「セキュリティモデル」節 |
+| `c3c --check [<dir>...]` | 無指定は既存の台帳全件診断、CLI 無指定は Claude の診断。v21 までの CLI の選択の記憶の置き場が残っていれば `[INFO]` で 1 回知らせる |
+| `c3c codex --check <dir>` / `c3c --agent codex --check <dir>` | 既存の Codex 診断 |
+| `c3c --clean [<dir>]` / `c3c --check --clean-missing [<dir>...]` | 既存の清掃範囲。CLI の指定は終了コード 2。全消しの `c3c --clean` は、v21 までの CLI の選択の記憶の置き場も消す |
 
 - `c3c` では最初の位置引数の `claude` / `codex` だけをサブコマンドにする。同名のディレクトリは `./codex` や `-- codex` と書く。`--` 以降はすべて位置引数。通常起動と `--clean` のディレクトリは最大 1 件、未知のオプションは終了コード 2（旧入口の「未知オプションを位置引数として扱う」解釈は削除済みで、旧名の symlink から呼んでも同じ）。
-- **初回選択**: 記憶が無いとき `/dev/tty` から `1`（Claude）か `2`（Codex）を 1 回だけ読む（stdin は消費しない）。不正値・EOF は終了コード 2、Ctrl-C は 130、端末が無い（パイプ・cron 等）場合は待たずに終了コード 2 で `c3c claude <dir>` / `c3c codex <dir>` の明示指定を案内する。失敗後の再プロンプトや別 CLI への自動 fallback は無い。
-- **記憶の単位**: 同じ Git リポジトリ（`git rev-parse --git-common-dir` の実体が同じ。main checkout・linked worktree・symlink 別名・リポジトリ内のサブディレクトリは同じ単位、別 clone は別）。非 Git ディレクトリはパスの実体単位。リポジトリを移動すると新しい記憶になり再選択する（旧記憶の探索・移し替えはしない）。既存のイメージ・承認記録・起動台帳の識別（起動パス単位）はこの変更で変えない。
-- **記憶の保存先と形式**: `~/.local/state/c3c/agent-preferences/<sha256>.json`（directory 0700・file 0600、内容は `{"schema":1,"agent":"codex"}`）。ホスト専用の `agent-preference.py` が Git 識別・検証・原子的保存を担当し、`c3c` からだけ呼ばれる。`.c3c/env` やシェル環境から保存先・値を変えることはできない。symlink・非通常ファイル・4096 byte 超・未知の値は不正として扱い、不正な記憶は WARNING の後に初回選択へ進む（明示指定なら不正な記憶を無視して起動する）。
-- **更新時点**: 本起動の `podman compose run` が終了コード 0 で戻った後だけ更新する（「最後に正常終了した CLI」の記憶。起動直後のクラッシュは記憶しない）。preflight・ビルド・承認拒否・中断・CLI の非ゼロ終了では旧値を保持し、launcher の終了コードは常に本起動の終了コードになる。保存に失敗しても WARNING だけで終了コードは変えない。同時セッションは最後に正常終了した書込が勝ち、JSON が部分書込になることはない。
-- **記憶が使えないとき**: Python 3 が無い、祖先に `.git` があるのに Git として解決できない（壊れた gitfile・権限不足・`--path-format=absolute` 非対応の古い Git 等）場合、明示指定なら WARNING を出して記憶せずに起動し、無指定なら明示指定を案内して終了コード 2 で止まる（別リポジトリの記憶へ誘導しない。継承した `GIT_DIR` 等の `GIT_*` は Git 子プロセスへ渡さず、system/global 設定も無効にして対象ディレクトリから解決する）。記憶した CLI がガード（`CODEX_DIR` 未設定・`codex-version.txt`・イメージの label）で使えない場合は既存の理由に加えて明示再選択のコマンドを案内して終了する。
-- **終了コード**: 引数の誤り・選択の不成立は 2、初回選択の Ctrl-C は 130、ガードによる中止は従来どおり 1、それ以外は本起動の終了コード。
+- **終了コード**: 引数の誤りは 2、ガードによる中止は 1、それ以外は本起動の終了コード。
 
-実 Podman・実認証での対話受入は 2026-09-21 に実施し、Claude の `/exit`・Ctrl-D ×2（短い間隔で 2 回）と Codex の `/quit`・Ctrl-C ×2 で compose と launcher の終了コードが対で 0 になり記憶が更新されること、`c3c` が前回の CLI を採用すること、非ゼロ終了・中断では記憶が変わらないことを確認した（[第2a段階の検証記録](docs/superpowers/plans/2026-09-21-c3c-phase2a-results.md)）。日常利用・認証 refresh・`/resume` はこの確認に含まない。
+実 Podman・実認証での対話受入は 2026-09-21 に実施し、Claude の `/exit`・Ctrl-D ×2（短い間隔で 2 回）と Codex の `/quit`・Ctrl-C ×2 で compose と launcher の終了コードが対で 0 になることを確認した（同じ受入で確かめた CLI の選択の記憶は v22 で外した）（[第2a段階の検証記録](docs/superpowers/plans/2026-09-21-c3c-phase2a-results.md)）。日常利用・認証 refresh・`/resume` はこの確認に含まない。
 
 ## アーキテクチャ
 
@@ -642,7 +645,6 @@ CLI が表示する公式 HTTPS URL をホストのブラウザで開き、一�
 - **`entrypoint.sh`** — コンテナの `CMD`（PID1 は上記 tini、このスクリプトと `exec` 先の claude はその子として動く）。最初に、記録の置き場の名前 `CLAUDE_CODE_PROJECT_DIR_NAME` が 1〜64 字の `[a-z0-9_-]` でなければ firewall の適用より前に停止し、`CLAUDE_CONFIG_DIR=/home/node/.claude` を固定値で確定する（どちらも readonly。[`#241`](https://github.com/jj1xgo/c3c/issues/241)、後述「セキュリティモデル」節）。起動時に `init-firewall.sh` でエグレス制限を適用し（失敗時は起動を中断）、非特権の `firewall-refresh.py` をバックグラウンドで開始（各更新後15秒待機、状態記録とログ上限は下記参照）したうえで `claude --permission-mode auto`（Claude Code の auto mode。引数を受理しない版では起動失敗のまま止め、auto が利用できないセッションでは Claude Code 本体が Manual に戻す。いずれも旧既定の `--dangerously-skip-permissions` で再試行しない）を起動する。launcher の `--bypass`（[#278](https://github.com/jj1xgo/c3c/issues/278)）を指定したときだけ、launcher が渡す `CC_CLAUDE_PERMISSION_MODE=bypass` により `claude --permission-mode bypassPermissions` を起動する。`CC_CLAUDE_PERMISSION_MODE` は未設定なら `auto`、空文字を含む `auto`/`bypass` 以外の値は firewall の適用より前に停止する（Codex 経路は参照しない）。あわせて `/workspace/.mcp.json` を監査して stdio タイプの MCP サーバーを検知した場合は対話確認を要求する（fail-closed。詳細は「MCP サーバーの追加」節参照）。`CC_AGENT=codex` のときは、同じ firewall 適用の後、秘密 export より前に固定の `CODEX_HOME=/home/node/.codex` と CLI の固定パス `/usr/local/bin/codex`（c3c の起動口 `codex-launcher.sh`。実体は npm global の `codex.js`）を確定し（`secrets/export/` の `CODEX_HOME`・`HOME`・`PATH` では差し替えられない）、秘密 export を完了してから `/workspace` を基点に `codex-mcp-audit.py`（root 所有の境界アセット。Codex CLI を実行せず `/workspace/.codex/config.toml` を読む）で `snapshot`（`CC_CODEX_START_MODE=preflight`: protocol 2 文書だけを起動時に確保した元 stdout へ出して終了）または `verify`（`run`: `:ro` の承認記録と一致した場合だけ `codex --sandbox workspace-write --ask-for-approval on-request -c 'projects={"/workspace"={trust_level="trusted"}}' -c 'check_for_update_on_startup=false'` を `exec`。`--read-only` では `--sandbox read-only --ask-for-approval never`）を行う。`.mcp.json` の Claude 用ゲートは Codex 経路では使わない。`CC_AGENT` の未知値・空文字、Codex 経路の `CC_CODEX_START_MODE`/`CC_CODEX_READ_ONLY` の不正値は firewall 適用前に停止し、Claude へ fallback しない。Claude 起動時、launcher は `CC_CODEX_START_MODE` を空文字で渡し、entrypoint はこの Codex 専用値を参照しない。 Claude 経路では、`.mcp.json` ゲートの後・秘密の export より前に project 設定ゲート（`claude-project-audit.py` の verify、#163）を通す。`CC_CLAUDE_START_MODE=preflight` の検査用コンテナでは snapshot だけを元の stdout へ出して終了する。
 - **`claude-project-audit.py`** — Claude 経路の project 設定ゲート helper（#163）。イメージの `/usr/local/bin/` に root 所有 755 で置き、`entrypoint.sh` が `python3 -I` で呼ぶ。`snapshot` は `/workspace/.claude/settings.json`・`settings.local.json` のファイル全体の hash と表示行を JSON で出し、`verify <記録>` は承認記録と照合する（終了コード 0 = 通す、3 = 確認が要る、1 = 止める）。plugin の有効化・`CLAUDE_CODE_PLUGIN_*` の `env`・`extraKnownMarketplaces`・skills-directory plugin・`.mcp.json` の `headersHelper` は確認の前に止め、判定できない状態（壊れた JSON・`/workspace` の外を指す symlink・読めないファイル等）も止める。
 - **`init-firewall.sh`** — コンテナ起動時に root（sudo）で実行されるエグレス制限スクリプト。iptables により「許可したドメイン以外への外向き通信を遮断」する（deny-by-default）。Claude Code に必要なエンドポイント（api.anthropic.com・GitHub 等）とプロジェクト指定の `allowed-domains.txt` のみ許可する。許可ドメイン宛のルール（GitHub CIDR・タグ付きドメインルール）はさらに TCP ポートを `allowed-ports.txt` で指定した範囲（既定 `443,22`）へ限定する（`#31`）。この制限は許可ドメイン宛のルールにのみ適用され、DNS（53番、指定リゾルバ限定）とホストネットワーク宛のルール（ゲートウェイ単一IPのみ許可、`/24` 全体ではない）は対象外（それぞれ別の理由でスコープが絞られているため）。GitHub IP レンジは起動時にライブ取得せず、ビルド時に焼き込まれたスナップショットを読み込むだけ（詳細は下記「GitHub meta スナップショット」参照）。設定後に、example.com へ到達**できない**こと・許可ドメイン上の非許可ポート（api.github.com:80）へ到達**できない**こと・api.github.com:443 と api.anthropic.com へ到達**できる**ことを、この順に自己検証する（GitHub 側は API クォータを消費しない TCP 接続確認）。失敗時はコンテナを起動しない（fail-closed）。ただし、許可ドメイン（`allowed-domains.txt` 指定分を含む）が恒久的に存在しない場合（NXDOMAIN）は警告に留め起動を継続する（一時的な解決失敗は従来どおり fail-closed）。DNS の A 応答が `0.0.0.0/8`・`127.0.0.0/8` の場合も、警告してその IP の追加・更新をスキップし、それだけでは起動を失敗させない。同じ応答内の他の IP や次のドメインは処理を続ける。既存の該当ルールは通常の約3分の猶予期間を経て削除する。DNS が返した private / link-local には、内部ホストの明示的な許可に使うため従来どおり許可ルールを追加する。loopback・ホストゲートウェイの別ルールによる許可も維持する。既定の IPv4 モードでは IPv6 を `compose.yml` の `sysctls` で無効化するのが主対策だが、それが効かない環境向けに本スクリプト自身も `/proc/sys/net/ipv6/conf/*/disable_ipv6` への書き込みをフォールバックとして試みる（失敗しても警告のみで起動は継続する）。いずれの結果にかかわらず、既定モードの `ip6tables` による IPv6 全遮断は最終防衛線として維持する。IPv6 有効時は専用の `ipv6-firewall.py` が AAAA と IPv6 CIDR の許可リストを管理し、この全遮断処理は実行しない。許可ドメインの IP は `entrypoint.sh` が起動する `firewall-refresh.py` により各更新後15秒待機で再解決され（`init-firewall.sh --refresh-domains`）、新しい IP を差分追加・約3分間見つからない IP を個別削除することで、CDN の短い TTL による IP ローテーションに追従する（チェーン全体のフラッシュは行わないため、更新中に新規接続が失敗する窓は作らない）。
-- **`agent-preference.py`**（ホスト専用）— `c3c` の CLI 選択記憶の helper。`key <dir>`（Git common directory またはパスの実体から sha256 のキー）、`read <state-dir> <key>`（strict JSON の検証だけ、書き込みなし）、`write <state-dir> <key> <agent>`（同じディレクトリの一時ファイルから `os.replace` で原子的に保存、0700/0600）。`project-images.py` と同じく `c3c` が固定パスを `python3 -I` で呼び、ビルドコンテキストへは COPY しない。秘密を読まない。終了コードは前述「c3c 入口」節。
 - **`validate-build-input.sh`** — `packages.txt`/`requirements.txt`/`apt-sources.txt` の正規化・照合と、GitHub meta スナップショットの検査（後述「GitHub meta スナップショット」）を担う POSIX sh スクリプト。ビルド時（`Dockerfile.claude` の `RUN`）・起動前診断（`--check`）・テスト（`test-build.sh`）の3者が同じスクリプトを呼ぶことで、検証ロジックが複数箇所へ複製されドリフトする事態を防ぐ（`#34`）。責務は正規化と照合のみで、インストール・ネットワークアクセスは行わない。
 - **`install-apt-sources.sh`**（POSIX sh）— `apt-sources.txt`（#273）の外部の APT 取得元を足す。`validate-build-input.sh` で正規化した宣言を読み、鍵を HTTPS で取り、鍵束の主鍵の指紋の集合が宣言と完全に一致したときだけ、取得元ごとの空の鍵束に import して宣言した主鍵だけを書き出し、照合し直してから `/etc/apt/keyrings/c3c-<名前>.gpg` と `/etc/apt/sources.list.d/c3c-<名前>.list` を root 所有 0644 で置く。全行の照合が通ってから書く（途中で止めても前回の鍵と取得元を半端に書き換えない）。宣言が空なら何もしない。`Dockerfile.claude` の 3 か所（`packages.txt` の層の直前の導入と、`packages.txt`・upgrade の層の `apt-get update` の前の取り直し）から呼ばれ、イメージには残らない。
 - **`check-boundary-files.sh`**（POSIX sh）— upgrade の層の前後で、境界のファイル（`/usr/local/bin`・`/usr/local/libexec/c3c`・`/etc/c3c`・`/etc/sudoers.d/node-firewall`・`/etc/codex`・`/etc/claude-code`）のパス・種類・所有者・mode・symlink の先・内容の sha256 を記録して比べ、違えばビルドを止める（#273）。正直な壊れ方だけを捕まえる（悪意のある差し替えは防げない）。比べるのは upgrade の層の前後だけで、それより前でパッケージを入れる層（外部の取得元の層の gnupg、`packages.txt` の層）が、その層より前に置かれた境界のファイル（`/etc/claude-code/managed-settings.json`）を書き換えても気づけない。イメージには残らない。
@@ -902,7 +904,7 @@ GitHub Actions（`.github/workflows/ci.yml`）が、PR と `main` への push �
 
 コンテナの中の `/cd` を止める managed settings（`Dockerfile.claude` の `claude-managed-settings` の RUN と label、`c3c` の `check_claude_managed_settings()`、#243）を変えた場合は、`./test-build.sh --build-only`（配置と内容）と `./test-build.sh --launcher-only`（MS 系と `tests/test_c3c_launch.py` の `ClaudeManagedSettingsGateTests`）を実行し、Codex の opt-out のイメージにも置かれることは引数なしの `./test-build.sh` で確かめる。効き目はビルドの検査では確かめられないので、`-b` で作ったイメージで Claude Code を起動し、`/cd <サブディレクトリ>` が拒否されること（作業ディレクトリが変わらない）と、`/status` に managed settings のファイルが出ることを実機で確かめる。
 
-`c3c` 入口（旧名 symlink の同一契約・parser・`resolve_launcher_path()`・`select_c3c_agent()`・`prompt_c3c_agent()`・`write_agent_preference()`・`run_main_compose()` 以降の終了コード保持）と `agent-preference.py` の変更も `--launcher-only` に含む。単独では `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_agent_preference.py' -v` と `... -p 'test_c3c_launch.py' -v` を使う（後者は通常ファイルの `c3c` と外部 symlink を fake Podman・専用 PTY で起動し、初回選択・EOF・Ctrl-C・非 TTY、記憶の更新時点、`--check`/`--clean` の無書込、旧名 symlink 経由の記憶更新、symlink 解決を検証する。ハングはタイムアウトで失敗になる）。`tests/test_codex_launch.py` も `c3c` を起動し、Claude 固定が目的の通常起動では `claude` を明示する。実 Podman と実認証での対話受入は fake Podman の成功で代替しない。
+`c3c` 入口（旧名 symlink の同一契約・parser・`resolve_launcher_path()`・`run_main_compose()` 以降の終了コード保持・`check_leftover_state()`）の変更も `--launcher-only` に含む。単独では `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_c3c_launch.py' -v` を使う（通常ファイルの `c3c` と外部 symlink を fake Podman・専用 PTY で起動し、CLI を指定しない起動が端末なしでも Claude になること、v21 の記憶の置き場を読まないこと、`--check` の残った記録の案内と全消しの `--clean`、実行中の書き換えへの耐性、symlink 解決を検証する。ハングはタイムアウトで失敗になる）。`tests/test_codex_launch.py` も `c3c` を起動し、Claude 固定が目的の通常起動では `claude` を明示する。実 Podman と実認証での対話受入は fake Podman の成功で代替しない。
 
 設定ディレクトリの選択（`select_project_conf_dir()`、`PROJECT_CONF_DIR` を使う resolver・staging・hash・案内文）の変更も `--launcher-only` に含む。単独では `... -p 'test_c3c_config.py' -v` を使う（新名・旧名・なし・二重配置・ファイル/dangling/symlink の各配置を `c3c` 直接・旧名 symlink 経由・`--check` で検証し、`--check` の継続と無書込、`--clean` の独立、入力のステージングと asset hash、固定アセットの上書き不可、案内先の一貫性を含む）。旧設定名 `.claude-container.d/` は、存在すると起動を止める検査の fixture としてだけ使う。旧コマンド名の検査は外部 symlink から `c3c` を呼び出す形にし、通常起動・コピー・関数抽出の参照先は `c3c` に移行している。実移行（backup → 改名 → `--check` → 起動 → 戻し）は fake Podman では代替せず、実 Podman で確認する。
 
@@ -924,7 +926,7 @@ plugin の別名マウント（`compose.plugins-alias.yml`・`plugins_alias_targ
 
 コンテナの中の Claude の記録の置き場の配線（[#241](https://github.com/jj1xgo/c3c/issues/241)。`c3c` の `C3C_CLAUDE_PROJECT_DIR_NAME`・`validate_claude_json_mountpoint()`・`prepare_claude_json_mountpoint()`、`compose.yml` の `CLAUDE_CODE_PROJECT_DIR_NAME` と `/home/node/.claude/.claude.json` の bind、`entrypoint.sh` の名前の検証と `CLAUDE_CONFIG_DIR` の確定）を変えた場合は、`./test-build.sh --launcher-only`（`run_project_dir_launcher_tests` と `tests/test_codex_entrypoint.py` の `ProjectDirEnvTests`・`ComposeContractTests`）、`./test-build.sh --config-ro-only`（重ねマウント経由の書き込みがホストの `.claude.json` に届き、マウント先が空のままか）、`bash tests/test-runtime.sh` を実行する。あわせて `-b` で再ビルドした実機で、使い捨ての 2 つのリポジトリでそれぞれ起動し、ログインし直しを求められないこと、片方で保存させた memory がそのプロジェクトの `~/.claude/projects/<PROJECT_NAME>/memory/` にだけでき、もう片方の置き場に無いこと、transcript が `~/.claude/projects/<PROJECT_NAME>/` に入り `~/.claude/projects/-workspace/` に増えないこと、ホストの `~/.claude.json` が更新され `~/.claude/.claude.json` が空のままで一時ファイルが残らないことを確かめる。
 
-`entrypoint.sh` の Claude 起動引数（`--permission-mode auto`）を変更した場合は `tests/test_codex_entrypoint.py`（`--launcher-only` に含む）に加え、`-b` の再ビルドと実起動で `podman top <container> pid,args` に引数が出ること（実 argv）、セッション内の表示で permission mode を確認すること（実モード。auto が利用できないセッションでは Manual になる）、再ビルド前の旧イメージに対して起動時と `--check` がドリフトの `WARNING: 境界アセット（entrypoint.sh・init-firewall.sh 等）がイメージのビルド後に変更されています。` を出す（`--check` では結果 `WARN` に集計される）ことを実 Podman で確認する。`--bypass`（#278）の経路を変えた場合は、`c3c claude -b --bypass` の実 argv に `--permission-mode bypassPermissions` が出て表示が bypass になること、再ビルド後のイメージで `-b` なしの `c3c claude --bypass` が label の検査を通って起動し `c3c --check --bypass <dir>` が `[OK]   Claude bypass mode:` を出すこと、`--bypass` を付けない起動が `--permission-mode auto` のままであること、再ビルド前の旧イメージでは `c3c claude --bypass` が `io.c3c.claude-permission-mode-support` の ERROR で起動前に止まることも確認する。起動の固定（`compose.image-pin.yml`、`pin_run_image()`）を変えた場合は、`podman events --filter event=start` で検査用コンテナと本起動のイメージが INFO の ID と同じこと、project 設定ゲートの確認で止めている間に別の c3c で `-b` の作り直しをしても固定した ID で起動すること、固定した ID を消すと起動前に止まることも確認する。検査用コンテナはゲートの確認より前に終わるので、検査用コンテナの起動（`compose run -T`）の直前に名前を別のイメージへ付け替える `podman` の shim を `PATH` の先頭に置き、Claude の検査用コンテナは `--bypass` の有無によらず固定した ID の label（`io.c3c.build-epoch`）で動くこと、Codex の検査用コンテナ（固定しない）は付け替え先で動くこと（対照）も、`podman events` の label で確かめる。`--bypass` でない起動で ID を読めないときは名前で起動すること（単体の試験で確かめる）。CLI 選択の記憶により `c3c -b` は Codex を起動しうるため、Claude の確認では `c3c claude` と明示する。
+`entrypoint.sh` の Claude 起動引数（`--permission-mode auto`）を変更した場合は `tests/test_codex_entrypoint.py`（`--launcher-only` に含む）に加え、`-b` の再ビルドと実起動で `podman top <container> pid,args` に引数が出ること（実 argv）、セッション内の表示で permission mode を確認すること（実モード。auto が利用できないセッションでは Manual になる）、再ビルド前の旧イメージに対して起動時と `--check` がドリフトの `WARNING: 境界アセット（entrypoint.sh・init-firewall.sh 等）がイメージのビルド後に変更されています。` を出す（`--check` では結果 `WARN` に集計される）ことを実 Podman で確認する。`--bypass`（#278）の経路を変えた場合は、`c3c claude -b --bypass` の実 argv に `--permission-mode bypassPermissions` が出て表示が bypass になること、再ビルド後のイメージで `-b` なしの `c3c claude --bypass` が label の検査を通って起動し `c3c --check --bypass <dir>` が `[OK]   Claude bypass mode:` を出すこと、`--bypass` を付けない起動が `--permission-mode auto` のままであること、再ビルド前の旧イメージでは `c3c claude --bypass` が `io.c3c.claude-permission-mode-support` の ERROR で起動前に止まることも確認する。起動の固定（`compose.image-pin.yml`、`pin_run_image()`）を変えた場合は、`podman events --filter event=start` で検査用コンテナと本起動のイメージが INFO の ID と同じこと、project 設定ゲートの確認で止めている間に別の c3c で `-b` の作り直しをしても固定した ID で起動すること、固定した ID を消すと起動前に止まることも確認する。検査用コンテナはゲートの確認より前に終わるので、検査用コンテナの起動（`compose run -T`）の直前に名前を別のイメージへ付け替える `podman` の shim を `PATH` の先頭に置き、Claude の検査用コンテナは `--bypass` の有無によらず固定した ID の label（`io.c3c.build-epoch`）で動くこと、Codex の検査用コンテナ（固定しない）は付け替え先で動くこと（対照）も、`podman events` の label で確かめる。`--bypass` でない起動で ID を読めないときは名前で起動すること（単体の試験で確かめる）。
 
 起動の身元情報（[#281](https://github.com/jj1xgo/c3c/issues/281)。`c3c` の `project_config_snapshot()`・`project_config_chain()`・`launch_identity_enter()`・`launch_identity_check_dir()`・`launch_identity_rw_sources()`・`prepare_launch_identity()`・`cleanup_launch_identity()`・`clean_project()` の置き場の削除・`RW_MOUNT_SOURCE_KEYS`、`compose.yml` の `/etc/c3c/launch-identity.json` の行）を変えた場合は、`./test-build.sh --launcher-only`（`tests/test_c3c_launch.py` の `LaunchIdentityTests` と `tests/test_codex_launch.py` の `LaunchIdentityPreflightTests`。rw のマウントの組み合わせ、bind mount の別名〈`unshare` が使えない環境では skip〉、指紋の参照のコマンドとの一致、起動の途中の変更〈`.c3c` の中の symlink の先の途中の段を張り替えて戻すもの、`.c3c/env` を読むかを決める境目でできる env を含む〉、置き場の途中の symlink〈作る・後始末・`--clean <dir>` で辿らない〉、信号と失敗の後の片付け〈信号が間を空けて 2 回届く場合と、片付けの途中に届く場合を含む〉、compose の rw の bind と `RW_MOUNT_SOURCE_KEYS` の突き合わせを含む）と `./lint.sh`（`:ro` の検査）を回す。あわせて実機で起動したコンテナについて、`/etc/c3c/launch-identity.json` が `:ro` で載ること（`/proc/self/mountinfo` の選択肢と、書き込みが `Read-only file system` で失敗すること）、`image_id` が `podman inspect <container> --format '{{.Image}}'` と、`project_name` がコンテナ名の先頭と、`project_config_sha256` がホストで前述「起動の身元情報」の参照のコマンドを実行した値と同じこと、本起動の後に置き場のファイルが消えること（普通に終了したときと、端末のウィンドウを閉じたときの両方）を確かめる。
 

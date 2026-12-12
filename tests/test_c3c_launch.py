@@ -10,17 +10,16 @@ tests/test_codex_launch.py と同じ方式（隔離 HOME・fixture project・fak
 """
 
 import fcntl
+import hashlib
 import itertools
 import json
 import os
 from pathlib import Path
 import pty
 import re
-import select
 import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
 import termios
 import time
@@ -294,7 +293,6 @@ class LaunchCase(unittest.TestCase):
         self.env = {'PATH': str(self.bin) + ':' + os.environ['PATH'], 'HOME': str(self.home),
                     'TMPDIR': str(self.tmpdir), 'PYTHONDONTWRITEBYTECODE': '1', 'LC_ALL': 'C.UTF-8'}
         self.state_dir = self.home / '.local/state/c3c'
-        self.pref_dir = self.state_dir / 'agent-preferences'
         self.store = self.state_dir / 'mcp-approvals'
 
     # --- fixture helpers -------------------------------------------------
@@ -312,26 +310,6 @@ class LaunchCase(unittest.TestCase):
         record.write_text(json.dumps({'protocol_version': 2, 'hash': hash_value}, separators=(',', ':')) + '\n')
         return record
 
-    def pref_key(self, path=None):
-        result = subprocess.run([sys.executable, '-I', str(self.runner / 'agent-preference.py'), 'key', str(path or self.proj)],
-                                capture_output=True, text=True, check=True)
-        return result.stdout.strip()
-
-    def pref_file(self, path=None):
-        return self.pref_dir / (self.pref_key(path) + '.json')
-
-    def set_pref(self, agent, path=None, raw=None):
-        target = self.pref_file(path)
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        target.write_text(raw if raw is not None else json.dumps({'schema': 1, 'agent': agent}, separators=(',', ':')) + '\n')
-        return target
-
-    def saved_agent(self, path=None):
-        target = self.pref_file(path)
-        if not target.exists():
-            return None
-        return json.loads(target.read_text())['agent']
-
     def snapshot(self, path):
         entries = []
         for item in sorted(path.rglob('*')):
@@ -342,12 +320,12 @@ class LaunchCase(unittest.TestCase):
 
     # --- launcher invocation ---------------------------------------------
 
-    def run_entry(self, entry, *args, answer=None, tty=False, env_extra=None, cwd=None, interrupt=False,
+    def run_entry(self, entry, *args, answer=None, tty=False, env_extra=None, cwd=None,
                   command_prefix=('bash',)):
         """entry（c3c、または c3c を指す symlink の path）を隔離環境で起動する。
 
         tty=True なら専用 PTY を制御端末にする。answer は /dev/tty へ流す 1 行、None は EOF（Ctrl-D）。
-        interrupt=True は Ctrl-C（SIGINT）を送る。ハングはタイムアウト（60 秒）で失敗にする。
+        ハングはタイムアウト（60 秒）で失敗にする。
         """
         self.state_path.write_text(json.dumps(self.state))
         (self.root / 'calls').write_text('')
@@ -364,23 +342,7 @@ class LaunchCase(unittest.TestCase):
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                     preexec_fn=preexec, pass_fds=(slave,))
             os.close(slave)
-            early_stderr = ''
-            if interrupt:
-                # プロンプト（番号 [1/2]）が stderr に出て read に入ってから Ctrl-C を届ける
-                # （起動前に送ると先頭の trap 'exit 1' INT に当たり、130 の検証にならない）。
-                deadline = time.monotonic() + 30
-                err_fd = proc.stderr.fileno()
-                while '[1/2]' not in early_stderr:
-                    remaining = deadline - time.monotonic()
-                    self.assertGreater(remaining, 0, 'プロンプトが出ない: ' + early_stderr)
-                    ready, _, _ = select.select([err_fd], [], [], remaining)
-                    if ready:
-                        chunk = os.read(err_fd, 4096)
-                        if not chunk:
-                            break
-                        early_stderr += chunk.decode('utf-8', 'replace')
-                os.write(master, b'\x03')
-            elif answer is None:
+            if answer is None:
                 os.write(master, b'\x04')
             else:
                 os.write(master, (answer + '\n').encode())
@@ -392,7 +354,7 @@ class LaunchCase(unittest.TestCase):
                 raise
             finally:
                 os.close(master)
-            result = subprocess.CompletedProcess(command, proc.returncode, stdout, early_stderr + stderr)
+            result = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
         else:
             result = subprocess.run(command, cwd=cwd or self.root, env=env, stdin=subprocess.DEVNULL,
                                     capture_output=True, text=True, timeout=60, start_new_session=True)
@@ -498,21 +460,11 @@ class EntryResolutionTests(LaunchCase):
         self.assertEqual(self.calls, [])
 
     def test_legacy_name_via_relative_symlink_uses_the_c3c_contract(self):
-        # 旧名の外部 symlink でも新 parser・選択記憶・同じアセット基点を使う（旧 parser は復活させない）。
+        # 旧名の外部 symlink でも新 parser・同じアセット基点を使う（旧 parser は復活させない）。
         result = self.run_legacy('claude', str(self.proj))
         self.assert_run_dir(result)
-        self.assertNotIn('前回の選択', result.stderr)
-        self.approve_codex()
-        pref = self.set_pref('codex')
         result = self.run_legacy(str(self.proj))
-        self.assert_single_run(result, 'codex')
-        self.assertIn('前回の選択', result.stderr)
-        self.assertIn(f'RUN DIR: {self.runner}', result.stdout)
-        self.assertEqual(self.saved_agent(), 'codex')
-        result = self.run_legacy('claude', str(self.proj))
-        self.assert_single_run(result, 'claude')
-        self.assertEqual(self.saved_agent(), 'claude')
-        self.assertTrue(pref.is_file())
+        self.assert_run_dir(result)
 
 
 class ParserTests(LaunchCase):
@@ -525,8 +477,6 @@ class ParserTests(LaunchCase):
         result = self.run_c3c('codex', str(self.proj))
         self.assert_single_run(result, 'codex')
         self.assertEqual(len(self.preflight_calls()), 1)
-        self.assertNotIn('[1/2]', result.stderr)
-        # 記憶は正常終了後に書く（別テストで検証）。ここでは書込前後で HOME 以下の他項目が変わらないことだけ見る。
         self.assertNotEqual(self.snapshot(self.home), before)
 
     def test_agent_option_is_accepted_and_duplicates_are_exit_2(self):
@@ -576,8 +526,7 @@ class ParserTests(LaunchCase):
         before = self.snapshot(self.home)
         for label, args in (('unknown option', ['--foo', str(self.proj)]),
                             ('two dirs', [str(self.proj), str(other)]),
-                            ('duplicate agent', ['claude', '--agent', 'claude', str(self.proj)]),
-                            ('no memory no tty', [str(self.proj)])):
+                            ('duplicate agent', ['claude', '--agent', 'claude', str(self.proj)])):
             with self.subTest(case=label):
                 result = self.run_legacy(*args)
                 self.assertEqual(result.returncode, 2, label + ': ' + result.stdout + result.stderr)
@@ -588,8 +537,7 @@ class ParserTests(LaunchCase):
 
     def test_directory_defaults_to_cwd_only_for_normal_launch(self):
         self.assert_single_run(self.run_c3c('claude', cwd=self.proj), 'claude')
-        # 記憶を置き、無指定でも cwd を対象にする。
-        self.set_pref('claude')
+        # CLI の無指定でも cwd を対象にする。
         self.assert_single_run(self.run_c3c(cwd=self.proj), 'claude')
         # --check は引数なしを `.` に置き換えず、台帳全件の診断になる（cwd の home は診断せず、台帳の proj を診断する）。
         result = self.run_c3c('--check', cwd=self.home)
@@ -604,8 +552,6 @@ class ParserTests(LaunchCase):
     def test_directory_named_like_a_subcommand_needs_dot_slash_or_double_dash(self):
         codex_dir = self.proj / 'codex'
         codex_dir.mkdir()
-        self.set_pref('claude')
-        self.set_pref('claude', path=codex_dir)
         self.assert_single_run(self.run_c3c('./codex', cwd=self.proj), 'claude', context=codex_dir)
         self.assert_single_run(self.run_c3c('--', 'codex', cwd=self.proj), 'claude', context=codex_dir)
         self.assert_single_run(self.run_c3c('claude', '--', 'codex', cwd=self.proj), 'claude', context=codex_dir)
@@ -626,25 +572,15 @@ class ParserTests(LaunchCase):
         self.assertEqual(self.run_c3c('codex', '--read-only', str(self.proj)).returncode, 0)
         (run,) = self.main_runs()
         self.assertEqual(run['env']['CC_CODEX_READ_ONLY'], '1')
-        self.pref_file().unlink()
         for label, args, kwargs in (
                 ('explicit claude', ['claude', '--read-only', str(self.proj)], {}),
                 ('option claude', ['--agent', 'claude', '--read-only', str(self.proj)], {}),
                 ('check default claude', ['--check', '--read-only', str(self.proj)], {}),
-                ('prompt chooses claude', ['--read-only', str(self.proj)], {'tty': True, 'answer': '1'})):
+                ('default claude', ['--read-only', str(self.proj)], {})):
             with self.subTest(case=label):
                 result = self.run_c3c(*args, **kwargs)
                 self.assertEqual(result.returncode, 2, label + ': ' + result.stdout + result.stderr)
                 self.assertEqual(self.main_runs(), [])
-        self.set_pref('claude')
-        result = self.run_c3c('--read-only', str(self.proj))
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.set_pref('codex')
-        result = self.run_c3c('--read-only', str(self.proj))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        (run,) = self.main_runs()
-        self.assertEqual(run['env']['CC_CODEX_READ_ONLY'], '1')
-        self.assertIn('前回の選択: codex', result.stderr)
 
     def test_clean_rejects_agent_and_never_prompts(self):
         for args in (['claude', '--clean', str(self.proj)], ['--agent', 'codex', '--clean', str(self.proj)],
@@ -655,7 +591,6 @@ class ParserTests(LaunchCase):
                 self.assertEqual(self.calls, [])
         result = self.run_c3c('--clean', str(self.proj))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn('[1/2]', result.stderr)
 
     def test_help_shows_c3c_syntax_per_entry_name(self):
         result = self.run_c3c('--help')
@@ -688,7 +623,6 @@ class CheckMigrationInfoTests(LaunchCase):
         # .claude.json の重ねマウント先（#241。無いと --check が WARN にする）
         (self.home / '.claude' / '.claude.json').write_text('')
         self.state['image_exists'] = False
-        self.set_pref('codex')
         self.approve_codex()
         (self.state_dir / 'projects').write_text(str(self.proj) + '\n')
         before = self.snapshot(self.home), self.snapshot(self.proj)
@@ -724,7 +658,7 @@ class CheckMigrationInfoTests(LaunchCase):
 
     def test_clean_missing_with_all_targets_filtered_reports_zero_without_warning(self):
         missing = self.root / 'missing'
-        self.set_pref('codex')
+        self.state_dir.mkdir(parents=True)
         (self.state_dir / 'projects').write_text(str(missing) + '\n')
         before = self.snapshot(self.home), self.snapshot(self.proj)
         for entry in (self.legacy_link, self.c3c):
@@ -738,103 +672,67 @@ class CheckMigrationInfoTests(LaunchCase):
                     self.assert_no_containers()
                     self.assertEqual((self.snapshot(self.home), self.snapshot(self.proj)), before)
 
+    LEFTOVER = '[INFO] v22 で使わなくなった記録が残っています'
 
-class SelectionTests(LaunchCase):
-    def test_first_launch_prompts_on_tty_and_answer_selects_claude(self):
-        result = self.run_c3c(str(self.proj), tty=True, answer='1')
-        self.assert_single_run(result, 'claude')
-        self.assertIn('Claude', result.stderr)
-        self.assertIn('Codex', result.stderr)
-        self.assertEqual(self.saved_agent(), 'claude')
+    def leftover_lines(self, result):
+        return [line for line in result.stdout.splitlines() if self.LEFTOVER in line]
 
-    def test_answer_2_selects_codex(self):
+    def test_check_reports_leftover_preferences_once(self):
+        # v21 の CLI の選択の記憶の置き場が残っていれば、--check は引数の有無・件数によらず 1 回だけ知らせる。
+        # 見るのは有無だけで、終了コードを変えない。
+        other = self.root / 'other'
+        other.mkdir()
+        store = self.state_dir / 'agent-preferences'
+        returncodes = {}
+        for state in ('absent', 'directory', 'dangling symlink'):
+            if state == 'directory':
+                store.mkdir(parents=True, mode=0o700)
+                (store / ('0' * 64 + '.json')).write_text('{"schema":1,"agent":"codex"}\n')
+            elif state == 'dangling symlink':
+                shutil.rmtree(store)
+                store.symlink_to(self.root / 'nowhere')
+            for args in ((), (str(self.proj), str(other))):
+                with self.subTest(state=state, targets=len(args)):
+                    result = self.run_c3c('--check', *args)
+                    lines = self.leftover_lines(result)
+                    if state == 'absent':
+                        self.assertEqual(lines, [], result.stdout)
+                    else:
+                        self.assertEqual(len(lines), 1, result.stdout)
+                        self.assertIn(str(store), lines[0])
+                    self.assert_no_containers()
+                    returncodes.setdefault(len(args), set()).add(result.returncode)
+        for count, codes in returncodes.items():
+            self.assertEqual(len(codes), 1, f'対象 {count} 件の終了コードが置き場の有無で変わった: {codes}')
+
+    def test_clean_all_removes_preferences_and_project_clean_keeps_them(self):
+        # v21 の CLI の選択の記憶の置き場は、--clean <dir> では残り、全消しの --clean で承認記録・台帳と一緒に消える。
+        store = self.state_dir / 'agent-preferences'
+        store.mkdir(parents=True, mode=0o700)
+        record = store / ('0' * 64 + '.json')
+        record.write_text('{"schema":1,"agent":"codex"}\n')
         self.approve_codex()
-        result = self.run_c3c(str(self.proj), tty=True, answer='2')
-        self.assert_single_run(result, 'codex')
-        self.assertEqual(len(self.preflight_calls()), 1)
-        self.assertEqual(self.saved_agent(), 'codex')
-
-    def test_invalid_answer_or_eof_is_exit_2_without_retry(self):
-        for label, answer in (('three', '3'), ('word', 'codex'), ('empty', ''), ('eof', None), ('two numbers', '1 2'),
-                              ('zero', '0'), ('twelve', '12')):
-            with self.subTest(case=label):
-                result = self.run_c3c(str(self.proj), tty=True, answer=answer)
-                self.assertEqual(result.returncode, 2, label + ': ' + result.stdout + result.stderr)
-                self.assert_no_containers()
-                self.assertFalse(self.pref_dir.exists())
-                self.assertEqual(result.stderr.count('Codex'), 1, '再プロンプトしない')
-
-    def test_surrounding_whitespace_in_answer_is_tolerated(self):
-        result = self.run_c3c(str(self.proj), tty=True, answer=' 1 ')
+        result = self.run_c3c('claude', str(self.proj))
         self.assert_single_run(result, 'claude')
+        self.assertTrue((self.state_dir / 'projects').exists())
+        result = self.run_c3c('--clean', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(record.is_file())
+        result = self.run_c3c('--clean')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(os.path.lexists(store))
+        self.assertFalse(self.store.exists())
+        self.assertFalse((self.state_dir / 'projects').exists())
 
-    def test_sigint_during_prompt_is_exit_130(self):
-        result = self.run_c3c(str(self.proj), tty=True, interrupt=True)
-        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
-        self.assert_no_containers()
-        self.assertFalse(self.pref_dir.exists())
-
-    def test_no_tty_is_exit_2_with_explicit_examples_and_no_stdin_read(self):
-        stdin_file = self.root / 'stdin.txt'
-        stdin_file.write_text('1\n')
-        self.state_path.write_text(json.dumps(self.state))
-        (self.root / 'calls').write_text('')
-        with open(stdin_file) as handle:
-            result = subprocess.run(['bash', str(self.c3c), str(self.proj)], cwd=self.root, env=self.env, stdin=handle,
-                                    capture_output=True, text=True, timeout=60, start_new_session=True)
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn('c3c claude', result.stderr)
-        self.assertIn('c3c codex', result.stderr)
-        self.assertEqual((self.root / 'calls').read_text(), '')
-        self.assertFalse(self.pref_dir.exists())
-
-    def test_saved_choice_is_used_and_announced(self):
-        self.approve_codex()
-        self.set_pref('codex')
-        result = self.run_c3c(str(self.proj))
-        self.assert_single_run(result, 'codex')
-        self.assertIn('INFO: 前回の選択: codex', result.stderr)
-        self.set_pref('claude')
-        result = self.run_c3c(str(self.proj))
-        self.assert_single_run(result, 'claude')
-        self.assertIn('INFO: 前回の選択: claude', result.stderr)
-
-    def test_explicit_agent_wins_over_saved_choice_and_is_saved_after_success(self):
-        self.approve_codex()
-        self.set_pref('claude')
-        result = self.run_c3c('codex', str(self.proj))
-        self.assert_single_run(result, 'codex')
-        self.assertNotIn('前回の選択', result.stderr)
-        self.assertEqual(self.saved_agent(), 'codex')
-
-    def test_corrupt_saved_choice_warns_and_prompts(self):
-        for raw in ('{"schema":1,"agent":"gemini"}\n', 'garbage', '{"schema":true,"agent":"codex"}'):
-            with self.subTest(raw=raw[:16]):
-                self.set_pref(None, raw=raw)
-                result = self.run_c3c(str(self.proj), tty=True, answer='1')
-                self.assert_single_run(result, 'claude')
-                self.assertIn('WARNING', result.stderr)
-                self.assertEqual(self.saved_agent(), 'claude')
-                # 明示 CLI は不正記憶を採用せず、そのまま起動して上書きする。
-                self.set_pref(None, raw=raw)
-                self.approve_codex()
-                result = self.run_c3c('codex', str(self.proj))
-                self.assert_single_run(result, 'codex')
-                self.assertEqual(self.saved_agent(), 'codex')
-
-    def test_saved_codex_that_fails_its_guard_shows_reselect_command(self):
-        self.set_pref('codex')
-        (self.conf / 'env').write_text('')
-        result = self.run_c3c(str(self.proj))
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn('CODEX_DIR', result.stderr)
-        self.assertIn(f'c3c claude {self.proj}', result.stderr)
-        self.assert_no_containers()
-        self.assertEqual(self.saved_agent(), 'codex', '失敗では上書きしない')
-        # 明示指定なら再選択の案内は不要。
-        result = self.run_c3c('codex', str(self.proj))
-        self.assertEqual(result.returncode, 1)
-        self.assertNotIn('c3c claude', result.stderr)
+    def test_check_reports_claude_diagnostics_without_cli_choice(self):
+        # CLI を指定しない --check は Claude の診断（尋ねない・記憶を読まない）。
+        result = self.run_c3c('--check', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('MCP監査ゲート', result.stdout)
+        self.assertNotIn('io.c3c.codex-audit-protocol', result.stdout)
+        result = self.run_c3c('codex', '--check', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('io.c3c.codex-audit-protocol', result.stdout)
 
 
 # python3 不在の環境。fake podman も python なので、jq で同じ形式の記録を書く bash 版に差し替える。
@@ -872,199 +770,74 @@ class NoPythonMixin:
         return str(self.bin) + ':' + str(nopy)
 
 
-class SelectionDegradedTests(LaunchCase, NoPythonMixin):
-    def test_without_python3_explicit_agent_runs_without_memory_and_implicit_stops(self):
-        env_extra = {'PATH': self.path_without_python()}
-        self.set_pref('codex')
-        result = self.run_c3c('claude', str(self.proj), env_extra=env_extra)
+class NoCliChoiceTests(LaunchCase, NoPythonMixin):
+    """v22: CLI を指定しない c3c <dir> は、端末と記憶によらず Claude を起動する（尋ねない・記憶を読まない・書かない）。"""
+
+    def test_bare_launch_starts_claude_without_tty_or_prompt(self):
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
-        self.assertIn('WARNING', result.stderr)
-        self.assertEqual(self.saved_agent(), 'codex', '書込は省略')
-        result = self.run_c3c(str(self.proj), env_extra=env_extra)
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn('c3c claude', result.stderr)
-        self.assert_no_containers()
+        self.assertNotIn('[1/2]', result.stderr)
+        self.assertFalse(os.path.lexists(self.state_dir / 'agent-preferences'))
 
-    def test_undiagnosable_git_skips_memory_for_explicit_and_stops_for_implicit(self):
-        (self.proj / '.git').write_text('gitdir: /nonexistent/c3c-test/.git\n')
-        result = self.run_c3c('claude', str(self.proj))
-        self.assert_single_run(result, 'claude')
-        self.assertIn('WARNING', result.stderr)
-        self.assertFalse(self.pref_dir.exists())
-        result = self.run_c3c(str(self.proj), tty=True, answer='1')
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn('c3c claude', result.stderr)
-        self.assertNotIn('Codex CLI', result.stderr, '選択を尋ねない')
-        self.assert_no_containers()
-        self.assertFalse(self.pref_dir.exists())
-
-
-class MemoryUpdateTests(LaunchCase):
-    def test_memory_is_written_only_after_main_run_exits_zero(self):
-        self.approve_codex()
-        self.set_pref('claude')
-        self.state['run_rc'] = 17
-        result = self.run_c3c('codex', str(self.proj))
-        self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
+    def test_launch_without_python3_and_without_gate_targets(self):
+        # 記憶のためのホストの Python 3 の前提は無くなった。project 設定ゲートの対象（.claude・.mcp.json）が無ければ
+        # python3 なしで起動する。
+        self.assertFalse(os.path.lexists(self.proj / '.claude'))
+        self.assertFalse(os.path.lexists(self.proj / '.mcp.json'))
+        result = self.run_c3c(str(self.proj), env_extra={'PATH': self.path_without_python()})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(self.main_runs()), 1)
-        self.assertEqual(self.saved_agent(), 'claude')
-        self.state['run_rc'] = 0
-        result = self.run_c3c('codex', str(self.proj))
-        self.assert_single_run(result, 'codex')
-        self.assertEqual(self.saved_agent(), 'codex')
-        saved = self.pref_file()
-        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(saved.parent.stat().st_mode & 0o777, 0o700)
+        self.assertNotIn('python3', result.stderr)
 
-    def test_rewriting_launcher_during_main_run_keeps_exit_code_and_memory(self):
+    def test_stale_codex_preference_is_ignored_silently(self):
+        # v21.2.0 の agent-preference.py が、Git の管理下に無いディレクトリについて読み書きしていた名前
+        # （b'path\0' + 実体パスの sha256）。fixture のプロジェクトは Git の管理下に無い。
+        name = hashlib.sha256(b'path\0' + os.fsencode(os.path.realpath(self.proj))).hexdigest() + '.json'
+        store = self.state_dir / 'agent-preferences'
+        store.mkdir(parents=True, mode=0o700)
+        record = store / name
+        record.write_text('{"schema":1,"agent":"codex"}\n')
+        record.chmod(0o600)
+        before = record.read_bytes(), record.stat().st_mtime_ns
+        result = self.run_c3c(str(self.proj))
+        self.assert_single_run(result, 'claude')
+        self.assertEqual((record.read_bytes(), record.stat().st_mtime_ns), before)
+        self.assertEqual(sorted(os.listdir(store)), [name])
+        self.assertNotIn('前回の選択', result.stderr)
+
+
+class LauncherRewriteTests(LaunchCase):
+    """実行中の c3c を同じ inode のまま書き換えても、本起動の終了コードと起動が保たれる（本体を { } で囲む構造）。"""
+
+    def test_rewriting_launcher_during_main_run_keeps_exit_code(self):
         # bash は読みながら実行するので、本 run の間に c3c が書き換わると、続きを新しい版の
         # 古いバイト位置から読んで壊れる（2026-11-09 に「予期しないトークン `fi'」で観測）。
-        self.approve_codex()
-        self.set_pref('claude')
         self.state['rewrite_launcher'] = str(self.launcher)
-        result = self.run_c3c('codex', str(self.proj))
-        self.assert_single_run(result, 'codex')
+        self.state['run_rc'] = 17
+        result = self.run_c3c('claude', str(self.proj))
+        self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
+        self.assertEqual(len(self.main_runs()), 1)
         self.assertNotIn('構文エラー', result.stderr)
         self.assertNotIn('syntax error', result.stderr)
-        self.assertEqual(self.saved_agent(), 'codex')
 
     def test_rewriting_launcher_during_build_still_launches(self):
         # イメージが無いときのビルドも top-level から呼ぶので、その間の書き換えにも耐える。
-        self.approve_codex()
-        self.set_pref('claude')
         self.state = {'image_exists': False, 'preflight': {'stdout': protocol()},
                       'rewrite_launcher': str(self.launcher)}
-        result = self.run_c3c('codex', str(self.proj))
-        self.assert_single_run(result, 'codex')
+        result = self.run_c3c('claude', str(self.proj))
+        self.assert_single_run(result, 'claude')
         self.assertEqual(len(self.compose_calls('build')), 1)
-        self.assertEqual(self.saved_agent(), 'codex')
+        self.assertNotIn('構文エラー', result.stderr)
+        self.assertNotIn('syntax error', result.stderr)
 
-    def test_build_preflight_and_rejected_approval_keep_old_value(self):
-        self.set_pref('claude')
-        with self.subTest(stage='build'):
-            self.state = {'image_exists': False, 'build_rc': 3, 'preflight': {'stdout': protocol()}}
-            result = self.run_c3c('codex', str(self.proj))
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(self.main_runs(), [])
-            self.assertEqual(self.saved_agent(), 'claude')
-        with self.subTest(stage='preflight'):
-            self.state = {'image_exists': True, 'label': '2', 'preflight': {'stdout': protocol(), 'rc': 5}}
-            result = self.run_c3c('codex', str(self.proj))
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(self.main_runs(), [])
-            self.assertEqual(self.saved_agent(), 'claude')
-        with self.subTest(stage='approval rejected'):
-            self.state = {'image_exists': True, 'label': '2', 'preflight': {'stdout': protocol()}}
-            result = self.run_c3c('codex', str(self.proj), tty=True, answer='n')
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(self.main_runs(), [])
-            self.assertEqual(self.saved_agent(), 'claude')
-        with self.subTest(stage='prompt then build failure'):
-            self.pref_file().unlink()
-            self.state = {'image_exists': False, 'build_rc': 3, 'preflight': {'stdout': protocol()}}
-            result = self.run_c3c('-b', str(self.proj), tty=True, answer='1')
-            self.assertNotEqual(result.returncode, 0)
-            self.assertFalse(self.pref_file().exists())
-
-    def test_write_failure_is_a_warning_and_keeps_exit_zero(self):
-        self.pref_dir.parent.mkdir(parents=True, mode=0o700)
-        self.pref_dir.write_text('not a directory')
-        result = self.run_c3c('claude', str(self.proj))
-        self.assert_single_run(result, 'claude')
-        self.assertIn('WARNING', result.stderr)
-        self.assertEqual(self.pref_dir.read_text(), 'not a directory')
-
-    def test_check_and_clean_never_touch_memory(self):
-        self.approve_codex()
-        self.set_pref('codex')
-        record = self.pref_file()
-        before = record.read_bytes(), record.stat().st_mtime_ns
-        for label, runner, args, kwargs in (
-                ('check', self.run_c3c, ['--check', str(self.proj)], {}),
-                ('check codex', self.run_c3c, ['codex', '--check', str(self.proj)], {}),
-                ('check all', self.run_c3c, ['--check'], {}),
-                ('check clean-missing', self.run_c3c, ['--check', '--clean-missing', str(self.proj)], {}),
-                ('legacy-name check', self.run_legacy, ['--check', str(self.proj)], {}),
-                ('clean project', self.run_c3c, ['--clean', str(self.proj)], {}),
-                ('clean all', self.run_c3c, ['--clean'], {})):
-            with self.subTest(case=label):
-                result = runner(*args, **kwargs)
-                self.assertEqual(result.returncode, 0, label + ': ' + result.stdout + result.stderr)
-                self.assertEqual((record.read_bytes(), record.stat().st_mtime_ns), before, label)
-                self.assertNotIn('前回の選択', result.stderr, label)
-                self.assertNotIn('前回の選択', result.stdout, label)
-        # 記憶が無くても --check は対話しない（TTY があっても。旧名の symlink からでも同じ）。
-        record.unlink()
-        for label, runner, args in (('legacy-name check tty', self.run_legacy, ['--check', str(self.proj)]),
-                                    ('check tty', self.run_c3c, ['--check', str(self.proj)])):
-            with self.subTest(case=label):
-                result = runner(*args, tty=True, answer=None)
-                self.assertEqual(result.returncode, 0, label + ': ' + result.stdout + result.stderr)
-                self.assertFalse(record.exists())
-                self.assertNotIn('Codex CLI', result.stderr)
-
-    def test_check_does_not_prompt_when_memory_is_absent_and_reports_claude_diagnostics(self):
-        result = self.run_c3c('--check', str(self.proj))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('MCP監査ゲート', result.stdout)
-        self.assertNotIn('io.c3c.codex-audit-protocol', result.stdout)
-        self.assertFalse(self.pref_dir.exists())
-        result = self.run_c3c('codex', '--check', str(self.proj))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('io.c3c.codex-audit-protocol', result.stdout)
-        self.assertFalse(self.pref_dir.exists())
-
-    def test_clean_keeps_preferences_while_removing_approvals_and_ledger(self):
-        self.set_pref('codex')
-        self.approve_codex()
-        result = self.run_c3c('claude', str(self.proj))
-        self.assert_single_run(result, 'claude')
-        self.assertTrue((self.state_dir / 'projects').exists())
-        result = self.run_c3c('--clean', str(self.proj))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.saved_agent(), 'claude')
-        result = self.run_c3c('--clean')
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertFalse(self.store.exists())
-        self.assertFalse((self.state_dir / 'projects').exists())
-        self.assertEqual(self.saved_agent(), 'claude')
-
-    def test_project_env_cannot_move_or_disable_memory(self):
+    def test_project_env_cannot_move_the_state_directory(self):
+        # state directory は $HOME から算出して .c3c/env を読む前に固定する（#39）。
         (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nHOME={self.root}/evil\n'
-                                       f'CC_STATE_DIR={self.root}/evil\nC3C_PREF_KEY=x\n')
+                                       f'CC_STATE_DIR={self.root}/evil\n')
         result = self.run_c3c('claude', str(self.proj))
         self.assert_single_run(result, 'claude')
-        self.assertEqual(self.saved_agent(), 'claude')
+        self.assertIn(str(self.proj), (self.state_dir / 'projects').read_text())
         self.assertFalse((self.root / 'evil').exists())
-
-
-class GitIdentityThroughLauncherTests(LaunchCase):
-    def git(self, *args, cwd):
-        env = {'PATH': os.environ['PATH'], 'HOME': str(self.home), 'GIT_CONFIG_GLOBAL': '/dev/null',
-               'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
-               'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid'}
-        subprocess.run(['git', *args], cwd=str(cwd), env=env, check=True, capture_output=True, timeout=60)
-
-    def test_linked_worktree_and_subdirectory_share_the_choice_but_another_clone_does_not(self):
-        self.git('init', '-q', '-b', 'main', cwd=self.proj)
-        self.git('add', '.', cwd=self.proj)
-        self.git('commit', '-q', '-m', 'init', cwd=self.proj)
-        linked = self.root / 'linked'
-        self.git('worktree', 'add', '-q', str(linked), '-b', 'wt', cwd=self.proj)
-        clone = self.root / 'clone'
-        self.git('clone', '-q', str(self.proj), str(clone), cwd=self.root)
-        sub = self.proj / 'sub'
-        sub.mkdir()
-        # linked worktree にも同じ設定を用意する（fixture の env は追跡済みなので clone/worktree にも入る）。
-        self.assert_single_run(self.run_c3c('claude', str(self.proj)), 'claude')
-        self.assert_single_run(self.run_c3c(str(linked)), 'claude', context=linked)
-        self.assert_single_run(self.run_c3c(str(sub)), 'claude', context=sub)
-        result = self.run_c3c(str(clone))
-        self.assertEqual(result.returncode, 2, '別 clone は記憶なし → 非 TTY で停止: ' + result.stdout + result.stderr)
-        self.assert_no_containers()
-        # 別プロジェクトの記憶は別ファイル（自分の env・GIT_* の継承では他 repo へ誘導しない）。
-        result = self.run_c3c(str(linked), env_extra={'GIT_DIR': str(clone / '.git'), 'GIT_WORK_TREE': str(clone)})
-        self.assert_single_run(result, 'claude', context=linked)
 
 
 class GitconfigSourceTests(LaunchCase):
@@ -1180,7 +953,7 @@ class LegacyStateLaunchTests(LaunchCase):
 
     def make_legacy_state(self):
         legacy = self.home / '.local/state/claude-container'
-        (legacy / 'agent-preferences').mkdir(parents=True, mode=0o700)
+        (legacy / 'mcp-approvals').mkdir(parents=True, mode=0o700)
         (legacy / 'projects').write_text(str(self.proj) + '\n')
         return legacy
 
@@ -1216,7 +989,6 @@ class LegacyStateLaunchTests(LaunchCase):
 
     def test_clean_all_leaves_legacy_state(self):
         legacy = self.make_legacy_state()
-        (legacy / 'mcp-approvals').mkdir()
         self.state_dir.mkdir(parents=True)
         before = self.snapshot(legacy)
         result = self.run_c3c('--clean')
@@ -1419,19 +1191,9 @@ class ClaudeBypassTests(LaunchCase):
             with self.subTest(args=args):
                 self.assert_rc2(self.run_c3c(*args), '--bypass は Claude 専用です。')
                 self.assertEqual(self.main_runs(), [])
-        self.set_pref('codex')
-        self.assert_rc2(self.run_c3c('--bypass', str(self.proj)), '--bypass は Claude 専用です（選ばれた CLI: codex）')
-        self.assertEqual(self.main_runs(), [])
-        self.pref_file().unlink()
-        result = self.run_c3c('--bypass', str(self.proj), tty=True, answer='2')
-        self.assert_rc2(result, '--bypass は Claude 専用です（選ばれた CLI: codex）')
-        self.assertEqual(self.main_runs(), [])
-        pref = self.set_pref('claude')
-        before = pref.read_bytes()
         result = self.run_c3c('--bypass', str(self.proj))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.main_runs()[0]['env']['CC_CLAUDE_PERMISSION_MODE'], 'bypass')
-        self.assertEqual(pref.read_bytes(), before)
         (self.root / 'calls').unlink()
         result = self.run_c3c(str(self.proj))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

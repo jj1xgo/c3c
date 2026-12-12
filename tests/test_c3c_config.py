@@ -2,7 +2,7 @@
 """設定ディレクトリの新旧選択（c3c 第2b-1段階 Task 3）の launcher 経路の回帰試験。
 
 tests/test_c3c_launch.py の隔離 HOME・fixture project・fake podman/compose をそのまま使い、本物の `c3c` を直接と
-旧名 `claude-container` の外部 symlink 経由で起動する（旧入口は削除済みで、どちらも同じ parser・選択記憶）。
+旧名 `claude-container` の外部 symlink 経由で起動する（旧入口は削除済みで、どちらも同じ parser）。
 実 Podman・実ユーザー設定・認証には触れない。
 
 契約は計画の第5節「2b-1: 設定名だけの移行」の配置表:
@@ -150,7 +150,6 @@ class SelectionTableTests(ConfigCase):
         # 改名 第 2 段: 旧名 .claude-container.d は、.c3c の有無に関わらず存在するだけで ERROR。env を読まず、
         # ビルドへも進まない。案内は mv -T（.c3c が既にあっても中へ入れない）。
         self.make_env(self.use_legacy_layout(), f'{ENV_PROBE}=/x\n')
-        # agent を明示する（未指定・非 TTY だと select_c3c_agent が設定ディレクトリの選択より前に止まる）。
         for entry, runner, args in (('c3c', self.run_c3c, ['claude', str(self.proj)]),
                                     ('legacy', self.run_legacy, ['claude', str(self.proj)])):
             with self.subTest(entry=entry):
@@ -191,11 +190,10 @@ class SelectionTableTests(ConfigCase):
                 self.assertEqual(self.calls, [], 'podman を呼ばない（image 確認・build・run のいずれも）')
                 self.assertIsNone(self.staged_files(), 'ステージングしない')
                 self.assertEqual(self.snapshot(self.proj), before, '対象リポジトリを変更しない')
-        # c3c の無指定起動では他のガードと同じく初回選択の後に止まる。記憶は書かれず container も起動しない。
-        result = self.run_c3c(str(self.proj), tty=True, answer='1')
+        # CLI を指定しない起動（端末なし）も同じく止まり、container を起動しない。
+        result = self.run_c3c(str(self.proj))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(self.calls, [])
-        self.assertFalse(self.pref_dir.exists())
         # 起動台帳には他のガード失敗と同じく記録される（--check の一括診断で拾うため）。
         self.assertIn(str(self.proj), (self.state_dir / 'projects').read_text())
 

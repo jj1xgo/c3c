@@ -8,18 +8,15 @@ set -euo pipefail
 trap 'exit 1' INT
 
 # 入口は通常ファイル `c3c` だけ（旧 `claude-container` は削除済み）。呼出名では分岐せず、
-# 旧名の外部 symlink から呼ばれても同じ parser・CLI 選択の記憶・dir 省略を使う。
+# 旧名の外部 symlink から呼ばれても同じ parser・dir 省略を使う。
 # 起動の種類を決めるフラグ（引数解析が 1 にする）。
 BUILD=0 CLEAN=0 CHECK=0 CLEAN_MISSING=0
 
 # 起動する CLI（c3c 第1段階）。CLI 引数だけから決め、project env・シェル環境の CC_AGENT では
 # 選べない（許可リスト外なので export されず、finalize_agent() で readonly にする）。
-# 無指定は通常起動に限り記憶か初回選択で決める（AGENT_SET=0 のまま select_c3c_agent() が埋める。
-# --check/--clean は選択せず Claude）。
+# 無指定は Claude（finalize_agent() が埋める。v22 で CLI の選択の記憶と初回選択を外した）。
 AGENT=""
 AGENT_SET=0
-# 記憶から採用したときだけ非空。ガードで使えなかった際に既存の理由へ明示再選択の案内を添える。
-AGENT_RESELECT_HINT=""
 READ_ONLY=0
 READ_ONLY_SET=0
 # Claude の bypass mode（#278）。CLI 引数 --bypass だけから決め、project env・シェル環境の BYPASS や
@@ -107,9 +104,8 @@ usage() {
 
 指定したディレクトリ（省略時は現在のディレクトリ）を作業ディレクトリにして、コンテナ化した
 Claude Code または Codex CLI を起動する。最初の位置引数が claude / codex ならサブコマンドとして
-CLI を指定する（同名のディレクトリは ./codex や -- codex と書く）。CLI を指定しない通常起動は、
-同じリポジトリ（Git common directory 単位）で前回正常終了した CLI を使い、記憶が無ければ
-端末で 1（Claude）か 2（Codex）を 1 回だけ尋ねる。--check / --clean は尋ねず記憶も変えない。
+CLI を指定する（同名のディレクトリは ./codex や -- codex と書く）。CLI を指定しない起動は
+Claude Code を起動する。
 旧入口 claude-container は削除済み。旧入口の Claude 固定の呼び出しは c3c claude <dir> に移行する。
 
 サブコマンド:
@@ -125,20 +121,20 @@ CLI を指定する（同名のディレクトリは ./codex や -- codex と書
                         最終的に選ばれた CLI が Claude なら終了コード 2
   --bypass              Claude 専用。Claude を bypass mode（--permission-mode bypassPermissions）
                         で起動する。既定は auto mode。最終的に選ばれた CLI が Codex なら
-                        終了コード 2。CLI 選択の記憶には残さない
+                        終了コード 2
   --                    以降をすべてディレクトリ引数として扱う
   --clean <ディレクトリ>
                         そのプロジェクト分のイメージ・ネットワーク・
-                        ステージング済みビルドコンテキストを削除して終了する
-                        （CLI 選択の記憶は削除しない）。CLI の指定とは併用できない
+                        ステージング済みビルドコンテキストを削除して終了する。
+                        CLI の指定とは併用できない
   --clean              （ディレクトリなし）全プロジェクト分を削除して終了する
   --check [<ディレクトリ>...]
-                        起動せずに診断する（CLI 無指定は Claude の診断で、記憶による選択はしない）
+                        起動せずに診断する（CLI 無指定は Claude の診断）
   --check --clean-missing [<ディレクトリ>...]
                         欠落パスの確認済みイメージだけを削除する
   -h, --help            このヘルプを表示して終了する
 
-終了コード: 引数の誤り・選択の不成立は 2、初回選択の Ctrl-C は 130、それ以外は本起動の終了コード。
+終了コード: 引数の誤りは 2、ガードによる中止は 1、それ以外は本起動の終了コード。
 EOF
 }
 
@@ -257,7 +253,7 @@ if [[ $AGENT_SET -eq 1 && ( $CLEAN -eq 1 || $CLEAN_MISSING -eq 1 ) ]]; then
   exit 2
 fi
 # --read-only の検証は最終的に選ばれた agent に対して行う（finalize_agent()）。明示指定なら
-# ここで確定できるので早く止める。c3c の無指定は記憶・初回選択の後に同じ検査を通す。
+# ここで確定できるので早く止める。無指定は finalize_agent() が Claude にした後に同じ検査を通す。
 if [[ $READ_ONLY -eq 1 && $AGENT_SET -eq 1 && "$AGENT" != codex ]]; then
   echo "ERROR: --read-only は --agent codex と併用してください。" >&2
   exit 2
@@ -273,7 +269,7 @@ if [[ $BYPASS -eq 1 && $AGENT_SET -eq 1 && "$AGENT" != claude ]]; then
 fi
 
 # agent の確定（各 dispatch 経路でちょうど 1 回）。無指定の既定は Claude。
-# Compose へは CLI 解析（c3c は記憶・初回選択を含む）から導出したこの値だけを明示して渡す。
+# Compose へは CLI 解析から導出したこの値だけを明示して渡す。
 # project env の読込より前に freeze し、利用側 env の許可リストには加えない（container 側も
 # enum を検証する）。CC_CODEX_START_MODE は preflight/run の段階で launcher が都度設定する。
 finalize_agent() {
@@ -286,7 +282,7 @@ finalize_agent() {
     echo "ERROR: --bypass は Claude 専用です（選ばれた CLI: $AGENT）。c3c claude --bypass のように指定してください。" >&2
     exit 2
   fi
-  readonly AGENT READ_ONLY BYPASS AGENT_RESELECT_HINT
+  readonly AGENT READ_ONLY BYPASS
   CC_AGENT="$AGENT"
   CC_CODEX_READ_ONLY="$READ_ONLY"
   if [[ $BYPASS -eq 1 ]]; then
@@ -298,7 +294,7 @@ finalize_agent() {
   CC_CODEX_START_MODE=""
   export CC_AGENT CC_CODEX_READ_ONLY CC_CODEX_START_MODE CC_CLAUDE_PERMISSION_MODE
 }
-# 確定は dispatch の各経路で行う（通常起動は対象ディレクトリ解決→記憶/選択の後、--check/--clean は
+# 確定は dispatch の各経路で行う（通常起動は対象ディレクトリ解決の後、--check/--clean は
 # その直前）。引数解析直後には確定しない。
 
 # 曖昧な併用を clean_all の判定より先に拒否する（#118）。
@@ -338,14 +334,9 @@ unset launcher_path
 # readonly は代入と別文にする（readonly VAR="$( ... )" はコマンド置換の失敗を握り潰し、
 # set -e にも if ! にも伝わらないため fail-closed が無言で壊れる。#39）
 readonly RUN_DIR
-# CLI 選択記憶の helper（ホスト専用。project-images.py と同じく固定パスを python3 -I で呼び、
-# ビルドコンテキストへは COPY しない）。
-AGENT_PREFERENCE_HELPER="$RUN_DIR/agent-preference.py"
-readonly AGENT_PREFERENCE_HELPER
-
 # 起動台帳（内部運用issue参照）。通常起動のたびにホスト絶対パスを記録し、
 # --check（引数なし）で全ファミリープロジェクトを一括診断できるようにする。
-# state directory（起動台帳・MCP/Codex/project 設定の承認記録・CLI 選択の記憶）は ~/.local/state/c3c。
+# state directory（起動台帳・MCP/Codex/project 設定の承認記録・起動の身元情報）は ~/.local/state/c3c。
 # 旧名 ~/.local/state/claude-container は v16 で自動移行と読み取りを廃止した（改名 第 2 段）。旧が残っていれば
 # 検出して案内するだけで、中身は読まない・移さない・消さない（移さずに進めると承認の確認がもう一度出る＝
 # 確認の側に倒れる）。案内の mv は -T 付き（新が既にあるとき旧を新の中へ入れ子にしない）で、パスは %q で
@@ -365,15 +356,15 @@ resolve_state_dir() {
     CC_STATE_NOTICE="旧 state $old はディレクトリではない（ファイル・壊れた symlink 等）ため、c3c v16 は使いません。中身を確かめて取り除いてください。"
   elif [[ ! -e "$new" && ! -L "$new" && $CHECK -eq 1 ]]; then
     # --check は何も書かないので、新が無いまま。そのまま移せる。
-    CC_STATE_NOTICE="旧 state $old が残っています（c3c v16 は読みません）。引き継ぐ場合は、c3c のセッションがすべて終わってから mv -T -- $q_old $q_new で移してください。移さずに起動すると、MCP 等の承認の確認がもう一度出て、起動台帳と CLI の記憶は空から始まります（README「旧名 claude-container からの移行（v16）」節）。"
+    CC_STATE_NOTICE="旧 state $old が残っています（c3c v16 は読みません）。引き継ぐ場合は、c3c のセッションがすべて終わってから mv -T -- $q_old $q_new で移してください。移さずに起動すると、MCP 等の承認の確認がもう一度出て、起動台帳は空から始まります（README「旧名 claude-container からの移行（v16）」節）。"
   elif [[ ! -e "$new" && ! -L "$new" ]]; then
     # 通常起動は、この後の起動台帳の記録（record_project_in_ledger）で新を作る。案内は「新を退避してから移す」順にする
     # （新が空でないと mv -T は失敗する。入れ子にはならない）。
-    CC_STATE_NOTICE="旧 state $old が残っています（c3c v16 は読まず、この起動で $new を新しく作ります）。旧の承認記録・起動台帳・CLI の記憶を引き継ぐ場合は、c3c のセッションがすべて終わってから mv -T -- $q_new $q_new.v16-new で新を退避し、mv -T -- $q_old $q_new で移してください（README「旧名 claude-container からの移行（v16）」節）。"
+    CC_STATE_NOTICE="旧 state $old が残っています（c3c v16 は読まず、この起動で $new を新しく作ります）。旧の承認記録・起動台帳を引き継ぐ場合は、c3c のセッションがすべて終わってから mv -T -- $q_new $q_new.v16-new で新を退避し、mv -T -- $q_old $q_new で移してください（README「旧名 claude-container からの移行（v16）」節）。"
   elif [[ ! -d "$new" ]]; then
     CC_STATE_NOTICE="旧 state $old が残っています（c3c v16 は読みません）。新 state $new はディレクトリではない（壊れた symlink 等）ため使えません。$new を直すか取り除いてから、旧を引き継ぐ場合は mv -T -- $q_old $q_new で移してください。"
   else
-    CC_STATE_NOTICE="旧 state $old が残っています（c3c v16 は読まず、$new を使います）。旧の承認記録・起動台帳・CLI の記憶が不要なら、中身を確かめて削除してください。引き継ぐ場合は、c3c のセッションがすべて終わってから mv -T -- $q_new $q_new.v16-new で新を退避し、mv -T -- $q_old $q_new で移してください。"
+    CC_STATE_NOTICE="旧 state $old が残っています（c3c v16 は読まず、$new を使います）。旧の承認記録・起動台帳が不要なら、中身を確かめて削除してください。引き継ぐ場合は、c3c のセッションがすべて終わってから mv -T -- $q_new $q_new.v16-new で新を退避し、mv -T -- $q_old $q_new で移してください。"
   fi
   if [[ $CHECK -ne 1 ]]; then
     echo "WARNING: $CC_STATE_NOTICE" >&2
@@ -413,6 +404,10 @@ clean_all() {
   local identity_store="$CC_STATE_DIR/launch-identity"
   echo "起動の身元情報の置き場を削除します: $identity_store"
   rm -rf -- "$identity_store" && echo "削除しました。" || echo "見つからないのでスキップします。"
+  # v21 までの CLI の選択の記憶（v22 では読まない・書かない。check_leftover_state() が知らせる）。
+  local preference_store="$CC_STATE_DIR/agent-preferences"
+  echo "v21 までの CLI の選択の記憶を削除します: $preference_store"
+  rm -rf -- "$preference_store" && echo "削除しました。" || echo "見つからないのでスキップします。"
   echo "起動台帳を削除します: $CC_LEDGER_FILE"
   rm -f "$CC_LEDGER_FILE" && echo "削除しました。" || echo "見つからないのでスキップします。"
   echo "dangling イメージを整理しています..."
@@ -658,118 +653,6 @@ record_project_in_ledger() {
     return 0
   fi
   chmod 600 "$CC_LEDGER_FILE" 2>/dev/null || true
-}
-
-# ------------------------------------------------------------
-# c3c の CLI 選択記憶（c3c 第2a段階）。記憶は「同じリポジトリで最後に正常終了した CLI」の利便設定で、
-# 承認記録ではない。キーは agent-preference.py が Git common directory（非 Git はパス）から算出し、
-# 保存先は $CC_STATE_DIR/agent-preferences/<key>.json（$HOME 由来、load_env_file() より前に freeze）。
-# 通常起動だけが読み書きし、--check・--clean は読まない・書かない・消さない。
-# ------------------------------------------------------------
-
-# 記憶のキーを確定する（env 読込前に呼び、結果を readonly にする）。使えない場合は空のまま理由を残す。
-# 明示 CLI なら WARNING 付きで記憶を省略して起動、無指定なら select_c3c_agent() が明示指定を求めて止まる。
-C3C_PREF_KEY=""
-C3C_PREF_UNAVAILABLE_REASON=""
-freeze_agent_preference_key() {
-  local key="" rc=0
-  if ! command -v python3 >/dev/null 2>&1; then
-    C3C_PREF_UNAVAILABLE_REASON="python3 が見つからない"
-  elif [[ ! -f "$AGENT_PREFERENCE_HELPER" ]]; then
-    C3C_PREF_UNAVAILABLE_REASON="helper が無い: $AGENT_PREFERENCE_HELPER"
-  else
-    key=$(python3 -I "$AGENT_PREFERENCE_HELPER" key "$WORKING_DIR") || rc=$?
-    if [[ $rc -eq 0 && "$key" =~ ^[0-9a-f]{64}$ ]]; then
-      C3C_PREF_KEY="$key"
-    else
-      C3C_PREF_UNAVAILABLE_REASON="対象の Git 構成を診断できない（agent-preference.py key rc=$rc）"
-    fi
-  fi
-  readonly C3C_PREF_KEY C3C_PREF_UNAVAILABLE_REASON
-}
-
-# 初回選択。/dev/tty から 1 行だけ読む（stdin は消費しない）。端末が無い・EOF・不正値は exit 2、
-# Ctrl-C は exit 130。失敗後の連続プロンプトや自動 fallback は設けない。
-prompt_c3c_agent() {
-  local answer="" tty_fd
-  # exec に直接 2>/dev/null を付けると stderr の付け替えまで恒久化する（exec の redirect は残る）ため、
-  # 開けない場合のエラー抑止はグループ側に付ける。
-  if ! { exec {tty_fd}<>/dev/tty; } 2>/dev/null; then
-    echo "ERROR: 対話可能な TTY がないため CLI を選択できません。c3c claude $WORKING_DIR または c3c codex $WORKING_DIR のように明示指定してください。" >&2
-    exit 2
-  fi
-  {
-    echo "起動する CLI を選んでください（正常終了後に記憶し、次回の c3c $WORKING_DIR の既定にします）:"
-    echo "  1) Claude Code"
-    echo "  2) Codex CLI"
-    printf '番号 [1/2]: '
-  } >&2
-  trap 'exit 130' INT
-  if ! read -r answer <&"$tty_fd"; then
-    trap 'exit 1' INT
-    exec {tty_fd}<&-
-    echo >&2
-    echo "ERROR: 入力が無いため CLI を選択できません。c3c claude $WORKING_DIR または c3c codex $WORKING_DIR のように明示指定してください。" >&2
-    exit 2
-  fi
-  trap 'exit 1' INT
-  exec {tty_fd}<&-
-  case "$answer" in
-    1) AGENT=claude ;;
-    2) AGENT=codex ;;
-    *)
-      echo "ERROR: 不正な入力です: '$answer'（1 か 2 を入力）。c3c claude $WORKING_DIR または c3c codex $WORKING_DIR のように明示指定もできます。" >&2
-      exit 2
-      ;;
-  esac
-}
-
-# c3c の通常起動で agent を決める: 明示指定 → そのまま（記憶が使えなければ WARNING で省略）、
-# 無指定 → 記憶（採用時は INFO 表示）→ 無ければ初回選択。不正な記憶は WARNING の後に初回選択。
-select_c3c_agent() {
-  if [[ $AGENT_SET -eq 1 ]]; then
-    if [[ -z "$C3C_PREF_KEY" ]]; then
-      echo "WARNING: CLI 選択の記憶を使えません（$C3C_PREF_UNAVAILABLE_REASON）。今回の選択は記憶しません。" >&2
-    fi
-    return 0
-  fi
-  if [[ -z "$C3C_PREF_KEY" ]]; then
-    echo "ERROR: CLI 選択の記憶を使えないため（$C3C_PREF_UNAVAILABLE_REASON）、CLI を明示指定してください: c3c claude $WORKING_DIR または c3c codex $WORKING_DIR" >&2
-    exit 2
-  fi
-  local saved="" rc=0
-  saved=$(python3 -I "$AGENT_PREFERENCE_HELPER" read "$CC_STATE_DIR" "$C3C_PREF_KEY") || rc=$?
-  case "$rc" in
-    0)
-      case "$saved" in
-        claude | codex)
-          AGENT="$saved"
-          AGENT_RESELECT_HINT="前回の選択（$AGENT）を使えない場合は、c3c claude $WORKING_DIR または c3c codex $WORKING_DIR のように明示して選び直してください（正常終了後に記憶を更新します）。"
-          echo "INFO: 前回の選択: $AGENT" >&2
-          return 0
-          ;;
-        *)
-          echo "WARNING: 前回の CLI 選択の記録を読み取れないため、改めて選択します。" >&2
-          ;;
-      esac
-      ;;
-    3)
-      ;;
-    *)
-      echo "WARNING: 前回の CLI 選択の記録が不正か読めないため（agent-preference.py read rc=$rc）、改めて選択します。" >&2
-      ;;
-  esac
-  prompt_c3c_agent
-}
-
-# 本起動が終了コード 0 で戻った後だけ呼ぶ（呼び出し元の分岐が契約）。保存失敗は WARNING に留め、
-# launcher の終了コードには影響させない（本 run の終了コードを保持する）。
-write_agent_preference() {
-  [[ -n "$C3C_PREF_KEY" ]] || return 0
-  if ! python3 -I "$AGENT_PREFERENCE_HELPER" write "$CC_STATE_DIR" "$C3C_PREF_KEY" "$AGENT" >/dev/null; then
-    echo "WARNING: CLI の選択（$AGENT）を記憶できませんでした。次回も選択が必要です。" >&2
-  fi
-  return 0
 }
 
 # 本起動（従来の最終 compose run をそのまま包む）。環境代入と Compose 引数列は変えない。
@@ -1163,27 +1046,25 @@ guard_build_input_defaults() {
 # （codex-version.txt。同梱 default は latest で、project 側の空ファイルは opt-out）を、
 # 通常起動と --check の両方で診断する。起動時審査は Codex の版に依存しない（#150）。固定版・latest の
 # どちらも通し、空ファイル（opt-out）だけを止める。
-# 記憶した CLI が使えない場合は既存の理由に加えて明示再選択の案内（AGENT_RESELECT_HINT、memory 由来の
-# ときだけ非空）を添える。自動 fallback はしない。
 guard_codex_agent() {
   [[ "$AGENT" == codex ]] || return 0
   if [[ -z "${CODEX_DIR:-}" ]]; then
-    guard_fail "ERROR: --agent codex には Codex 専用の認証ディレクトリ CODEX_DIR が必要です。$PROJECT_CONF_DIR/env に CODEX_DIR=~/.codex-container のように設定してください（ホストの実 ~/.codex は指定できません。README「Codex CLI を対話で使う」節）。起動を中止します。" ${AGENT_RESELECT_HINT:+"$AGENT_RESELECT_HINT"} || return 1
+    guard_fail "ERROR: --agent codex には Codex 専用の認証ディレクトリ CODEX_DIR が必要です。$PROJECT_CONF_DIR/env に CODEX_DIR=~/.codex-container のように設定してください（ホストの実 ~/.codex は指定できません。README「Codex CLI を対話で使う」節）。起動を中止します。" || return 1
   fi
   resolve_asset_source codex-version.txt
   local value origin_text="同梱 default"
   [[ "$ASSET_ORIGIN" == "project" ]] && origin_text="project"
   value="$(tr -d '[:space:]' < "$ASSET_PATH")" || {
-    guard_fail "ERROR: $ASSET_PATH を読めません。起動を中止します。" ${AGENT_RESELECT_HINT:+"$AGENT_RESELECT_HINT"} || return 1
+    guard_fail "ERROR: $ASSET_PATH を読めません。起動を中止します。" || return 1
   }
   case "$value" in
     "")
-      guard_fail "ERROR: $PROJECT_CONF_DIR/codex-version.txt が空です（Codex の opt-out。このイメージには Codex CLI を導入しません）。Codex を使うには固定版（例: 0.156.0）か latest を書くか、ファイルを削除して同梱 default を使い、-b で再ビルドしてください（npm が必要なため node-version.txt も空にしないでください）。起動を中止します。" ${AGENT_RESELECT_HINT:+"$AGENT_RESELECT_HINT"} || return 1
+      guard_fail "ERROR: $PROJECT_CONF_DIR/codex-version.txt が空です（Codex の opt-out。このイメージには Codex CLI を導入しません）。Codex を使うには固定版（例: 0.156.0）か latest を書くか、ファイルを削除して同梱 default を使い、-b で再ビルドしてください（npm が必要なため node-version.txt も空にしないでください）。起動を中止します。" || return 1
       ;;
     *)
       # 書式は Dockerfile.claude のビルド時検証と同じ（素の X.Y.Z か latest）。ビルドで必ず止まる値を先に診断する。
       if [[ ! "$value" =~ ^([0-9]+\.[0-9]+\.[0-9]+|latest)$ ]]; then
-        guard_fail "ERROR: $ASSET_PATH の $value は Codex の版指定の書式ではありません（0.156.0 のような素のバージョンか latest）。起動を中止します。" ${AGENT_RESELECT_HINT:+"$AGENT_RESELECT_HINT"} || return 1
+        guard_fail "ERROR: $ASSET_PATH の $value は Codex の版指定の書式ではありません（0.156.0 のような素のバージョンか latest）。起動を中止します。" || return 1
       fi
       [[ ${CHECK_MODE:-0} -eq 1 ]] && echo "[OK]   Codex 版指定: $value（採用元: $origin_text）"
       ;;
@@ -1200,7 +1081,7 @@ guard_codex_image_support() {
     guard_fail "ERROR: イメージ $IMAGE_NAME を inspect できないため Codex 対応を確認できません。起動を中止します。" || return 1
   fi
   if [[ "$label" != "$CODEX_AUDIT_PROTOCOL_VERSION" ]]; then
-    guard_fail "ERROR: イメージ $IMAGE_NAME は Codex 起動時 MCP 審査（protocol $CODEX_AUDIT_PROTOCOL_VERSION）に対応していません（label $CODEX_AUDIT_PROTOCOL_LABEL=${label:-なし}）。-b で再ビルドしてください。起動を中止します。" ${AGENT_RESELECT_HINT:+"$AGENT_RESELECT_HINT"} || return 1
+    guard_fail "ERROR: イメージ $IMAGE_NAME は Codex 起動時 MCP 審査（protocol $CODEX_AUDIT_PROTOCOL_VERSION）に対応していません（label $CODEX_AUDIT_PROTOCOL_LABEL=${label:-なし}）。-b で再ビルドしてください。起動を中止します。" || return 1
   fi
   [[ ${CHECK_MODE:-0} -eq 1 ]] && echo "[OK]   Codex 審査 protocol: $CODEX_AUDIT_PROTOCOL_LABEL=$label"
   return 0
@@ -1235,7 +1116,7 @@ check_image_layout() {
   esac
   layout=$(podman image inspect --format "{{index .Labels \"$IMAGE_LAYOUT_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null || true)
   if [[ "$layout" != "$IMAGE_LAYOUT_VERSION" ]]; then
-    guard_fail "ERROR: イメージ $IMAGE_NAME は今の c3c のコンテナ内の配置に対応していません（label $IMAGE_LAYOUT_LABEL=${layout:-なし}、必要な値 $IMAGE_LAYOUT_VERSION）。この c3c より前にビルドしたイメージは、コンテナ内のパスや環境変数の配置が違うため、-b で再ビルドしてください。起動を中止します。" ${AGENT_RESELECT_HINT:+"$AGENT_RESELECT_HINT"} || return 1
+    guard_fail "ERROR: イメージ $IMAGE_NAME は今の c3c のコンテナ内の配置に対応していません（label $IMAGE_LAYOUT_LABEL=${layout:-なし}、必要な値 $IMAGE_LAYOUT_VERSION）。この c3c より前にビルドしたイメージは、コンテナ内のパスや環境変数の配置が違うため、-b で再ビルドしてください。起動を中止します。" || return 1
   fi
   [[ ${CHECK_MODE:-0} -eq 1 ]] && echo "[OK]   イメージの配置: $IMAGE_LAYOUT_LABEL=$layout"
   check_claude_managed_settings || return 1
@@ -1254,7 +1135,7 @@ check_claude_managed_settings() {
     guard_fail "ERROR: イメージ $IMAGE_NAME を inspect できないため、managed settings への対応を確認できません。起動を中止します。" || return 1
   fi
   if [[ "$v" != "$CLAUDE_MANAGED_SETTINGS_VERSION" ]]; then
-    guard_fail "ERROR: イメージ $IMAGE_NAME はコンテナの中の /cd を止める managed settings を持っていません（label $CLAUDE_MANAGED_SETTINGS_LABEL=${v:-なし}、必要な値 $CLAUDE_MANAGED_SETTINGS_VERSION）。-b で再ビルドしてください（#243）。起動を中止します。" ${AGENT_RESELECT_HINT:+"$AGENT_RESELECT_HINT"} || return 1
+    guard_fail "ERROR: イメージ $IMAGE_NAME はコンテナの中の /cd を止める managed settings を持っていません（label $CLAUDE_MANAGED_SETTINGS_LABEL=${v:-なし}、必要な値 $CLAUDE_MANAGED_SETTINGS_VERSION）。-b で再ビルドしてください（#243）。起動を中止します。" || return 1
   fi
   [[ ${CHECK_MODE:-0} -eq 1 ]] && echo "[OK]   Claude managed settings: $CLAUDE_MANAGED_SETTINGS_LABEL=$v"
   return 0
@@ -3718,6 +3599,21 @@ check_one_project() {
   fi
 }
 
+# v22 で使わなくなった state の置き場（v21 までの CLI の選択の記憶）が残っていれば、--check で 1 行ずつ知らせる。
+# 見るのは有無（lstat。壊れた symlink も残りとして数える）だけで、中には入らない・書かない・消さない。
+# --check の集計と終了コードには入れない（常に 0 を返す）。run_check_mode() が 1 回の --check につき 1 回呼ぶ。
+report_leftover_place() {
+  # $1: 置き場、$2: 何の記録か
+  if [[ -e "$1" || -L "$1" ]]; then
+    echo "[INFO] v22 で使わなくなった記録が残っています: $1（$2）。消してかまいません。全消しの c3c --clean でも消えます。"
+  fi
+  return 0
+}
+check_leftover_state() {
+  report_leftover_place "$CC_STATE_DIR/agent-preferences" "v21 までの CLI の選択の記憶"
+  return 0
+}
+
 # --check のドライバ。引数があれば各ディレクトリを、なければ起動台帳
 # （$CC_LEDGER_FILE）の全プロジェクトを診断する。非対話。対象リポジトリと
 # `.build-context/` は変更しない（`/tmp` の一時ファイルは除く）。
@@ -3756,7 +3652,8 @@ run_check_mode() (
   fi
 
   # 入口以外の呼び出し経路は走査しない。
-  echo "[INFO] 入口移行: 旧入口は削除済み。外部スクリプト・alias・PATH の呼び出しは c3c claude / c3c codex へ移行してください（c3c 無指定は前回の CLI を選択）。"
+  echo "[INFO] 入口移行: 旧入口は削除済み。外部スクリプト・alias・PATH の呼び出しは c3c claude / c3c codex へ移行してください（c3c 無指定は Claude）。"
+  check_leftover_state
 
   local image_rc=0 image_check_tmp d normalized project_count=0
   local -a image_args=(--ledger "$CC_LEDGER_FILE")
@@ -3877,7 +3774,7 @@ for row in data["paths"]:
 (( ${#POSITIONAL_ARGS[@]} == 0 )) || set -- "${POSITIONAL_ARGS[@]}"
 
 # --clean をディレクトリ引数なしで呼んだ場合は全プロジェクト分を削除して終了
-# （agent 確定はこの経路では選択せず既定の Claude。記憶は読まない・消さない）
+# （agent 確定はこの経路では既定の Claude）
 if [[ $CLEAN -eq 1 && $# -eq 0 ]]; then
   finalize_agent
   clean_all
@@ -3885,7 +3782,7 @@ if [[ $CLEAN -eq 1 && $# -eq 0 ]]; then
 fi
 
 # --check（内部運用issue参照）: 引数なしは起動台帳の全件診断（parser は `.` に置き換えない）。
-# 選択待ちをせず記憶を読まない（agent 無指定は現行どおり Claude の診断）。
+# agent 無指定は Claude の診断。
 if [[ $CHECK -eq 1 ]]; then
   finalize_agent
   run_check_mode ${POSITIONAL_ARGS[@]+"${POSITIONAL_ARGS[@]}"}
@@ -3902,18 +3799,15 @@ echo "PROJECT: $PROJECT_NAME"
 
 freeze_project_paths
 
-# --clean <directory>: このプロジェクト分のみ削除して終了（記憶は削除しない — image/承認とは寿命が異なる）
+# --clean <directory>: このプロジェクト分のみ削除して終了
 if [[ $CLEAN -eq 1 ]]; then
   finalize_agent
   clean_project
   exit 0
 fi
 
-# 通常起動: 対象ディレクトリの解決後・env 読込前に、記憶のキー（$HOME 由来の保存先）を
-# freeze してから agent を確定する（明示指定 → 記憶 → 初回選択）。--read-only の検証は
-# finalize_agent() 内で最終的な agent に対して行う。
-freeze_agent_preference_key
-select_c3c_agent
+# 通常起動: 対象ディレクトリの解決後・env 読込前に agent を確定する（明示指定、無指定は Claude）。
+# --read-only の検証は finalize_agent() 内で最終的な agent に対して行う。
 finalize_agent
 
 cd -- "$WORKING_DIR" 2>/dev/null || guard_fail "ERROR: ディレクトリを開けません: $WORKING_DIR" \
@@ -4056,15 +3950,10 @@ if [[ $CLAUDE_PROJECT_GATE -eq 1 ]]; then
 fi
 
 # 本起動（run_main_compose() の説明を参照）。終了コードは常に本 run のものを保持する。
-# 通常起動では、本 run が終了コード 0 で戻った後だけ CLI 選択を記憶する（「最後に正常終了した
-# CLI」。preflight・build・承認拒否・中断・CLI の非ゼロ終了では旧値を保持し、保存失敗は WARNING）。
 # 起動の身元情報（#281）は本起動の直前に作り、本起動にだけ渡す（検査用コンテナには渡さない）。EXIT の trap が後で消す。
 # この後に EXIT の trap を掛け外しする処理を足さない（消す trap が外れる）。
 prepare_launch_identity
 run_rc=0
 run_main_compose || run_rc=$?
-if [[ $run_rc -eq 0 ]]; then
-  write_agent_preference || true
-fi
 exit "$run_rc"
 }

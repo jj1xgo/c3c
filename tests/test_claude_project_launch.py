@@ -108,7 +108,7 @@ class GateSelectionTests(ClaudeProjectLaunchCase):
         result = self.run_launcher('--agent', 'claude', str(self.proj),
                                    env_extra={'PATH': str(self.bin) + ':' + str(bare)})
         self.assertNotEqual(result.returncode, 0)
-        # CLI 選択記憶も python3 不在の WARNING を出すので、ゲート固有の文言で確かめる。
+        # python3 の不在で止めたのがこのゲートであることを、ゲート固有の文言で確かめる。
         self.assertIn('Claude project 設定ゲート', result.stderr)
         self.assertIn('python3', result.stderr)
         self.assertEqual(self.main_runs(), [])

@@ -1636,6 +1636,69 @@ run_codex_dir_launcher_tests() {
   # ホストの Codex を ~ で起動すれば ~/host-codex-home を読む値を、CODEX_DIR にも書いた形（プロジェクトの中の同じ名前は別物）。
   reject_case "H16: 相対パスのホストの CODEX_HOME"           "$home/host-codex-home" CODEX_HOME="host-codex-home"
   rm -rf -- "${proj:?}/host-codex-home"
+  # H17〜H22: ホストの Codex の設定ディレクトリ（~/.codex・CODEX_HOME）と重なる（含む・含まれる）値も拒否する。同じ実体だけを
+  # 比べると、CODEX_DIR=~/ や CODEX_HOME の親で、rw でつなぐ範囲にホストの config.toml が入る（PR #285 の PR 後レビューの m1）。
+  # 比べる相手はまだ無いパスでもよい（H19）。
+  mkdir -p "$home/.codex/container" "$home/cd-parent/inner" "$home/cd-parent2" "$home/host-codex-home/sub"
+  # shellcheck disable=SC2088  # 展開前の綴り ~/ をそのまま渡し、c3c の展開を通す
+  reject_case "H17: HOME 全体（~/）"                         '~/'
+  reject_case "H18: ホストの CODEX_HOME の親"                  "$home/cd-parent"           CODEX_HOME="$home/cd-parent/inner"
+  reject_case "H19: まだ無いホストの CODEX_HOME の親"            "$home/cd-parent2"          CODEX_HOME="$home/cd-parent2/not-yet"
+  reject_case "H20: ~/.codex の中"                           "$home/.codex/container"
+  reject_case "H21: ホストの CODEX_HOME の中"                  "$home/host-codex-home/sub" CODEX_HOME="$home/host-codex-home"
+  # H22: ~/.codex が HOME の外への symlink でも、symlink の位置（~/.codex）を含む値は止める（コンテナから差し替えられる）。
+  rm -rf "$home/.codex"; mkdir -p "$root/outside-codex"; ln -s "$root/outside-codex" "$home/.codex"
+  # shellcheck disable=SC2088  # 同上
+  reject_case "H22: HOME の外への symlink の ~/.codex を、その位置で含む値" '~/'
+  rm -f "$home/.codex"; mkdir -p "$home/.codex"
+  # H25〜H29: 比べ方は HOME_MOUNT（rw）と同じ。中の auth.json・config.toml・plugins/cache が
+  # CODEX_DIR の中への symlink（ホストとコンテナで共有する形。リンク先は未作成でもよい）、ホストの設定ディレクトリへ向かう解決の
+  # 途中の symlink が CODEX_DIR の中にある形、解決できない（symlink のループ）形も止める。
+  ln -s "$home/.codex-container/config.toml" "$home/.codex/config.toml"
+  reject_case "H25: ~/.codex/config.toml が CODEX_DIR の中への symlink"         "$home/.codex-container"
+  rm -f "$home/.codex/config.toml"
+  ln -s "$home/.codex-container/auth.json" "$home/host-codex-home/auth.json"
+  reject_case "H26: CODEX_HOME の auth.json が CODEX_DIR の中への symlink"     "$home/.codex-container" CODEX_HOME="$home/host-codex-home"
+  rm -f "$home/host-codex-home/auth.json"
+  mkdir -p "$home/.codex/plugins"; ln -s "$home/.codex-container/plugins/cache" "$home/.codex/plugins/cache"
+  reject_case "H27: ~/.codex/plugins/cache が CODEX_DIR の中への symlink"     "$home/.codex-container"
+  rm -rf "$home/.codex/plugins"
+  rm -rf "$home/.codex"; ln -s "$home/.codex-container/mid" "$home/.codex"; ln -s "$root/outside-codex2" "$home/.codex-container/mid"
+  reject_case "H28: ~/.codex へ向かう途中の symlink が CODEX_DIR の中にある"   "$home/.codex-container"
+  rm -f "$home/.codex" "$home/.codex-container/mid"
+  ln -s "$home/.codex" "$home/.codex"
+  reject_case "H29: 解決できない（symlink のループの）~/.codex"                 "$home/.codex-container"
+  rm -f "$home/.codex"; mkdir -p "$home/.codex"
+  # H30: CODEX_HOME の値に | があっても、比べる相手がずれない（表示名と値の区切りに | を使うので、値を表示名に入れない）。
+  mkdir -p "$home/pp|/inner"
+  reject_case "H30: | を含むホストの CODEX_HOME の親"                          "$home/pp|"                 CODEX_HOME="$home/pp|/inner"
+  # H23・H24: .. の前に symlink がある値は、カーネルと同じ物理解決（cd -P）の実体をつなぎ、検査もその実体にする。論理的な
+  # cd で link/.. を文字で畳むと、-d・-ef が見た実体と別のディレクトリ（ここではホストの ~/.codex・CODEX_HOME）を rw で
+  # つなぐ（PR #285 の PR 後レビューの C1）。物理解決の実体はホストの設定ディレクトリではないので、起動は進む。
+  # v21 と比べてつなぐ先が変わるので、通常の起動と --check は、両方の先を書いた WARNING を出す（移行の案内）。
+  local c1_real c1_logical
+  mkdir -p "$home/nested/level" "$home/nested/.codex" "$home/nested/host-codex-home"
+  ln -s "$home/nested/level" "$home/c1-link"
+  for label in "H23: ~/link/../.codex|.codex|" "H24: ~/link/../<CODEX_HOME の名前>|host-codex-home|CODEX_HOME=$home/host-codex-home"; do
+    value="${label#*|}"; label="${label%%|*}"
+    local c1_name="${value%%|*}" c1_env="${value#*|}"
+    local -a c1_extra=()
+    [[ -n "$c1_env" ]] && c1_extra=("$c1_env")
+    c1_real="$(cd -P "$home/nested/$c1_name" && pwd -P)"
+    c1_logical="$(cd -P "$home/$c1_name" && pwd -P)"
+    run_launcher "${c1_extra[@]}" CODEX_DIR="$home/c1-link/../$c1_name"
+    check "$label は物理解決の実体で起動が進む（rc=$rc）" [ "$rc" -eq 0 ]
+    check "$label は compose へ物理解決の実体が渡り、ホストの設定ディレクトリではない" \
+      grep -qxF "CODEX_DIR=$c1_real" "$root/compose-env"
+    # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェルの中で評価する
+    check "$label は v21 とつなぐ先が変わることを、両方の先を書いた WARNING で知らせる" \
+      bash -c 'w=$(printf "%s" "$1" | grep "^WARNING: CODEX_DIR=.*symlink の後の \.\.") && [[ "$w" == *"（$2）"* && "$w" == *"v21 までは $3 に"* ]]' _ "$out" "$c1_real" "$c1_logical"
+    printf '%s\n' "$out" >> "$LOG_FILE"
+    run_launcher_check "${c1_extra[@]}" CODEX_DIR="$home/c1-link/../$c1_name"
+    check "$label を --check は WARNING を出して WARN で終える（rc=$rc）" \
+      bash -c "[ $rc -eq 0 ] && printf '%s' \"\$0\" | grep -q '^WARNING: CODEX_DIR=.*symlink の後の \.\.' && printf '%s' \"\$0\" | grep -q '結果: WARN'" "$out"
+    printf '%s\n' "$out" >> "$LOG_FILE"
+  done
 
   # 通過側: 正規化済み絶対パスが compose へ渡る（正規化を実装しないと落ちる対照）
   expected="$(cd "$home/.codex-container" && pwd -P)"
@@ -1645,6 +1708,8 @@ run_codex_dir_launcher_tests() {
     check "$label は起動が進む（rc=$rc）" [ "$rc" -eq 0 ]
     check "$label は compose へ正規化済み絶対パスが渡る" \
       grep -qxF "CODEX_DIR=$expected" "$root/compose-env"
+    check "$label は symlink の後の .. の WARNING を出さない（v21 とつなぐ先が同じ）" \
+      bash -c "! printf '%s' \"\$0\" | grep -q 'symlink の後の \.\.'" "$out"
     printf '%s\n' "$out" >> "$LOG_FILE"
     run_launcher_check CODEX_DIR="$value"
     check "$label を --check は最後まで診断して PASS/WARN で終える（rc=$rc）" \

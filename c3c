@@ -910,36 +910,78 @@ guard_codex_dir() {
     if [[ ! -d "$CODEX_DIR" ]]; then
       guard_fail "ERROR: CODEX_DIR=$CODEX_DIR が見つかりません（存在しないかディレクトリではありません）。起動を中止します。" || return 1
     fi
-    # 実体で比較する（#48）。`~/.codex//`・`~/./.codex`・`~/.codex/.`・
-    # `//home/...`・実 ~/.codex への symlink は文字列比較をすり抜け、podman 側で解決されて
-    # 実 ~/.codex が rw マウントされるため、-ef（同じ device と inode か）で比べる。
-    # パス文字列の正規化（pwd -P）では先頭の `//` が残り（POSIX で意味が実装定義のため
-    # bash は保持する）、文字列比較に戻ると同じ穴が開く。$HOME/.codex 側が存在しない・
-    # 辿れない場合は -ef が偽になるだけで起動は止めず、上の文字列比較だけに委ねる
-    # （運用者が指していないディレクトリの事情で止めない）。
-    if [[ "$CODEX_DIR" -ef "$HOME/.codex" ]]; then
-      guard_fail "$codex_real_msg" || return 1
-    fi
-    # ホストのシェル環境の CODEX_HOME（ホストの Codex の設定ディレクトリを ~/.codex から移す）も同じ理由で拒否する。
+    # ホストのシェル環境の CODEX_HOME（ホストの Codex の設定ディレクトリを ~/.codex から移す）も ~/.codex と同じ理由で拒否する。
     # ~/ 始まりは c3c のほかのパスの値と同じに展開して比べる。相対パスは、ホストの Codex を起動する場所で指す先が
     # 変わり、同じ実体かを比べられないので止める（c3c の作業ディレクトリを基準に比べると、別の場所から起動する
     # ホストの Codex の設定ディレクトリを見逃す）。
     local host_codex_home="${CODEX_HOME:-}"
     host_codex_home="${host_codex_home/#\~\//$HOME/}"
     if [[ -n "$host_codex_home" && "$host_codex_home" != /* ]]; then
-      guard_fail "ERROR: CODEX_DIR を使うときは、シェル環境の CODEX_HOME=$CODEX_HOME を絶対パスか ~/ 始まりで指定してください（相対パスでは、ホストの Codex を起動する場所で指す先が変わり、CODEX_DIR と同じ実体かを比べられません）。起動を中止します。" || return 1
+      guard_fail "ERROR: CODEX_DIR を使うときは、シェル環境の CODEX_HOME=$CODEX_HOME を絶対パスか ~/ 始まりで指定してください（相対パスでは、ホストの Codex を起動する場所で指す先が変わり、CODEX_DIR と重なるかを比べられません）。起動を中止します。" || return 1
     fi
-    if [[ -n "$host_codex_home" ]] && { [[ "$CODEX_DIR" == "${host_codex_home%/}" ]] || [[ "$CODEX_DIR" -ef "$host_codex_home" ]]; }; then
-      guard_fail "ERROR: CODEX_DIR がホストの Codex の設定ディレクトリ（シェル環境の CODEX_HOME=$CODEX_HOME）を指しています。コンテナ側のコードが config.toml（notify フック・MCP サーバー定義）を汚染し、ホストで codex 実行時に任意コマンドが実行される経路になるため、専用ディレクトリ（例: ~/.codex-container）を指定してください。起動を中止します。" || return 1
-    fi
-    # 正規化済みの絶対パスを compose へ渡す（CLAUDE_CONFIG_DIR と同じ扱い。bind source に
-    # `.`・`..`・symlink・先頭 `//` を含めない）。CDPATH='' は cd の検索経路を断ち、
-    # >/dev/null は CDPATH 経由時に cd が出力するパスを捨てる。
+    # rw でつなぐ実体を先に決め、以下の検査はすべてその実体で行う（PR #285 の PR 後レビューの C1）。cd -P はカーネルと
+    # 同じ物理解決で、-d が見たものと同じ実体になる（論理的な cd は `link/..` を文字で畳むので、symlink の先で検査した
+    # ものと別のディレクトリ〈ホストの ~/.codex など〉をつなぐことがある）。正規化済みの絶対パスを compose へ渡す
+    # （CLAUDE_CONFIG_DIR と同じ扱い。bind source に `.`・`..`・symlink・先頭 `//` を含めない）。CDPATH='' は cd の
+    # 検索経路を断ち、>/dev/null は CDPATH 経由時に cd が出力するパスを捨てる。
     local codex_dir_real
-    if ! codex_dir_real="$(CDPATH='' cd -- "$CODEX_DIR" >/dev/null 2>&1 && pwd -P)"; then
+    if ! codex_dir_real="$(CDPATH='' cd -P -- "$CODEX_DIR" >/dev/null 2>&1 && pwd -P)"; then
       guard_fail "ERROR: CODEX_DIR=$CODEX_DIR を解決できません（ディレクトリに入れません）。起動を中止します。" || return 1
     fi
     while [[ "$codex_dir_real" == //* ]]; do codex_dir_real="${codex_dir_real#/}"; done
+    # 同じ実体（#48）。`~/.codex//`・`~/./.codex`・`~/.codex/.`・`//home/...`・実 ~/.codex への symlink は文字列比較を
+    # すり抜けるので、-ef（同じ device と inode か）でも比べる（bind mount の別名のように、パスが違う同じ実体も止める）。
+    if [[ "$codex_dir_real" -ef "$HOME/.codex" ]]; then
+      guard_fail "$codex_real_msg" || return 1
+    fi
+    if [[ -n "$host_codex_home" ]] && [[ "$codex_dir_real" -ef "$host_codex_home" ]]; then
+      guard_fail "ERROR: CODEX_DIR がホストの Codex の設定ディレクトリ（シェル環境の CODEX_HOME=$CODEX_HOME）を指しています。コンテナ側のコードが config.toml（notify フック・MCP サーバー定義）を汚染し、ホストで codex 実行時に任意コマンドが実行される経路になるため、専用ディレクトリ（例: ~/.codex-container）を指定してください。起動を中止します。" || return 1
+    fi
+    # 重なり（含む・含まれる）も止める（PR #285 の PR 後レビューの m1。比べ方は HOME_MOUNT〈rw〉と同じ）。
+    # CODEX_DIR=~/ や CODEX_HOME の親では、rw でつなぐ範囲にホストの config.toml が入る。
+    # 比べるのは、ホストの Codex の設定ディレクトリ（~/.codex と CODEX_HOME）と、中の auth.json・config.toml・plugins/cache
+    # （HOME_MOUNT と同じ 4 項目。中の項目が CODEX_DIR の中への symlink〈ホストとコンテナで共有する形〉も止める）。
+    # home_mount_forms() で、綴り・実体（未作成でもよい）と重なるか、解決の途中の symlink と .. で出るディレクトリを
+    # CODEX_DIR が含むか（コンテナから差し替えると、ホストの Codex が読む先を変えられる）を見る。解決できない
+    # （symlink のループなど）ときは、比べられないので止める。ほかの中の項目（skills など）が symlink のときの実体は比べない。
+    # 要素は「表示名|パス」。表示名は | を含まない固定の値にする（値を入れると、値の | で区切りがずれて別のパスを比べる）。
+    local -a _hm_forms=() _hm_mids=()
+    local -a codex_homes=("HOME の .codex|$HOME/.codex")
+    local item label path form forms_rc
+    [[ -n "$host_codex_home" ]] && codex_homes+=("CODEX_HOME|$host_codex_home")
+    for item in "${codex_homes[@]}"; do
+      label="${item%%|*}"
+      [[ "$label" == CODEX_HOME ]] && label="CODEX_HOME=$CODEX_HOME"
+      for path in "${item#*|}" "${item#*|}/auth.json" "${item#*|}/config.toml" "${item#*|}/plugins/cache"; do
+        _hm_forms=()
+        _hm_mids=()
+        forms_rc=0
+        home_mount_forms "$path" || forms_rc=$?
+        if [[ "$forms_rc" != 0 ]]; then
+          guard_fail "ERROR: CODEX_DIR を使うときに、ホストの Codex の設定（$label の $path）を解決できません（symlink のループなど）。CODEX_DIR と重なるかを比べられないため、起動を中止します。" || return 1
+        fi
+        for form in "${_hm_forms[@]}"; do
+          if home_mount_overlap "$codex_dir_real" "$form"; then
+            guard_fail "ERROR: CODEX_DIR=$codex_dir_real が、ホストの Codex の設定（$label の $form）と重なります（含むか、その中にあります）。コンテナ側のコードが config.toml（notify フック・MCP サーバー定義）などを書き換え、ホストで codex 実行時に任意コマンドが実行される経路になるため、重ならない専用ディレクトリ（例: ~/.codex-container）を指定してください。起動を中止します。" || return 1
+          fi
+        done
+        for form in "${_hm_mids[@]}"; do
+          if home_mount_contains "$codex_dir_real" "$form"; then
+            guard_fail "ERROR: CODEX_DIR=$codex_dir_real の中に、ホストの Codex の設定（$label の $path）へ向かう解決の途中の段（$form。symlink か .. で出るディレクトリ）があります。コンテナから差し替えるとホストの Codex が読む先を変えられるため、重ならない専用ディレクトリ（例: ~/.codex-container）を指定してください。起動を中止します。" || return 1
+          fi
+        done
+      done
+    done
+    # v21 までは論理的な cd（link/.. を文字で畳む）で解決した先をつないでいた。行き先が今と違う値（symlink の後に .. が
+    # ある値）は、起動は止めずに、つなぐ先が変わったことを知らせる（--check で移行を見つけられるように）。論理的な cd が
+    # 失敗する値は v21 でも起動できなかったので知らせない。
+    local codex_dir_logical
+    if codex_dir_logical="$(CDPATH='' cd -L -- "$CODEX_DIR" >/dev/null 2>&1 && pwd -P)"; then
+      while [[ "$codex_dir_logical" == //* ]]; do codex_dir_logical="${codex_dir_logical#/}"; done
+      if [[ "$codex_dir_logical" != "$codex_dir_real" ]]; then
+        guard_warn "WARNING: CODEX_DIR=$CODEX_DIR の symlink の後の .. は、v22 から symlink をたどってから上がる実体（$codex_dir_real）につながります（v21 までは $codex_dir_logical につないでいました）。意図した先かを確かめ、.. を使わない値に書き直してください。"
+      fi
+    fi
     CODEX_DIR="$codex_dir_real"
     export CODEX_DIR
     local codex_dir_perm

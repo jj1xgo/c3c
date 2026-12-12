@@ -1206,7 +1206,7 @@ run_claude_project_preflight() {
   CLAUDE_PROJECT_HASH=""
   CLAUDE_PROJECT_COUNT=""
   CLAUDE_PROJECT_DISPLAY=()
-  local override="$RUN_DIR/compose.codex-preflight.yml" rc=0
+  local override="$RUN_DIR/compose.preflight.yml" rc=0
   if [[ ! -f "$override" ]]; then
     echo "ERROR: 検査用の固定 Compose override がありません: $override。起動を中止します" >&2
     exit 1
@@ -2660,7 +2660,7 @@ resolve_asset_source() {
   ASSET_PATH=""
   ASSET_ORIGIN=""
   case "$name" in
-    entrypoint.sh | init-firewall.sh | git-askpass.sh | Dockerfile.claude | validate-build-input.sh | install-apt-sources.sh | check-boundary-files.sh | ipv6-firewall.py | firewall-refresh.py | claude-project-audit.py | codex-launcher.sh | compose.ipv6.yml | compose.plugins-alias.yml | compose.shared-home.yml | compose.shared-host.yml | compose.agents.yml | compose.home-mount.yml | compose.home-mount-ro.yml | compose.codex-preflight.yml | compose.image-pin.yml)
+    entrypoint.sh | init-firewall.sh | git-askpass.sh | Dockerfile.claude | validate-build-input.sh | install-apt-sources.sh | check-boundary-files.sh | ipv6-firewall.py | firewall-refresh.py | claude-project-audit.py | codex-launcher.sh | compose.ipv6.yml | compose.plugins-alias.yml | compose.shared-home.yml | compose.shared-host.yml | compose.agents.yml | compose.home-mount.yml | compose.home-mount-ro.yml | compose.preflight.yml | compose.image-pin.yml)
       ASSET_PATH="$RUN_DIR/$name"
       ASSET_ORIGIN="fixed"
       ;;
@@ -2705,7 +2705,7 @@ ASSET_HASH_TARGETS=(
   compose.agents.yml
   compose.home-mount.yml
   compose.home-mount-ro.yml
-  compose.codex-preflight.yml
+  compose.preflight.yml
   compose.image-pin.yml
   git-askpass.sh
   Dockerfile.claude

@@ -30,7 +30,7 @@ from test_launch_preflight import EMPTY_C3C_FINGERPRINT, IDENTITY_KEYS, referenc
 
 REPO = Path(__file__).resolve().parents[1]
 SUPPORTED = '0.156.0'
-PREFLIGHT_OVERRIDE = 'compose.codex-preflight.yml'
+PREFLIGHT_OVERRIDE = 'compose.preflight.yml'
 HASH_A = 'a' * 64
 # Claude の通常起動（既存イメージ、-b なし）で c3c が podman image exists を呼ぶ回数。変更前の c3c（8cd1b5e）で数えた値。
 # 別のガードの変更で回数が変わったら、ここも数え直す（#243 の判定が呼び直していないことを見るための値）。
@@ -56,7 +56,7 @@ record = {'args': args, 'stdin': stdin,
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
                                                   'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'TZ')}}
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
-is_preflight = any(a.endswith('compose.codex-preflight.yml') for a in args)
+is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
     identity_path = os.environ['C3C_LAUNCH_IDENTITY_FILE']
     record['identity'] = {'exists': os.path.isfile(identity_path)}
@@ -147,7 +147,7 @@ elif args[:1] == ['compose']:
         state['managed'] = state.get('build_managed', '1')
         state['permission_mode_support'] = state.get('build_permission_mode_support', '1')
         save()
-    elif verb == 'run' and any(a.endswith('compose.codex-preflight.yml') for a in args):
+    elif verb == 'run' and any(a.endswith('compose.preflight.yml') for a in args):
         spec = state.get('claude_preflight', {})
         sys.stdout.write(spec.get('stdout', ''))
         sys.stdout.flush()

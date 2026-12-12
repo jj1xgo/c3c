@@ -160,7 +160,7 @@ c3c は対象 repo で git を実行せず、ホストの `~/.claude.json` に�
 
 **根拠・検証範囲**: `c3c`（`claude_project_gate_needed()`・`guard_claude_project_image_support()`・
 `run_claude_project_preflight()`・`check_claude_project_approval()`・`check_claude_managed_settings()`・`--check` の診断）、`Dockerfile.claude` の `claude-managed-settings` の RUN、`entrypoint.sh`、
-`claude-project-audit.py`、`compose.yml`・`compose.codex-preflight.yml` と `tests/test_claude_project_*.py`。
+`claude-project-audit.py`、`compose.yml`・`compose.preflight.yml` と `tests/test_claude_project_*.py`。
 実機受入の記録は PR を参照する。
 
 **再確認契機**: Claude Code の設定形式・workspace trust・plugin の読み込み・Claude Code の mod の読み込み（置き場と承認の扱い）・MCP の `headersHelper` の仕様の変更、

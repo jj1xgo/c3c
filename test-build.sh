@@ -1985,7 +1985,7 @@ run_config_ro_launcher_tests() {
   launcher_sandbox_init
   # ホストの別プロジェクトの起動と競合せず、.build-context 全体を比較する。
   mkdir -p "$root/runner"
-  cp -- "${SCRIPT_DIR}/"{c3c,project-images.py,compose.yml,compose.ipv6.yml,compose.plugins-alias.yml,compose.shared-home.yml,compose.shared-host.yml,compose.agents.yml,compose.codex-preflight.yml,compose.image-pin.yml,compose.home-mount.yml,compose.home-mount-ro.yml,Dockerfile.claude,entrypoint.sh,init-firewall.sh,ipv6-firewall.py,firewall-refresh.py,claude-project-audit.py,codex-launcher.sh,git-askpass.sh,validate-build-input.sh,install-apt-sources.sh,check-boundary-files.sh,packages.txt,requirements.txt,allowed-domains.txt,node-version.txt,codex-version.txt,empty.gitconfig} "$root/runner/" || {
+  cp -- "${SCRIPT_DIR}/"{c3c,project-images.py,compose.yml,compose.ipv6.yml,compose.plugins-alias.yml,compose.shared-home.yml,compose.shared-host.yml,compose.agents.yml,compose.preflight.yml,compose.image-pin.yml,compose.home-mount.yml,compose.home-mount-ro.yml,Dockerfile.claude,entrypoint.sh,init-firewall.sh,ipv6-firewall.py,firewall-refresh.py,claude-project-audit.py,codex-launcher.sh,git-askpass.sh,validate-build-input.sh,install-apt-sources.sh,check-boundary-files.sh,packages.txt,requirements.txt,allowed-domains.txt,node-version.txt,codex-version.txt,empty.gitconfig} "$root/runner/" || {
     check "ランチャーの隔離用コピーを作成する" false
     launcher_sandbox_cleanup
     return
@@ -2723,7 +2723,7 @@ SHIM
   # RUN_DIR（c3c の checkout）が HOME 配下にある構成。隔離用コピーから起動する。
   hm_run_dir_case() {
     mkdir -p "$home/tools/c3c"
-    cp -- "${SCRIPT_DIR}/"{c3c,project-images.py,compose.yml,compose.ipv6.yml,compose.plugins-alias.yml,compose.shared-home.yml,compose.shared-host.yml,compose.agents.yml,compose.codex-preflight.yml,compose.image-pin.yml,compose.home-mount.yml,compose.home-mount-ro.yml,Dockerfile.claude,entrypoint.sh,init-firewall.sh,ipv6-firewall.py,firewall-refresh.py,claude-project-audit.py,codex-launcher.sh,git-askpass.sh,validate-build-input.sh,install-apt-sources.sh,check-boundary-files.sh,packages.txt,requirements.txt,allowed-domains.txt,node-version.txt,codex-version.txt,empty.gitconfig} "$home/tools/c3c/" || {
+    cp -- "${SCRIPT_DIR}/"{c3c,project-images.py,compose.yml,compose.ipv6.yml,compose.plugins-alias.yml,compose.shared-home.yml,compose.shared-host.yml,compose.agents.yml,compose.preflight.yml,compose.image-pin.yml,compose.home-mount.yml,compose.home-mount-ro.yml,Dockerfile.claude,entrypoint.sh,init-firewall.sh,ipv6-firewall.py,firewall-refresh.py,claude-project-audit.py,codex-launcher.sh,git-askpass.sh,validate-build-input.sh,install-apt-sources.sh,check-boundary-files.sh,packages.txt,requirements.txt,allowed-domains.txt,node-version.txt,codex-version.txt,empty.gitconfig} "$home/tools/c3c/" || {
       check "HOME_MOUNT が守っている領域を含むと止まる: RUN_DIR のコピーを作る" false
       return
     }

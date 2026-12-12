@@ -301,7 +301,7 @@ elif command -v podman >/dev/null 2>&1; then
   else
     status=1
   fi
-  # 検査用コンテナの override（compose.codex-preflight.yml、#163）。tty / stdin_open だけを false にし、他は本起動と同じ。
+  # 検査用コンテナの override（compose.preflight.yml、#163）。tty / stdin_open だけを false にし、他は本起動と同じ。
   # 承認記録の :ro と TTY/stdin 無効は provider の出力形式（短縮 / long syntax、false の省略）に
   # 依らず意味で検査する（compose_mount_is_ro / compose_tty_disabled）。
   if base=$(podman compose -f compose.yml config); then
@@ -334,7 +334,7 @@ elif command -v podman >/dev/null 2>&1; then
   else
     status=1
   fi
-  if merged=$(podman compose -f compose.yml -f compose.codex-preflight.yml config); then
+  if merged=$(podman compose -f compose.yml -f compose.preflight.yml config); then
     compose_tty_disabled <<<"$merged" || status=1
     compose_mount_is_ro /etc/c3c/claude-project-approved.json <<<"$merged" || status=1
     compose_mount_is_ro /etc/c3c/launch-identity.json <<<"$merged" || status=1
@@ -355,7 +355,7 @@ elif command -v podman >/dev/null 2>&1; then
   # 本起動の固定（#278 で --bypass に入れ、#281 ですべての本起動に広げた。pin_run_image()）: compose.image-pin.yml を
   # 重ねた config の image が C3C_IMAGE_REF の値になり、検査用の override（tty: false）と重ねても image が残ること。
   lint_pin_id=$(printf '0%.0s' {1..64})
-  for pin_stack in "compose.image-pin.yml" "compose.image-pin.yml compose.codex-preflight.yml"; do
+  for pin_stack in "compose.image-pin.yml" "compose.image-pin.yml compose.preflight.yml"; do
     pin_files=()
     for pin_f in $pin_stack; do pin_files+=(-f "$pin_f"); done
     if merged=$(C3C_IMAGE_REF="$lint_pin_id" podman compose -f compose.yml "${pin_files[@]}" config); then

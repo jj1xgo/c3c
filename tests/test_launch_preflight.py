@@ -22,7 +22,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[1]
 # codex-version.txt の fixture 値（#150 から審査は Codex の版に依存しない）。
 SUPPORTED = '0.156.0'
-PREFLIGHT_OVERRIDE = 'compose.codex-preflight.yml'
+PREFLIGHT_OVERRIDE = 'compose.preflight.yml'
 HASH_A = 'a' * 64
 
 # 実 Podman の代わり。状態ファイルで image の有無・label・検査用コンテナ（Claude の project 設定ゲート）の応答を
@@ -45,7 +45,7 @@ record = {'args': args, 'stdin': stdin,
                                                   'CLAUDE_PROJECT_APPROVAL_FILE', 'CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF',
                                                   'C3C_LAUNCH_IDENTITY_FILE')}}
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
-is_preflight = any(a.endswith('compose.codex-preflight.yml') for a in args)
+is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
     identity_path = os.environ['C3C_LAUNCH_IDENTITY_FILE']
     record['identity'] = {'exists': os.path.isfile(identity_path)}
@@ -151,7 +151,7 @@ elif args[:1] == ['compose']:
         state['managed'] = state.get('build_managed', '1')
         state['claude_label'] = state.get('build_claude_label', '1')
         save()
-    elif verb == 'run' and any(a.endswith('compose.codex-preflight.yml') for a in args):
+    elif verb == 'run' and any(a.endswith('compose.preflight.yml') for a in args):
         change_during_preflight()
         spec = state.get('claude_preflight', {})
         sys.stdout.write(spec.get('stdout', ''))

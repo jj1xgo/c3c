@@ -440,7 +440,7 @@ class ResolverConsistencyTests(ConfigCase):
         baseline_run, baseline_staged = self.run_and_capture(str(self.proj))
         for name in ('entrypoint.sh', 'init-firewall.sh', 'git-askpass.sh', 'validate-build-input.sh',
                      'Dockerfile.claude', 'claude-project-audit.py', 'codex-launcher.sh', 'install-apt-sources.sh', 'check-boundary-files.sh', 'ipv6-firewall.py', 'firewall-refresh.py',
-                     'compose.ipv6.yml', 'compose.codex-preflight.yml', 'compose.image-pin.yml', 'compose.home-mount.yml', 'compose.home-mount-ro.yml'):
+                     'compose.ipv6.yml', 'compose.preflight.yml', 'compose.image-pin.yml', 'compose.home-mount.yml', 'compose.home-mount-ro.yml'):
             (self.new / name).write_text('#!/bin/sh\nexit 99\n')
         run, staged = self.run_and_capture(str(self.proj))
         self.assertEqual(staged, baseline_staged, 'project 側の同名ファイルはステージされない')

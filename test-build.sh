@@ -1594,17 +1594,32 @@ run_codex_dir_launcher_tests() {
   ln -s "$home/.codex" "$home/codex-link"
   ln -s "$home/.codex-container" "$home/link-container"
 
-  # 拒否側: 通常起動は ERROR で compose に進まず、--check は FAIL
+  # 拒否側: 通常起動は ERROR で compose に進まず、--check は FAIL。3 番目以降の引数はランチャーへ渡す環境変数。
   reject_case() {
     local label="$1" value="$2"
     shift 2
+    reject_case_expect "$label" "$value" "" "$@"
+  }
+  # reject_case に加え、狙った検査で止まったことを、そのエラー文に固有の部分（$3）で見分ける（同じ値がほかの検査で
+  # 止まっても PASS にしない）。4 番目以降の引数はランチャーへ渡す環境変数。
+  reject_case_expect() {
+    local label="$1" value="$2" expect="$3"
+    shift 3
     run_launcher "$@" CODEX_DIR="$value"
     check "$label は ERROR で起動中止（rc=$rc）" \
       bash -c "[ $rc -ne 0 ] && printf '%s' \"\$0\" | grep -q 'ERROR' && printf '%s' \"\$0\" | grep -q 'CODEX_DIR' && [ ! -e '$root/compose-env' ]" "$out"
+    if [[ -n "$expect" ]]; then
+      # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェルの中で評価する
+      check "$label は狙った検査のエラー文で止まる" bash -c 'printf "%s" "$1" | grep -qF -- "$2"' _ "$out" "$expect"
+    fi
     printf '%s\n' "$out" >> "$LOG_FILE"
     run_launcher_check "$@" CODEX_DIR="$value"
     check "$label を --check は FAIL で報告する（rc=$rc）" \
       bash -c "[ $rc -ne 0 ] && printf '%s' \"\$0\" | grep -q 'ERROR' && printf '%s' \"\$0\" | grep -q '結果: FAIL'" "$out"
+    if [[ -n "$expect" ]]; then
+      # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェルの中で評価する
+      check "$label を --check も狙った検査のエラー文で報告する" bash -c 'printf "%s" "$1" | grep -qF -- "$2"' _ "$out" "$expect"
+    fi
     printf '%s\n' "$out" >> "$LOG_FILE"
   }
   reject_case "H1: 末尾 // の実 ~/.codex"        "$home/.codex//"
@@ -1663,21 +1678,46 @@ run_codex_dir_launcher_tests() {
   mkdir -p "$home/.codex/plugins"; ln -s "$home/.codex-container/plugins/cache" "$home/.codex/plugins/cache"
   reject_case "H27: ~/.codex/plugins/cache が CODEX_DIR の中への symlink"     "$home/.codex-container"
   rm -rf "$home/.codex/plugins"
+  # H28・H29 は、綴りと実体の重なりでは止まらない形にし、エラー文で途中の段（H28）と解決できない（H29）の検査を見分ける。
   rm -rf "$home/.codex"; ln -s "$home/.codex-container/mid" "$home/.codex"; ln -s "$root/outside-codex2" "$home/.codex-container/mid"
-  reject_case "H28: ~/.codex へ向かう途中の symlink が CODEX_DIR の中にある"   "$home/.codex-container"
+  reject_case_expect "H28: ~/.codex へ向かう途中の symlink が CODEX_DIR の中にある" "$home/.codex-container" \
+    "へ向かう解決の途中の段（$home/.codex-container/mid。"
   rm -f "$home/.codex" "$home/.codex-container/mid"
   ln -s "$home/.codex" "$home/.codex"
-  reject_case "H29: 解決できない（symlink のループの）~/.codex"                 "$home/.codex-container"
+  reject_case_expect "H29: 解決できない（symlink のループの）~/.codex"             "$home/.codex-container" \
+    "ホストの Codex の設定（HOME の .codex の $home/.codex）を解決できません"
   rm -f "$home/.codex"; mkdir -p "$home/.codex"
   # H30: CODEX_HOME の値に | があっても、比べる相手がずれない（表示名と値の区切りに | を使うので、値を表示名に入れない）。
   mkdir -p "$home/pp|/inner"
   reject_case "H30: | を含むホストの CODEX_HOME の親"                          "$home/pp|"                 CODEX_HOME="$home/pp|/inner"
+  # H31: 比べる相手の側（CODEX_HOME）が、CODEX_DIR の中のディレクトリを通って .. で出る形も止める（コンテナがそのディレクトリを
+  # symlink に差し替えると、.. の行き先が変わり、ホストの Codex が読む先を変えられる）。綴りと実体は CODEX_DIR と重ならないので、
+  # 止めるのは途中の段の検査だけ（H28 の symlink と別の枝。エラー文の段で見分ける）。
+  mkdir -p "$home/.codex-container/sub"
+  reject_case_expect "H31: CODEX_HOME が CODEX_DIR の中を通って .. で出る" "$home/.codex-container" \
+    "へ向かう解決の途中の段（$home/.codex-container/sub。" CODEX_HOME="$home/.codex-container/sub/../../host-codex-home"
+  rmdir "$home/.codex-container/sub"
   # H23・H24: .. の前に symlink がある値は、カーネルと同じ物理解決（cd -P）の実体をつなぎ、検査もその実体にする。論理的な
   # cd で link/.. を文字で畳むと、-d・-ef が見た実体と別のディレクトリ（ここではホストの ~/.codex・CODEX_HOME）を rw で
   # つなぐ（PR #285 の PR 後レビューの C1）。物理解決の実体はホストの設定ディレクトリではないので、起動は進む。
   # v21 と比べてつなぐ先が変わるので、通常の起動と --check は、両方の先を書いた WARNING を出す（移行の案内）。
+  # --check の対照（H23・H24 と H9〜H11 で使う。PR #285 の PR 後レビューの確認限定巡 1 の Codex Minor 2）: ほかの WARN の出どころ
+  # （プロジェクトの packages.txt・requirements.txt・allowed-domains.txt の欠け、~/.claude の 13 項目と .claude.json の欠け、
+  # イメージのハッシュラベルの欠け、CODEX_DIR のパーミッション）を除く。通常の値の --check は PASS、v21 とつなぐ先が変わる値だけが
+  # WARN になることで、移行の WARNING が --check の集計に効いたことを見分ける。13 項目は明示の起動で作り、ハッシュはプロジェクトの
+  # 設定ファイルを置いた後の起動から取る（偽の podman がその値をハッシュラベルとして返す）。
   local c1_real c1_logical
-  mkdir -p "$home/nested/level" "$home/nested/.codex" "$home/nested/host-codex-home"
+  local -a check_env=()
+  mkdir -p "$proj/.c3c" "$home/nested/level" "$home/nested/.codex" "$home/nested/host-codex-home"
+  : > "$proj/.c3c/packages.txt"; : > "$proj/.c3c/requirements.txt"; : > "$proj/.c3c/allowed-domains.txt"
+  chmod 700 "$home/.codex-container" "$home/nested/.codex" "$home/nested/host-codex-home"
+  run_launcher CODEX_DIR="$home/.codex-container"
+  check_env=(TEST_ASSET_HASH="$(sed -n 's/^ASSET_HASH=//p' "$root/compose-env")" TEST_BASE_IMAGE="$(sed -n 's/^BASE_IMAGE=//p' "$root/compose-env")")
+  run_launcher_check "${check_env[@]}" CODEX_DIR="$home/.codex-container"
+  # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェルの中で評価する
+  check "H23・H24 の対照: ほかの WARN を除いた通常の値の --check は PASS で終える（rc=$rc）" \
+    bash -c '[ "$1" -eq 0 ] && printf "%s" "$2" | grep -q "結果: PASS"' _ "$rc" "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
   ln -s "$home/nested/level" "$home/c1-link"
   for label in "H23: ~/link/../.codex|.codex|" "H24: ~/link/../<CODEX_HOME の名前>|host-codex-home|CODEX_HOME=$home/host-codex-home"; do
     value="${label#*|}"; label="${label%%|*}"
@@ -1694,8 +1734,8 @@ run_codex_dir_launcher_tests() {
     check "$label は v21 とつなぐ先が変わることを、両方の先を書いた WARNING で知らせる" \
       bash -c 'w=$(printf "%s" "$1" | grep "^WARNING: CODEX_DIR=.*symlink の後の \.\.") && [[ "$w" == *"（$2）"* && "$w" == *"v21 までは $3 に"* ]]' _ "$out" "$c1_real" "$c1_logical"
     printf '%s\n' "$out" >> "$LOG_FILE"
-    run_launcher_check "${c1_extra[@]}" CODEX_DIR="$home/c1-link/../$c1_name"
-    check "$label を --check は WARNING を出して WARN で終える（rc=$rc）" \
+    run_launcher_check "${check_env[@]}" "${c1_extra[@]}" CODEX_DIR="$home/c1-link/../$c1_name"
+    check "$label を --check は WARNING を出して WARN で終える（対照は PASS。rc=$rc）" \
       bash -c "[ $rc -eq 0 ] && printf '%s' \"\$0\" | grep -q '^WARNING: CODEX_DIR=.*symlink の後の \.\.' && printf '%s' \"\$0\" | grep -q '結果: WARN'" "$out"
     printf '%s\n' "$out" >> "$LOG_FILE"
   done
@@ -1711,9 +1751,12 @@ run_codex_dir_launcher_tests() {
     check "$label は symlink の後の .. の WARNING を出さない（v21 とつなぐ先が同じ）" \
       bash -c "! printf '%s' \"\$0\" | grep -q 'symlink の後の \.\.'" "$out"
     printf '%s\n' "$out" >> "$LOG_FILE"
-    run_launcher_check CODEX_DIR="$value"
-    check "$label を --check は最後まで診断して PASS/WARN で終える（rc=$rc）" \
-      bash -c "[ $rc -eq 0 ] && printf '%s' \"\$0\" | grep -qE '結果: (PASS|WARN)'" "$out"
+    # --check は上の対照と同じ形（ほかの WARN を除く）で、移行の WARNING を出さず PASS で終える。
+    run_launcher_check "${check_env[@]}" CODEX_DIR="$value"
+    check "$label を --check は最後まで診断して PASS で終える（rc=$rc）" \
+      bash -c "[ $rc -eq 0 ] && printf '%s' \"\$0\" | grep -q '結果: PASS'" "$out"
+    check "$label を --check も symlink の後の .. の WARNING を出さない" \
+      bash -c "! printf '%s' \"\$0\" | grep -q 'symlink の後の \.\.'" "$out"
     printf '%s\n' "$out" >> "$LOG_FILE"
   done
 

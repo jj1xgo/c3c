@@ -74,7 +74,7 @@ v22 で Codex の対話起動（`c3c codex`・`--agent codex`）と起動時 MCP
 **対象**: Codex 専用 home（`CODEX_DIR`）と既存 Claude 状態の共有。
 
 **保証する動作**: `CODEX_DIR` を設定したときだけ、その専用ディレクトリを `/home/node/.codex` に rw で
-載せる（未設定なら `/home/node/.codex` には `/dev/null` が載り、専用 home は無い）。`CODEX_DIR` の symlink と `..` はカーネルと同じ物理解決で実体にし、検査もつなぐのもその実体にする。ホストの Codex の設定ディレクトリ（実 `~/.codex` と、ホストのシェル環境の `CODEX_HOME`）と同一の実体か、重なる（含むか、その中にある）実体を指定した場合は拒否する。設定ディレクトリの中の `auth.json`・`config.toml`・`plugins/cache` の実体と重なる場合、設定ディレクトリへ向かう解決の途中の symlink と `..` で出るディレクトリを `CODEX_DIR` が含む場合、設定ディレクトリかその中の 3 項目を解決できない（symlink のループなど）場合、`CODEX_HOME` が相対パスの場合も、比べられないか差し替えられるので拒否する。コンテナの中の
+載せる（未設定なら `/home/node/.codex` には `/dev/null` が載り、専用 home は無い）。`CODEX_DIR` の symlink と `..` はカーネルと同じ物理解決で実体にし、検査もつなぐのもその実体にする。`CODEX_DIR` の実体が、ホストの Codex の設定ディレクトリ（実 `~/.codex` と、ホストのシェル環境の `CODEX_HOME`）と同一の実体の場合と、設定ディレクトリかその中の `auth.json`・`config.toml`・`plugins/cache` の綴りか実体と重なる（一致するか、含むか、その中にある）場合は拒否する（`CODEX_DIR` 側は実体、比べる相手の側は綴りと実体で比べる）。設定ディレクトリへ向かう解決の途中の symlink と `..` で出るディレクトリを `CODEX_DIR` が含む場合、設定ディレクトリかその中の 3 項目を解決できない（symlink のループなど）場合、`CODEX_HOME` が相対パスの場合も、比べられないか差し替えられるので拒否する。コンテナの中の
 Codex CLI（Claude のセッションから呼ぶ `codex exec` など）は、設定・認証・履歴等をこの専用 home に保存する。
 launcher は認証の本文を解析・表示・ホストから自動コピーしない。新規 ChatGPT 認証は
 [第0B-4](docs/superpowers/plans/2026-09-20-c3c-phase0b4-results.md) の専用 fixture で成立した。

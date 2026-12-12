@@ -973,8 +973,9 @@ guard_codex_dir() {
       done
     done
     # v21 までは論理的な cd（link/.. を文字で畳む）で解決した先をつないでいた。行き先が今と違う値（symlink の後に .. が
-    # ある値）は、起動は止めずに、つなぐ先が変わったことを知らせる（--check で移行を見つけられるように）。論理的な cd が
-    # 失敗する値は v21 でも起動できなかったので知らせない。
+    # ある値）は、起動は止めずに、つなぐ先が変わったことを知らせる（--check で移行を見つけられるように）。論理的な解決の
+    # 先が無い値は知らせない。bash は POSIX モードでなければ、論理的に畳んだ先に入れないとき渡された綴りのまま入り直すので、
+    # v21 も今と同じ物理解決の実体をつないでいた（下の cd -L も同じ実体を返し、比べると一致する）。
     local codex_dir_logical
     if codex_dir_logical="$(CDPATH='' cd -L -- "$CODEX_DIR" >/dev/null 2>&1 && pwd -P)"; then
       while [[ "$codex_dir_logical" == //* ]]; do codex_dir_logical="${codex_dir_logical#/}"; done

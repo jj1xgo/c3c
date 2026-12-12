@@ -439,7 +439,7 @@ class ResolverConsistencyTests(ConfigCase):
         self.use_new_layout()
         baseline_run, baseline_staged = self.run_and_capture(str(self.proj))
         for name in ('entrypoint.sh', 'init-firewall.sh', 'git-askpass.sh', 'validate-build-input.sh',
-                     'Dockerfile.claude', 'codex-mcp-audit.py', 'claude-project-audit.py', 'codex-launcher.sh', 'install-apt-sources.sh', 'check-boundary-files.sh', 'ipv6-firewall.py', 'firewall-refresh.py',
+                     'Dockerfile.claude', 'claude-project-audit.py', 'codex-launcher.sh', 'install-apt-sources.sh', 'check-boundary-files.sh', 'ipv6-firewall.py', 'firewall-refresh.py',
                      'compose.ipv6.yml', 'compose.codex-preflight.yml', 'compose.image-pin.yml', 'compose.home-mount.yml', 'compose.home-mount-ro.yml'):
             (self.new / name).write_text('#!/bin/sh\nexit 99\n')
         run, staged = self.run_and_capture(str(self.proj))
@@ -565,9 +565,8 @@ class BuildInputDefaultTests(ConfigCase):
     def test_bundled_defaults_are_the_contract_values(self):
         self.assertEqual((REPO / 'node-version.txt').read_bytes(), (DEFAULT_NODE + '\n').encode())
         self.assertEqual((REPO / 'codex-version.txt').read_bytes(), (DEFAULT_CODEX + '\n').encode())
-        # #150 から起動時審査は Codex の版に依存しない（launcher・helper に対応版の定数を持たない）。
+        # launcher は Codex の対応版の定数を持たない（#150。v22 で起動時審査そのものを外した）。
         self.assertNotIn('CODEX_SUPPORTED_VERSION', (REPO / 'c3c').read_text())
-        self.assertNotIn('SUPPORTED_VERSION', (REPO / 'codex-mcp-audit.py').read_text())
 
     def test_absent_files_use_bundled_defaults_in_both_layouts(self):
         hashes = {}

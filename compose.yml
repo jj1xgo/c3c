@@ -43,12 +43,10 @@ services:
       C3C_IPV6: "0"
       # 起動する CLI は Claude Code だけ（v22）。補間しない固定値なので、シェル環境・.c3c/env の CC_AGENT では
       # 変えられない（作り直していない古いイメージの entrypoint.sh も常に Claude の経路を通る）。
-      # 下の CC_CODEX_* は v21 の Codex の経路の名残で、CC_AGENT が claude の間は entrypoint.sh が読まない。
-      # 既定は「未設定のときだけ」（`${VAR-default}`）。`:-` だと明示した空文字が既定値に化け、entrypoint の
+      # v21 の Codex の経路の CC_CODEX_START_MODE・CC_CODEX_READ_ONLY は v22 で外した（渡さない）。
+      # 下の既定は「未設定のときだけ」（`${VAR-default}`）。`:-` だと明示した空文字が既定値に化け、entrypoint の
       # 空文字拒否に届かない（未設定のみ既定、空文字を含む不正値は拒否）。
       CC_AGENT: claude
-      CC_CODEX_START_MODE: ${CC_CODEX_START_MODE-run}
-      CC_CODEX_READ_ONLY: ${CC_CODEX_READ_ONLY-0}
       # Claude 経路の起動モード（#163）。preflight は project 設定ゲートの検査用コンテナ。launcher が
       # 明示 export する。未設定のときだけ run（空文字を含む不正値は entrypoint が拒否する）。
       CC_CLAUDE_START_MODE: ${CC_CLAUDE_START_MODE-run}
@@ -136,10 +134,6 @@ services:
       # コンテナ内から書き換えられると次回起動の自動承認を偽装できてしまうため。
       # 未設定時は /dev/null（SECRETS_DIR と同じオプトインパターン）。
       - ${MCP_APPROVAL_FILE:-/dev/null}:/etc/c3c/mcp-approved-hash:ro
-      # Codex の起動時 MCP 審査の承認記録（c3c 第1段階）。launcher が検査用コンテナの protocol を
-      # 人間に確認させた後にだけ書く JSON 1 文書。:ro 必須（コンテナ内から書き換えられると本起動の
-      # verify を偽装できる）。台帳ディレクトリ全体は載せない。未設定時は /dev/null（verify は空を拒否）。
-      - ${CODEX_MCP_APPROVAL_FILE:-/dev/null}:/etc/c3c/codex-mcp-approved.json:ro
       # Claude の project 設定ゲートの承認記録（#163）。launcher が全分岐で明示 export した値だけを使う。
       - ${CLAUDE_PROJECT_APPROVAL_FILE:-/dev/null}:/etc/c3c/claude-project-approved.json:ro
       # 起動の身元情報（#281）。launcher が本起動の直前にホストで作る 1 行の JSON（イメージ ID・プロジェクト名・

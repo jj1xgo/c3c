@@ -301,11 +301,11 @@ elif command -v podman >/dev/null 2>&1; then
   else
     status=1
   fi
-  # Codex の検査用 override（c3c 第1段階）。tty / stdin_open だけを false にし、他は本起動と同じ。
+  # 検査用コンテナの override（compose.codex-preflight.yml、#163）。tty / stdin_open だけを false にし、他は本起動と同じ。
   # 承認記録の :ro と TTY/stdin 無効は provider の出力形式（短縮 / long syntax、false の省略）に
   # 依らず意味で検査する（compose_mount_is_ro / compose_tty_disabled）。
   if base=$(podman compose -f compose.yml config); then
-    for target in /etc/c3c/codex-mcp-approved.json /etc/c3c/mcp-approved-hash /etc/c3c/claude-project-approved.json /etc/c3c/launch-identity.json /home/node/.gitconfig /home/node/.config/c3c/secrets; do
+    for target in /etc/c3c/mcp-approved-hash /etc/c3c/claude-project-approved.json /etc/c3c/launch-identity.json /home/node/.gitconfig /home/node/.config/c3c/secrets; do
       compose_mount_is_ro "$target" <<<"$base" || status=1
     done
     # 改名 第 2 段: 旧名のパスへのマウントが残っていないこと（v16 のイメージは旧パスを読まない）。
@@ -313,8 +313,6 @@ elif command -v podman >/dev/null 2>&1; then
       echo "ERROR: compose.yml に旧名のコンテナ内パス（/etc/claude-container・~/.config/claude-container）へのマウントが残っています" >&2
       status=1
     fi
-    grep -qE '^\s*CC_CODEX_START_MODE:' <<<"$base" \
-      || { echo "ERROR: compose.yml の environment に CC_CODEX_START_MODE がありません" >&2; status=1; }
     grep -qE '^\s*CC_CLAUDE_START_MODE:' <<<"$base" \
       || { echo "ERROR: compose.yml の environment に CC_CLAUDE_START_MODE がありません" >&2; status=1; }
     grep -qE '^\s*CC_CLAUDE_PERMISSION_MODE:' <<<"$base" \
@@ -338,7 +336,6 @@ elif command -v podman >/dev/null 2>&1; then
   fi
   if merged=$(podman compose -f compose.yml -f compose.codex-preflight.yml config); then
     compose_tty_disabled <<<"$merged" || status=1
-    compose_mount_is_ro /etc/c3c/codex-mcp-approved.json <<<"$merged" || status=1
     compose_mount_is_ro /etc/c3c/claude-project-approved.json <<<"$merged" || status=1
     compose_mount_is_ro /etc/c3c/launch-identity.json <<<"$merged" || status=1
   else

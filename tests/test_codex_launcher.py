@@ -3,7 +3,7 @@
 
 イメージでは /usr/local/bin/codex がこの起動口になり、名前で呼ぶ codex（Claude 経路の Bash ツール、
 ログインシェル、podman exec）が Codex 同梱 bubblewrap を選ぶよう PATH の先頭へ専用ディレクトリを足す。
-実物のスクリプトの固定パスを試験用コピーへ置換して実行する（tests/test_codex_entrypoint.py と同じ流儀）。
+実物のスクリプトの固定パスを試験用コピーへ置換して実行する（tests/test_entrypoint.py と同じ流儀）。
 Codex の実体は argv・PATH を記録する dummy。実 /usr/local・ホストの設定や認証には触れない。
 """
 
@@ -15,7 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / 'codex-launcher.sh'
-ENTRYPOINT = ROOT / 'entrypoint.sh'
+DOCKERFILE = ROOT / 'Dockerfile.claude'
 FIXED_BWRAP_DIR = '/usr/local/libexec/c3c/codex-bwrap'
 FIXED_CODEX_JS = '/usr/local/lib/node_modules/@openai/codex/bin/codex.js'
 MISSING_MESSAGE = 'ERROR: Codex 同梱の bubblewrap がありません。-b で再ビルドしてください。'
@@ -76,7 +76,7 @@ class CodexLauncherTest(unittest.TestCase):
         self.assertEqual(self.recorded_path(), str(self.bwrap_dir) + ':' + self.base_path)
 
     def test_keeps_path_unchanged_when_already_first(self):
-        # Codex 経路: entrypoint が先頭へ足した PATH をそのまま渡す（全段の PATH 一致を崩さない）。
+        # 先頭が既に同梱ディレクトリなら PATH を一字も変えない（起動口を重ねて通っても PATH が伸びない）。
         path = str(self.bwrap_dir) + ':' + self.base_path
         result = self.run_launcher('--version', path=path)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -129,13 +129,17 @@ class CodexLauncherTest(unittest.TestCase):
         self.real_bwrap.chmod(0o644)
         self.assert_refused('non-executable')
 
-    def test_fixed_values_match_entrypoint(self):
-        entrypoint = ENTRYPOINT.read_text()
-        match = re.search(r'^\s*CODEX_BWRAP_DIR=(\S+)$', entrypoint, re.M)
+    def test_fixed_values_match_dockerfile(self):
+        # 起動口が PATH の先頭へ足すディレクトリは、Dockerfile.claude の codex-bwrap の区間が固定リンクを置く
+        # ディレクトリと同じでなければならない（違えば起動口は欠落として止まるか、別の場所を見る）。
+        dockerfile = DOCKERFILE.read_text()
+        block = dockerfile[dockerfile.index('# >>> c3c codex-bwrap'):dockerfile.index('# <<< c3c codex-bwrap')]
+        match = re.search(r'const out = "([^"]+)";', block)
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1), FIXED_BWRAP_DIR)
-        self.assertIn('echo "' + MISSING_MESSAGE + '" >&2', entrypoint)
+        self.assertIn('link=' + FIXED_BWRAP_DIR + '/bwrap;', block)
         launcher = LAUNCHER.read_text()
+        self.assertIn('echo "' + MISSING_MESSAGE + '" >&2', launcher)
         self.assertRegex(launcher, r'(?m)^readonly CODEX_BWRAP_DIR=' + re.escape(FIXED_BWRAP_DIR) + '$')
         self.assertRegex(launcher, r'(?m)^readonly CODEX_JS=' + re.escape(FIXED_CODEX_JS) + '$')
         self.assertIn('echo "' + MISSING_MESSAGE + '" >&2', launcher)

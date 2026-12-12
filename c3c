@@ -2643,7 +2643,7 @@ check_mcp_approval() {
 #   - fixed:       常に $RUN_DIR 固定。プロジェクト側で上書き不可
 #                  （entrypoint.sh・init-firewall.sh・git-askpass.sh・Dockerfile.claude・
 #                    validate-build-input.sh・ipv6-firewall.py・firewall-refresh.py・
-#                    codex-mcp-audit.py・claude-project-audit.py・codex-launcher.sh・install-apt-sources.sh・
+#                    claude-project-audit.py・codex-launcher.sh・install-apt-sources.sh・
 #                    check-boundary-files.sh・固定 Compose override 群）
 #   - overridable: $PROJECT_CONF_DIR にあればそちらを、無ければ $RUN_DIR の同梱デフォルトを使う
 #                  （packages.txt・requirements.txt・allowed-domains.txt・node-version.txt・
@@ -2660,7 +2660,7 @@ resolve_asset_source() {
   ASSET_PATH=""
   ASSET_ORIGIN=""
   case "$name" in
-    entrypoint.sh | init-firewall.sh | git-askpass.sh | Dockerfile.claude | validate-build-input.sh | install-apt-sources.sh | check-boundary-files.sh | ipv6-firewall.py | firewall-refresh.py | codex-mcp-audit.py | claude-project-audit.py | codex-launcher.sh | compose.ipv6.yml | compose.plugins-alias.yml | compose.shared-home.yml | compose.shared-host.yml | compose.agents.yml | compose.home-mount.yml | compose.home-mount-ro.yml | compose.codex-preflight.yml | compose.image-pin.yml)
+    entrypoint.sh | init-firewall.sh | git-askpass.sh | Dockerfile.claude | validate-build-input.sh | install-apt-sources.sh | check-boundary-files.sh | ipv6-firewall.py | firewall-refresh.py | claude-project-audit.py | codex-launcher.sh | compose.ipv6.yml | compose.plugins-alias.yml | compose.shared-home.yml | compose.shared-host.yml | compose.agents.yml | compose.home-mount.yml | compose.home-mount-ro.yml | compose.codex-preflight.yml | compose.image-pin.yml)
       ASSET_PATH="$RUN_DIR/$name"
       ASSET_ORIGIN="fixed"
       ;;
@@ -2696,7 +2696,6 @@ ASSET_HASH_TARGETS=(
   init-firewall.sh
   ipv6-firewall.py
   firewall-refresh.py
-  codex-mcp-audit.py
   claude-project-audit.py
   codex-launcher.sh
   compose.ipv6.yml
@@ -2762,7 +2761,7 @@ stage_build_context() {
   rm -f -- "$BUILD_CONTEXT_DIR"/copilot-bwrap-shim.sh "$BUILD_CONTEXT_DIR"/copilot-launcher.sh "$BUILD_CONTEXT_DIR"/copilot-settings.json "$BUILD_CONTEXT_DIR"/copilot-version.txt
 
   local name
-  for name in entrypoint.sh init-firewall.sh ipv6-firewall.py firewall-refresh.py codex-mcp-audit.py claude-project-audit.py codex-launcher.sh git-askpass.sh validate-build-input.sh install-apt-sources.sh check-boundary-files.sh; do
+  for name in entrypoint.sh init-firewall.sh ipv6-firewall.py firewall-refresh.py claude-project-audit.py codex-launcher.sh git-askpass.sh validate-build-input.sh install-apt-sources.sh check-boundary-files.sh; do
     resolve_asset_source "$name"
     cp "$ASSET_PATH" "$BUILD_CONTEXT_DIR/$name"
   done
@@ -3417,10 +3416,6 @@ if [[ $BYPASS -eq 1 ]]; then
   echo "INFO: Claude を bypass mode（--permission-mode bypassPermissions）で起動します。" >&2
 fi
 
-# compose.yml に v21 の Codex の承認記録のマウント（${CODEX_MCP_APPROVAL_FILE:-/dev/null}）が残る間は、
-# シェル環境の値を渡さないよう空にして export する（マウントと一緒に外す）。
-CODEX_MCP_APPROVAL_FILE=""
-export CODEX_MCP_APPROVAL_FILE
 # Claude の project 設定ゲートの変数は、launcher の値だけを export する（env 由来の値を使わない）。
 CLAUDE_PROJECT_APPROVAL_FILE=""
 CC_CLAUDE_START_MODE=run

@@ -285,7 +285,7 @@ def diagnose(args):
             relevant = (any(provenance_values(item['labels'])[0])
                         or any(IMAGE_NAME.fullmatch(n) for n in item['names']))
         else:
-            # io.c3c. の前方一致にはしない（io.c3c.codex-audit-protocol 等は既存の全イメージに付く）。旧 label の
+            # io.c3c. の前方一致にはしない（io.c3c.claude-project-audit-protocol 等は既存の全イメージに付く）。旧 label の
             # 前方一致は改名 第 2 段で外した（旧版のプロジェクトイメージは上の legacy_only() で示す）。
             relevant = (any(k in item['labels'] for k in NEW_LABELS)
                         or any(IMAGE_NAME.fullmatch(n) for n in item['history']))

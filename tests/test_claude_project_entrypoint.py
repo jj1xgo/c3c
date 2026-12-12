@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """entrypoint の Claude project 設定ゲート（#163）の回帰試験。
 
-tests/test_codex_entrypoint.py の EntrypointCase（固定パスを試験用コピーへ置換する fixture）を使う。
+tests/test_entrypoint.py の EntrypointCase（固定パスを試験用コピーへ置換する fixture）を使う。
 helper は実物の claude-project-audit.py。確認の応答は専用 PTY から /dev/tty へ流す。
 """
 
@@ -13,7 +13,7 @@ import subprocess
 import termios
 import unittest
 
-from test_codex_entrypoint import EntrypointCase, ROOT
+from test_entrypoint import EntrypointCase, ROOT
 
 HOOKS = {'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'echo hi'}]}]}}
 
@@ -46,9 +46,7 @@ class ClaudeProjectEntrypointCase(EntrypointCase):
     def run_claude(self, mode=None, tty_answer=None):
         if tty_answer is None:
             return self.run_entrypoint('claude', claude_mode=mode)
-        self.state_path.write_text(json.dumps(self.state))
         self.record.write_text('')
-        self.calls.write_text('')
         env = dict(self.env, CC_AGENT='claude')
         if mode is not None:
             env['CC_CLAUDE_START_MODE'] = mode

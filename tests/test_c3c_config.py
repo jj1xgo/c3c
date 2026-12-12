@@ -864,5 +864,91 @@ class BuildInputDefaultTests(ConfigCase):
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
         self.assertNotIn('Copilot', check.stdout + check.stderr)
 
+
+class RemovedHostPluginsTests(ConfigCase):
+    """v22 で外した CODEX_HOST_PLUGINS（ホストの Codex plugin の共有）が残っていれば止める（空と 0 は止めない）。"""
+
+    REMOVED = 'ERROR: c3c v22 で CODEX_HOST_PLUGINS（ホストの Codex plugin の共有）を外しました'
+    NO_HOST_PLUGINS = 'ホストの plugin は読めなくなります'
+    IGNORED_KEY = 'キー CODEX_HOST_PLUGINS は c3c が解釈しないため無視します'
+
+    def write_env(self, extra):
+        (self.new / 'env').write_text(f'CODEX_DIR={self.codex_dir}\n' + extra)
+
+    def removed_lines(self, text):
+        return [line for line in text.splitlines() if self.REMOVED in line]
+
+    def assert_stops(self, result, label=''):
+        self.assertEqual(result.returncode, 1, label + ': ' + result.stdout + result.stderr)
+        self.assert_no_containers()
+        self.assertIn(self.REMOVED, result.stderr, label)
+        self.assertIn(self.NO_HOST_PLUGINS, result.stderr, label)
+
+    def test_env_line_stops_launch_and_build(self):
+        self.write_env('CODEX_HOST_PLUGINS=1\n')
+        for args in ((str(self.proj),), ('-b', str(self.proj))):
+            with self.subTest(args=args):
+                self.assert_stops(self.run_c3c(*args), ' '.join(args))
+
+    def test_shell_env_stops_launch(self):
+        self.assert_stops(self.run_c3c(str(self.proj), env_extra={'CODEX_HOST_PLUGINS': '1'}))
+
+    def test_check_reports_error_and_continues(self):
+        self.write_env('CODEX_HOST_PLUGINS=1\n')
+        result = self.run_check('c3c', self.proj)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        found = self.removed_lines(result.stdout)
+        self.assertEqual(len(found), 1, result.stdout)
+        self.assertIn(self.NO_HOST_PLUGINS, result.stdout)
+        at = lines.index(found[0])
+        self.assertTrue(any('IPv6 設定' in line for line in lines[at + 1:]), '後続の診断が続く: ' + result.stdout)
+        self.assert_no_containers()
+
+    def test_check_reports_shell_env_once_even_without_targets(self):
+        other = self.root / 'other'
+        other.mkdir()
+        env = {'CODEX_HOST_PLUGINS': '1'}
+        for label, args in (('empty ledger', ()), ('two targets', (str(self.proj), str(other)))):
+            with self.subTest(case=label):
+                result = self.run_c3c('--check', *args, env_extra=env)
+                self.assertEqual(result.returncode, 1, label + ': ' + result.stdout + result.stderr)
+                self.assertEqual(len(self.removed_lines(result.stdout + result.stderr)), 1, result.stdout + result.stderr)
+                if not args:
+                    self.assertIn('検査対象: 0 プロジェクト', result.stdout)
+                self.assert_no_containers()
+
+    def test_empty_and_zero_do_not_stop(self):
+        for value in ('', '0'):
+            with self.subTest(where='.c3c/env', value=value):
+                self.write_env(f'CODEX_HOST_PLUGINS={value}\n')
+                result = self.run_c3c(str(self.proj))
+                self.assert_single_run(result, 'claude')
+                self.assertIn(self.IGNORED_KEY, result.stderr)
+                self.assertNotIn(self.REMOVED, result.stderr)
+        self.write_env('')
+        for value in ('', '0'):
+            with self.subTest(where='shell', value=value):
+                result = self.run_c3c(str(self.proj), env_extra={'CODEX_HOST_PLUGINS': value})
+                self.assert_single_run(result, 'claude')
+                self.assertNotIn(self.REMOVED, result.stderr)
+
+    def test_other_values_and_duplicate_lines_stop(self):
+        for extra in ('CODEX_HOST_PLUGINS=true\n', 'CODEX_HOST_PLUGINS="0"\n',
+                      'CODEX_HOST_PLUGINS=0\nCODEX_HOST_PLUGINS=1\n', 'CODEX_HOST_PLUGINS=1\nCODEX_HOST_PLUGINS=0\n'):
+            with self.subTest(env=extra):
+                self.write_env(extra)
+                self.assert_stops(self.run_c3c(str(self.proj)), extra)
+
+    def test_clean_is_not_blocked(self):
+        self.write_env('CODEX_HOST_PLUGINS=1\n')
+        result = self.run_c3c('--clean', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_plugins_override_is_never_passed(self):
+        result = self.run_c3c(str(self.proj))
+        run = self.assert_single_run(result, 'claude')
+        self.assertFalse(any(a.endswith('compose.codex-plugins.yml') for a in run['args']), run['args'])
+
 if __name__ == '__main__':
     unittest.main()

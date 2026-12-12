@@ -189,7 +189,7 @@ compose_tty_disabled() {
   return 0
 }
 
-# 9 ファイル同時の compose config（stdin）に、plugin 別名・指示ファイルの共有・AGENTS_DIR・Codex キャッシュ・
+# 8 ファイル同時の compose config（stdin）に、plugin 別名・指示ファイルの共有・AGENTS_DIR・
 # HOME_MOUNT_RO の :ro mount、HOME_MOUNT の rw mount と IPv6 の network_mode が残っていることを確かめる
 # （override のマージで消えていないこと）。
 # 部分一致だと /home/node/.agents-x のような別の target でも通るので、mount は target の完全一致で
@@ -198,14 +198,14 @@ compose_tty_disabled() {
 compose_merged_overrides_ok() {
   local merged target rc=0
   merged=$(cat)
-  for target in /tmp/lint-plugins-alias /home/node/lint-shared-home /tmp/lint-shared-host /home/node/.agents /home/node/.codex/plugins/cache /home/node/lint-home-mount-ro; do
+  for target in /tmp/lint-plugins-alias /home/node/lint-shared-home /tmp/lint-shared-host /home/node/.agents /home/node/lint-home-mount-ro; do
     compose_mount_is_ro "$target" <<<"$merged" \
-      || { echo "ERROR: compose の 9 ファイル同時 config に :ro の '$target' がありません（override のマージで消えています）" >&2; rc=1; }
+      || { echo "ERROR: compose の 8 ファイル同時 config に :ro の '$target' がありません（override のマージで消えています）" >&2; rc=1; }
   done
   compose_mount_is_rw /home/node/lint-home-mount <<<"$merged" \
-    || { echo "ERROR: compose の 9 ファイル同時 config に rw の '/home/node/lint-home-mount' がありません（override のマージで消えたか :ro になっています）" >&2; rc=1; }
+    || { echo "ERROR: compose の 8 ファイル同時 config に rw の '/home/node/lint-home-mount' がありません（override のマージで消えたか :ro になっています）" >&2; rc=1; }
   grep -qE -- "^[[:space:]]*network_mode:[[:space:]]*['\"]?pasta:-g,fe80::1['\"]?[[:space:]]*\$" <<<"$merged" \
-    || { echo "ERROR: compose の 9 ファイル同時 config に IPv6 の network_mode がありません（override のマージで消えています）" >&2; rc=1; }
+    || { echo "ERROR: compose の 8 ファイル同時 config に IPv6 の network_mode がありません（override のマージで消えています）" >&2; rc=1; }
   return "$rc"
 }
 
@@ -280,8 +280,8 @@ elif command -v podman >/dev/null 2>&1; then
     status=1
   fi
   # 指示ファイル・スキルの追加共有 override（#99）と HOME_MOUNT（#259）。source と destination は
-  # launcher が export するので lint ではダミー値を与える。9 ファイル同時のマージで plugin 別名・
-  # IPv6・3 本の指示ファイル別名 volume・Codex キャッシュ・2 本の HOME_MOUNT が消えないことも見る。
+  # launcher が export するので lint ではダミー値を与える。8 ファイル同時のマージで plugin 別名・
+  # IPv6・3 本の指示ファイル別名 volume・2 本の HOME_MOUNT が消えないことも見る。
   SHARED_MOUNT=/tmp CLAUDE_SHARED_HOME_PATH=/home/node/lint-shared-home \
     podman compose -f compose.yml -f compose.shared-home.yml config >/dev/null || status=1
   SHARED_MOUNT=/tmp CLAUDE_SHARED_HOST_PATH=/tmp/lint-shared-host \
@@ -298,12 +298,6 @@ elif command -v podman >/dev/null 2>&1; then
   if merged=$(C3C_HOME_MOUNT_RO_SOURCE=/tmp C3C_HOME_MOUNT_RO_TARGET=/home/node/lint-home-mount-ro \
       podman compose -f compose.yml -f compose.home-mount-ro.yml config); then
     compose_mount_is_ro /home/node/lint-home-mount-ro <<<"$merged" || status=1
-  else
-    status=1
-  fi
-  # ホストの Codex plugin キャッシュ共有。target の :ro を provider の出力形式に依らず意味で検査する。
-  if merged=$(C3C_CODEX_PLUGINS_SOURCE=/tmp podman compose -f compose.yml -f compose.codex-plugins.yml config); then
-    compose_mount_is_ro /home/node/.codex/plugins/cache <<<"$merged" || status=1
   else
     status=1
   fi
@@ -351,12 +345,12 @@ elif command -v podman >/dev/null 2>&1; then
     status=1
   fi
   if merged=$(CLAUDE_PLUGINS_HOST_PATH=/tmp/lint-plugins-alias SHARED_MOUNT=/tmp \
-      CLAUDE_SHARED_HOME_PATH=/home/node/lint-shared-home CLAUDE_SHARED_HOST_PATH=/tmp/lint-shared-host AGENTS_DIR=/tmp C3C_CODEX_PLUGINS_SOURCE=/tmp \
+      CLAUDE_SHARED_HOME_PATH=/home/node/lint-shared-home CLAUDE_SHARED_HOST_PATH=/tmp/lint-shared-host AGENTS_DIR=/tmp \
       C3C_HOME_MOUNT_SOURCE=/tmp C3C_HOME_MOUNT_TARGET=/home/node/lint-home-mount \
       C3C_HOME_MOUNT_RO_SOURCE=/tmp C3C_HOME_MOUNT_RO_TARGET=/home/node/lint-home-mount-ro \
       podman compose -f compose.yml -f compose.ipv6.yml -f compose.plugins-alias.yml \
         -f compose.shared-home.yml -f compose.shared-host.yml -f compose.agents.yml \
-        -f compose.codex-plugins.yml -f compose.home-mount.yml -f compose.home-mount-ro.yml config); then
+        -f compose.home-mount.yml -f compose.home-mount-ro.yml config); then
     compose_merged_overrides_ok <<<"$merged" || status=1
   else
     status=1
@@ -378,7 +372,7 @@ elif command -v podman >/dev/null 2>&1; then
   done
   # ${VAR:?} の fail-closed 検査（#98 の CLAUDE_PLUGINS_HOST_PATH と同じ理由）。
   # HOME_MOUNT の 2 本は 1 ファイル 2 変数なので、検査する変数だけを欠き、もう片方にはダミー値を与える。
-  for pair in compose.shared-home.yml:CLAUDE_SHARED_HOME_PATH compose.shared-host.yml:CLAUDE_SHARED_HOST_PATH compose.agents.yml:AGENTS_DIR compose.codex-plugins.yml:C3C_CODEX_PLUGINS_SOURCE \
+  for pair in compose.shared-home.yml:CLAUDE_SHARED_HOME_PATH compose.shared-host.yml:CLAUDE_SHARED_HOST_PATH compose.agents.yml:AGENTS_DIR \
               compose.home-mount.yml:C3C_HOME_MOUNT_SOURCE compose.home-mount.yml:C3C_HOME_MOUNT_TARGET \
               compose.home-mount-ro.yml:C3C_HOME_MOUNT_RO_SOURCE compose.home-mount-ro.yml:C3C_HOME_MOUNT_RO_TARGET \
               compose.image-pin.yml:C3C_IMAGE_REF; do

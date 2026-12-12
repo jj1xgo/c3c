@@ -44,9 +44,9 @@ services:
       # 起動する CLI は Claude Code だけ（v22）。補間しない固定値なので、シェル環境・.c3c/env の CC_AGENT では
       # 変えられない（作り直していない古いイメージの entrypoint.sh も常に Claude の経路を通る）。
       # v21 の Codex の起動モードと read-only の値は v22 で外した（渡さない）。
+      CC_AGENT: claude
       # 下の既定は「未設定のときだけ」（`${VAR-default}`）。`:-` だと明示した空文字が既定値に化け、entrypoint の
       # 空文字拒否に届かない（未設定のみ既定、空文字を含む不正値は拒否）。
-      CC_AGENT: claude
       # Claude 経路の起動モード（#163）。preflight は project 設定ゲートの検査用コンテナ。launcher が
       # 明示 export する。未設定のときだけ run（空文字を含む不正値は entrypoint が拒否する）。
       CC_CLAUDE_START_MODE: ${CC_CLAUDE_START_MODE-run}

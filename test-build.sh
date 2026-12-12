@@ -1179,7 +1179,7 @@ run_launcher_tests() {
   check "entrypoint（CC_AGENT は claude だけ・記録の置き場・秘密の export・Claude の起動引数・compose との契約）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_entrypoint.py"
   check "entrypoint の Claude project 設定ゲート（preflight の fd3 分離・enum・再照合・TTY 確認・秘密より前）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_entrypoint.py"
   check "Codex 同梱 bubblewrap の解決（npm の nested/hoisted/legacy・x64/arm64・欠落/実行不能/target 外/help 4 項目の fail-closed）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_bwrap.py"
-  check "Codex 起動口（同梱 bubblewrap の PATH 先頭化・冪等・空 PATH・引数と終了コードの透過・欠落/dangling/実行不能の fail-closed・entrypoint との固定値一致）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_launcher.py"
+  check "Codex 起動口（同梱 bubblewrap の PATH 先頭化・冪等・空 PATH・引数と終了コードの透過・欠落/dangling/実行不能の fail-closed・Dockerfile.claude との固定値一致）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_launcher.py"
   check "lint の compose config 検査（provider 差: 短縮 / long syntax、:ro と TTY 無効）" bash "${SCRIPT_DIR}/tests/test-lint-compose-checks.sh"
   check "lint の ruff の検査（無い・必須・版違い・版の読み取り・引数・終了コード・対象の集め方・配線）" bash "${SCRIPT_DIR}/tests/test-lint-ruff.sh"
   run_base_image_launcher_tests
@@ -1597,11 +1597,12 @@ run_codex_dir_launcher_tests() {
   # 拒否側: 通常起動は ERROR で compose に進まず、--check は FAIL
   reject_case() {
     local label="$1" value="$2"
-    run_launcher CODEX_DIR="$value"
+    shift 2
+    run_launcher "$@" CODEX_DIR="$value"
     check "$label は ERROR で起動中止（rc=$rc）" \
       bash -c "[ $rc -ne 0 ] && printf '%s' \"\$0\" | grep -q 'ERROR' && printf '%s' \"\$0\" | grep -q 'CODEX_DIR' && [ ! -e '$root/compose-env' ]" "$out"
     printf '%s\n' "$out" >> "$LOG_FILE"
-    run_launcher_check CODEX_DIR="$value"
+    run_launcher_check "$@" CODEX_DIR="$value"
     check "$label を --check は FAIL で報告する（rc=$rc）" \
       bash -c "[ $rc -ne 0 ] && printf '%s' \"\$0\" | grep -q 'ERROR' && printf '%s' \"\$0\" | grep -q '結果: FAIL'" "$out"
     printf '%s\n' "$out" >> "$LOG_FILE"
@@ -1622,6 +1623,13 @@ run_codex_dir_launcher_tests() {
   mkdir -p "$home/.codex"
   # H8: 存在しないパス → 既存の ERROR
   reject_case "H8: 存在しない CODEX_DIR"            "$home/no-such-dir"
+  # H12〜H14: ホストのシェル環境の CODEX_HOME（ホストの Codex の設定ディレクトリ）と同じ実体も、~/.codex と同じ理由で拒否する
+  mkdir -p "$home/host-codex-home"; ln -s "$home/host-codex-home" "$home/hch-link"
+  reject_case "H12: ホストの CODEX_HOME と同じディレクトリ"   "$home/host-codex-home" CODEX_HOME="$home/host-codex-home"
+  reject_case "H13: ホストの CODEX_HOME への symlink"        "$home/hch-link"        CODEX_HOME="$home/host-codex-home"
+  reject_case "H14: ~/ 始まりのホストの CODEX_HOME"           "$home/host-codex-home" CODEX_HOME="~/host-codex-home"
+  run_launcher CODEX_HOME="$home/host-codex-home" CODEX_DIR="$home/.codex-container"
+  check "H15: ホストの CODEX_HOME と別の専用ディレクトリは起動が進む（rc=$rc）" [ "$rc" -eq 0 ]
 
   # 通過側: 正規化済み絶対パスが compose へ渡る（正規化を実装しないと落ちる対照）
   expected="$(cd "$home/.codex-container" && pwd -P)"
@@ -2742,9 +2750,52 @@ SHIM
     for value in '~/cxtop' '~/cxtop/codex' '~/cxtop/codex/skills' '~/cxtop/codex/plugins'; do
       printf '%s=%s\n' "$key" "$value" > "$proj/.c3c/env"
       hm_expect_reject "$key" "ホストの ~/.codex が symlink のとき、その実体と重なると止まる: $key=$value"
+      check "ホストの ~/.codex が symlink のとき、止まる理由は ~/.codex の実体との重なり: $key=$value" \
+        bash -c 'grep -F "ERROR:" <<< "$1" | grep -F "秘密か認証の置き場" | grep -qF "$2/cxtop/codex）"' _ "$out" "$real_home"
     done
   done
   rm -- "$home/.codex"
+
+  # ~/.codex が普通のディレクトリで、中の項目が HOME の中の別の場所への symlink のとき（dotfiles を stow などで置く形）も、
+  # 認証（auth.json）と設定（config.toml）は秘密と認証の置き場として、plugin のキャッシュ（plugins/cache）は rw だけを
+  # 止める守っている領域として、実体と重なる値を止める（v21 は plugins/cache だけを守っていた）。
+  mkdir -p "$home/.codex" "$home/cxp/cache" "$home/cxa" "$home/cxc"
+  printf '{}\n' > "$home/cxa/auth.json"; printf '\n' > "$home/cxc/config.toml"
+  ln -s "$home/cxp" "$home/.codex/plugins"
+  ln -s "$home/cxa/auth.json" "$home/.codex/auth.json"
+  ln -s "$home/cxc/config.toml" "$home/.codex/config.toml"
+  for pair in 'HOME_MOUNT|~/cxp' 'HOME_MOUNT|~/cxa' 'HOME_MOUNT_RO|~/cxa' 'HOME_MOUNT|~/cxc' 'HOME_MOUNT_RO|~/cxc'; do
+    printf '%s=%s\n' "${pair%%|*}" "${pair#*|}" > "$proj/.c3c/env"
+    hm_expect_reject "${pair%%|*}" "ホストの ~/.codex の中の項目が symlink のとき、その実体と重なると止まる: ${pair%%|*}=${pair#*|}"
+  done
+  # plugin のキャッシュは秘密ではないので、HOME_MOUNT_RO では止めない（v21 と同じ）。
+  printf 'HOME_MOUNT_RO=~/cxp\n' > "$proj/.c3c/env"
+  hm_expect_accept "ホストの ~/.codex の plugin のキャッシュの実体は HOME_MOUNT_RO なら止めない" "$real_home/cxp" /home/node/cxp HOME_MOUNT_RO
+  rm -rf -- "${home:?}/.codex" "${home:?}/cxp" "${home:?}/cxa" "${home:?}/cxc"
+
+  # ホストのシェル環境の CODEX_HOME（ホストの Codex の設定ディレクトリを別の場所にする）も、~/.codex と同じに守る。
+  mkdir -p "$home/chome/plugins/cache"
+  for key in HOME_MOUNT HOME_MOUNT_RO; do
+    for value in '~/chome' '~/chome/plugins'; do
+      printf '%s=%s\n' "$key" "$value" > "$proj/.c3c/env"
+      run_launcher CODEX_HOME="$home/chome"
+      check "ホストの CODEX_HOME と重なると止まる: $key=$value（起動）" \
+        bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（$4/chome）" && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root" "$real_home"
+      printf '%s\n' "$out" >> "$LOG_FILE"
+      run_launcher_check CODEX_HOME="$home/chome"
+      check "ホストの CODEX_HOME と重なると止まる: $key=$value（--check）" \
+        bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（$3/chome）"' _ "$rc" "$out" "$real_home"
+    done
+  done
+  printf 'HOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
+  run_launcher CODEX_HOME="$home/chome"
+  check "ホストの CODEX_HOME と重ならない HOME_MOUNT は通る" bash -c '[ "$1" = 0 ]' _ "$rc"
+  # 末尾の / は比べる側（home_mount_forms()）が正規化するので、ここで落とさない（CODEX_HOME=/ が空になって漏れる）。
+  run_launcher CODEX_HOME=/
+  check "ホストの CODEX_HOME が / なら、どの HOME_MOUNT とも重なって止まる" \
+    bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（/）"' _ "$rc" "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  rm -rf -- "${home:?}/chome"
 
   # HOME_MOUNT と HOME_MOUNT_RO の重なり
   for pair in '~/data/pair|~/data/pair' '~/d|~/d/g' '~/d/g|~/d' '~/f|~/f/l' '~/s1|~/s2'; do

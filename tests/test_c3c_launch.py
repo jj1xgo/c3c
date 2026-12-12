@@ -638,6 +638,8 @@ class CheckMigrationInfoTests(LaunchCase):
     """--check の入口移行案内と、対象0件・複数件・FAIL 併存・欠落清掃の契約（旧入口の WARN は削除済み）。"""
 
     INFO = '[INFO] 入口: v21 までの c3c claude / c3c codex / --agent / --read-only は v22 で外しました'
+    # Codex を起動していた外部の呼び出しを Claude の書き方へ直させない（v22 の c3c は Claude を起動するため）。
+    CODEX_CALLS = 'Codex を起動していたもの（c3c codex …・--agent codex・--read-only）は外してください'
 
     def test_check_reports_migration_info_without_mutating_projects_or_home(self):
         self.conf.rename(self.proj / '.c3c')
@@ -671,6 +673,7 @@ class CheckMigrationInfoTests(LaunchCase):
         result = self.run_legacy('--check')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(self.INFO, result.stdout)
+        self.assertIn(self.CODEX_CALLS, result.stdout)
         self.assertNotIn('WARNING: 旧入口', result.stdout + result.stderr)
         self.assertIn('検査対象: 0 プロジェクト', result.stdout)
         self.assertEqual(self.snapshot(self.home), before)
@@ -1097,6 +1100,43 @@ class ImageLayoutGateTests(LaunchCase):
         self.assertIn('io.c3c.image-layout', result.stderr)
         self.assertNotIn('[y/N]', result.stdout + result.stderr)
 
+    def test_rebuild_passes_the_gate(self):
+        self.use_old_image()
+        result = self.run_c3c('-b', str(self.proj))
+        self.assert_single_run(result)
+        self.assertEqual(len(self.compose_calls('build')), 1)
+
+    def test_absent_image_is_not_checked(self):
+        # 未ビルドなら run_explicit_build() が label 付きで作る（#248）。ゲートは既存イメージだけを見る。
+        self.state['image_exists'] = False
+        result = self.run_c3c(str(self.proj))
+        self.assert_single_run(result)
+
+    def test_layout_2_image_is_rejected_with_rebuild_hint(self):
+        # #241: 記録の置き場を分ける前（label 2）のイメージは古い Claude Code で名前が黙って無視されるので止める
+        self.state['image_exists'] = True
+        self.state['layout'] = '2'
+        result = self.run_c3c(str(self.proj))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('今の c3c のコンテナ内の配置に対応していません', result.stderr)
+        self.assertIn('必要な値 3', result.stderr)
+        self.assertIn('-b で再ビルド', result.stderr)
+        self.assertEqual(self.compose_calls(), [])
+        check = self.run_c3c('--check', str(self.proj))
+        self.assertNotEqual(check.returncode, 0)
+        self.assertIn('結果: FAIL', check.stdout)
+        self.assertIn('-b で再ビルド', check.stdout + check.stderr)
+        rebuilt = self.run_c3c('-b', str(self.proj))
+        self.assert_single_run(rebuilt)
+
+    def test_check_reports_fail_without_writing(self):
+        self.use_old_image()
+        before = self.snapshot(self.home)
+        result = self.run_c3c('--check', str(self.proj))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('io.c3c.image-layout', result.stdout + result.stderr)
+        self.assertIn('結果: FAIL', result.stdout)
+        self.assertEqual(self.snapshot(self.home), before)
 
 
 class ClaudeManagedSettingsGateTests(LaunchCase):

@@ -421,14 +421,14 @@ class EntryResolutionTests(LaunchCase):
         link = self.root / 'abs-bin' / 'c3c'
         link.parent.mkdir()
         link.symlink_to(self.c3c)
-        self.assert_run_dir(self.run_entry(link, 'claude', str(self.proj), cwd=self.home))
+        self.assert_run_dir(self.run_entry(link, str(self.proj), cwd=self.home))
 
     def test_relative_symlink_from_another_directory(self):
         link = self.root / 'rel-bin' / 'c3c'
         link.parent.mkdir()
         link.symlink_to(Path('..') / 'runner' / 'c3c')
         # cwd は link の親の兄弟にしない（相対リンクを cwd 基準で解いた偶然の一致を防ぐ）。
-        self.assert_run_dir(self.run_entry(link, 'claude', str(self.proj), cwd=self.root))
+        self.assert_run_dir(self.run_entry(link, str(self.proj), cwd=self.root))
 
     def test_two_hop_symlink(self):
         first = self.root / 'hop1' / 'c3c'
@@ -437,34 +437,31 @@ class EntryResolutionTests(LaunchCase):
         second = self.root / 'hop2' / 'c3c'
         second.parent.mkdir()
         second.symlink_to(Path('..') / 'hop1' / 'c3c')
-        self.assert_run_dir(self.run_entry(second, 'claude', str(self.proj), cwd=self.root))
+        self.assert_run_dir(self.run_entry(second, str(self.proj), cwd=self.root))
 
     def test_invocation_via_path_without_bash_prefix(self):
         link = self.root / 'path-bin' / 'c3c'
         link.parent.mkdir()
         link.symlink_to(Path('..') / 'runner' / 'c3c')
         env_extra = {'PATH': str(link.parent) + ':' + self.env['PATH']}
-        result = self.run_entry('c3c', 'claude', str(self.proj), cwd=self.root, env_extra=env_extra, command_prefix=())
+        result = self.run_entry('c3c', str(self.proj), cwd=self.root, env_extra=env_extra, command_prefix=())
         self.assert_run_dir(result)
 
     def test_bash_dot_slash_in_runner_directory(self):
-        result = self.run_entry('./c3c', 'claude', str(self.proj), cwd=self.runner)
+        result = self.run_entry('./c3c', str(self.proj), cwd=self.runner)
         self.assert_run_dir(result)
 
     def test_dangling_symlink_is_an_explicit_error(self):
         link = self.root / 'dangling' / 'c3c'
         link.parent.mkdir()
         link.symlink_to(Path('..') / 'nowhere' / 'c3c')
-        result = self.run_entry(link, 'claude', str(self.proj), cwd=self.home)
+        result = self.run_entry(link, str(self.proj), cwd=self.home)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.calls, [])
 
     def test_legacy_name_via_relative_symlink_uses_the_c3c_contract(self):
         # 旧名の外部 symlink でも新 parser・同じアセット基点を使う（旧 parser は復活させない）。
-        result = self.run_legacy('claude', str(self.proj))
-        self.assert_run_dir(result)
-        result = self.run_legacy(str(self.proj))
-        self.assert_run_dir(result)
+        self.assert_run_dir(self.run_legacy(str(self.proj)))
 
 
 class ParserTests(LaunchCase):
@@ -712,7 +709,7 @@ class CheckMigrationInfoTests(LaunchCase):
         record = store / ('0' * 64 + '.json')
         record.write_text('{"schema":1,"agent":"codex"}\n')
         self.approve_codex()
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertTrue((self.state_dir / 'projects').exists())
         result = self.run_c3c('--clean', str(self.proj))
@@ -814,7 +811,7 @@ class LauncherRewriteTests(LaunchCase):
         # 古いバイト位置から読んで壊れる（2026-11-09 に「予期しないトークン `fi'」で観測）。
         self.state['rewrite_launcher'] = str(self.launcher)
         self.state['run_rc'] = 17
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
         self.assertEqual(len(self.main_runs()), 1)
         self.assertNotIn('構文エラー', result.stderr)
@@ -824,7 +821,7 @@ class LauncherRewriteTests(LaunchCase):
         # イメージが無いときのビルドも top-level から呼ぶので、その間の書き換えにも耐える。
         self.state = {'image_exists': False, 'preflight': {'stdout': protocol()},
                       'rewrite_launcher': str(self.launcher)}
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertEqual(len(self.compose_calls('build')), 1)
         self.assertNotIn('構文エラー', result.stderr)
@@ -834,7 +831,7 @@ class LauncherRewriteTests(LaunchCase):
         # state directory は $HOME から算出して .c3c/env を読む前に固定する（#39）。
         (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nHOME={self.root}/evil\n'
                                        f'CC_STATE_DIR={self.root}/evil\n')
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertIn(str(self.proj), (self.state_dir / 'projects').read_text())
         self.assertFalse((self.root / 'evil').exists())
@@ -857,7 +854,7 @@ class GitconfigSourceTests(LaunchCase):
         self.assertEqual(path.stat().st_size, 0)
 
     def test_unset_uses_the_bundled_empty_file(self):
-        run = self.assert_single_run(self.run_c3c('claude', str(self.proj)), 'claude')
+        run = self.assert_single_run(self.run_c3c(str(self.proj)), 'claude')
         self.assertEqual(run['env']['C3C_GITCONFIG_SOURCE'], str(self.empty()))
         self.assertIsNone(run['env']['GITCONFIG_FILE'])
 
@@ -865,17 +862,17 @@ class GitconfigSourceTests(LaunchCase):
         gitconfig = self.root / 'host.gitconfig'
         gitconfig.write_text('[user]\n\tname = x\n')
         self.append_env(f'GITCONFIG_FILE={gitconfig}')
-        run = self.assert_single_run(self.run_c3c('claude', str(self.proj)), 'claude')
+        run = self.assert_single_run(self.run_c3c(str(self.proj)), 'claude')
         self.assertEqual(run['env']['C3C_GITCONFIG_SOURCE'], str(gitconfig))
 
     def test_host_environment_value_is_ignored(self):
-        result = self.run_c3c('claude', str(self.proj), env_extra={'C3C_GITCONFIG_SOURCE': '/etc/shadow'})
+        result = self.run_c3c(str(self.proj), env_extra={'C3C_GITCONFIG_SOURCE': '/etc/shadow'})
         run = self.assert_single_run(result, 'claude')
         self.assertEqual(run['env']['C3C_GITCONFIG_SOURCE'], str(self.empty()))
 
     def test_env_file_cannot_set_the_source(self):
         self.append_env('C3C_GITCONFIG_SOURCE=/etc/shadow')
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         run = self.assert_single_run(result, 'claude')
         self.assertEqual(run['env']['C3C_GITCONFIG_SOURCE'], str(self.empty()))
         self.assertIn('解釈しないため無視', result.stderr)
@@ -895,7 +892,7 @@ class GitconfigSourceTests(LaunchCase):
                     path.unlink()
                 path.write_text('')
                 breaker(path)
-                result = self.run_c3c('claude', str(self.proj))
+                result = self.run_c3c(str(self.proj))
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('empty.gitconfig', result.stderr)
                 self.assert_no_containers()
@@ -919,7 +916,7 @@ class GitconfigSourceTests(LaunchCase):
         gitconfig = self.root / 'a:b.gitconfig'
         gitconfig.write_text('')
         self.append_env(f'GITCONFIG_FILE={gitconfig}')
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('~/.gitconfig の bind 元', result.stderr)
         self.assert_no_containers()
@@ -929,7 +926,7 @@ class GitconfigSourceTests(LaunchCase):
         colon_runner = self.root / 'a:b'
         colon_runner.mkdir()
         copy_tree_keeping_symlinks(REPO, colon_runner)
-        result = self.run_entry(colon_runner / 'c3c', 'claude', str(self.proj))
+        result = self.run_entry(colon_runner / 'c3c', str(self.proj))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('~/.gitconfig の bind 元', result.stderr)
         self.assert_no_containers()
@@ -960,7 +957,7 @@ class LegacyStateLaunchTests(LaunchCase):
     def test_normal_launch_warns_and_leaves_legacy_untouched(self):
         legacy = self.make_legacy_state()
         before = self.snapshot(legacy)
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertIn('WARNING: 旧 state', result.stderr)
         self.assertEqual(self.snapshot(legacy), before)
@@ -969,7 +966,7 @@ class LegacyStateLaunchTests(LaunchCase):
     def test_launch_hint_can_be_followed_after_the_launch(self):
         # 起動が新 state を作った後でも、案内の mv -T を順に打てば旧が新の名前へ移る（入れ子にならない）。
         legacy = self.make_legacy_state()
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         token = r'(?:\\.|[^\s\\])+'
         commands = re.findall(rf'mv -T -- {token} {token}', result.stderr)
         self.assertEqual(len(commands), 2, result.stderr)
@@ -1013,7 +1010,7 @@ class ImageLayoutGateTests(LaunchCase):
 
     def test_claude_launch_rejects_old_image_before_compose(self):
         self.use_old_image()
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('io.c3c.image-layout', result.stderr)
         self.assertIn('-b', result.stderr)
@@ -1023,7 +1020,7 @@ class ImageLayoutGateTests(LaunchCase):
         # ホストの .mcp.json 承認の対話より前に止める（承認に答えさせてから -b を案内しない）。
         self.use_old_image()
         (self.proj / '.mcp.json').write_text('{"mcpServers": {"s": {"command": "x"}}}\n')
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('io.c3c.image-layout', result.stderr)
         self.assertNotIn('[y/N]', result.stdout + result.stderr)
@@ -1039,21 +1036,21 @@ class ImageLayoutGateTests(LaunchCase):
 
     def test_rebuild_passes_the_gate(self):
         self.use_old_image()
-        result = self.run_c3c('claude', '-b', str(self.proj))
+        result = self.run_c3c('-b', str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertEqual(len(self.compose_calls('build')), 1)
 
     def test_absent_image_is_not_checked(self):
         # 未ビルドなら run_explicit_build() が label 付きで作る（#248）。ゲートは既存イメージだけを見る。
         self.state['image_exists'] = False
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
 
     def test_layout_2_image_is_rejected_with_rebuild_hint(self):
         # #241: 記録の置き場を分ける前（label 2）のイメージは古い Claude Code で名前が黙って無視されるので止める
         self.state['image_exists'] = True
         self.state['layout'] = '2'
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('今の c3c のコンテナ内の配置に対応していません', result.stderr)
         self.assertIn('必要な値 3', result.stderr)
@@ -1063,7 +1060,7 @@ class ImageLayoutGateTests(LaunchCase):
         self.assertNotEqual(check.returncode, 0)
         self.assertIn('結果: FAIL', check.stdout)
         self.assertIn('-b で再ビルド', check.stdout + check.stderr)
-        rebuilt = self.run_c3c('claude', '-b', str(self.proj))
+        rebuilt = self.run_c3c('-b', str(self.proj))
         self.assert_single_run(rebuilt, 'claude')
 
     def test_check_reports_fail_without_writing(self):
@@ -1090,7 +1087,7 @@ class ClaudeManagedSettingsGateTests(LaunchCase):
 
     def test_managed_settings_label_missing_stops_before_compose(self):
         self.use_image_without_managed_settings()
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('io.c3c.claude-managed-settings', result.stderr)
         self.assertIn('-b で再ビルドしてください（#243）', result.stderr)
@@ -1098,12 +1095,12 @@ class ClaudeManagedSettingsGateTests(LaunchCase):
 
     def test_managed_settings_label_present_proceeds(self):
         self.state['managed'] = '1'
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
 
     def test_managed_settings_build_flag_skips(self):
         self.use_image_without_managed_settings()
-        result = self.run_c3c('claude', '-b', str(self.proj))
+        result = self.run_c3c('-b', str(self.proj))
         self.assertNotIn('io.c3c.claude-managed-settings', result.stderr)
         self.assert_single_run(result, 'claude')
         self.assertEqual(len(self.compose_calls('build')), 1)
@@ -1111,7 +1108,7 @@ class ClaudeManagedSettingsGateTests(LaunchCase):
     def test_managed_settings_image_absent_skips(self):
         self.state['image_exists'] = False
         self.state['managed'] = ''
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertNotIn('io.c3c.claude-managed-settings', result.stderr)
         self.assert_single_run(result, 'claude')
 
@@ -1124,7 +1121,7 @@ class ClaudeManagedSettingsGateTests(LaunchCase):
 
     def test_managed_settings_inspect_failure_stops(self):
         self.state['managed_inspect_rc'] = 125
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('managed settings への対応を確認できません', result.stderr)
         self.assertEqual(self.compose_calls(), [])
@@ -1155,7 +1152,7 @@ class ClaudeManagedSettingsGateTests(LaunchCase):
     def test_managed_settings_no_extra_image_exists(self):
         # 判定は guard_image_layout() が取った podman image exists の rc を使い、呼び直さない（LY-7）。
         # 回数は変更前の c3c（8cd1b5e）で数えた値。
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertEqual(len(self.image_exists_calls()), IMAGE_EXISTS_CALLS_CLAUDE_LAUNCH)
 
@@ -1175,12 +1172,12 @@ class ClaudeBypassTests(LaunchCase):
         return [c for c in self.calls if c['args'][:2] == ['image', 'exists']]
 
     def test_bypass_reaches_main_run(self):
-        result = self.run_c3c('claude', '--bypass', str(self.proj))
+        result = self.run_c3c('--bypass', str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertEqual(self.main_runs()[0]['env']['CC_CLAUDE_PERMISSION_MODE'], 'bypass')
         self.assertIn('INFO: Claude を bypass mode', result.stderr)
         (self.root / 'calls').unlink()
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertEqual(self.main_runs()[0]['env']['CC_CLAUDE_PERMISSION_MODE'], 'auto')
         self.assertNotIn('INFO: Claude を bypass mode', result.stderr)
@@ -1200,7 +1197,7 @@ class ClaudeBypassTests(LaunchCase):
         self.assertEqual(self.main_runs()[0]['env']['CC_CLAUDE_PERMISSION_MODE'], 'auto')
 
     def test_bypass_option_errors(self):
-        self.assert_rc2(self.run_c3c('claude', '--bypass', '--bypass', str(self.proj)), '--bypass は 1 回だけ指定してください。')
+        self.assert_rc2(self.run_c3c('--bypass', '--bypass', str(self.proj)), '--bypass は 1 回だけ指定してください。')
         for args in (['--bypass', '--clean', str(self.proj)], ['--bypass', '--clean'],
                      ['--check', '--clean-missing', '--bypass']):
             with self.subTest(args=args):
@@ -1217,7 +1214,7 @@ class ClaudeBypassTests(LaunchCase):
                 self.state.update(state)
                 if (self.root / 'calls').exists():
                     (self.root / 'calls').unlink()
-                result = self.run_c3c('claude', '--bypass', str(self.proj))
+                result = self.run_c3c('--bypass', str(self.proj))
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.main_runs(), [])
                 if label == 'inspect fails':
@@ -1225,18 +1222,18 @@ class ClaudeBypassTests(LaunchCase):
                 else:
                     self.assertIn('io.c3c.claude-permission-mode-support', result.stderr)
                     self.assertIn('-b で再ビルドしてください（#278）', result.stderr)
-                result = self.run_c3c('claude', str(self.proj))
+                result = self.run_c3c(str(self.proj))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.state.pop('permission_mode_inspect_rc', None)
         # -b は既存イメージ（label なし）の事前検査を飛ばし、作り直したイメージ（label あり）を固定して起動する。
         # 作り直したイメージにも label が無ければ、固定の検査（Task 6）で止まる。
         self.state['permission_mode_support'] = ''
         self.state['build_permission_mode_support'] = '1'
-        result = self.run_c3c('claude', '-b', '--bypass', str(self.proj))
+        result = self.run_c3c('-b', '--bypass', str(self.proj))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.state['permission_mode_support'] = ''
         self.state['build_permission_mode_support'] = ''
-        result = self.run_c3c('claude', '-b', '--bypass', str(self.proj))
+        result = self.run_c3c('-b', '--bypass', str(self.proj))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(self.main_runs(), [])
         self.state['permission_mode_support'] = ''
@@ -1251,13 +1248,13 @@ class ClaudeBypassTests(LaunchCase):
         self.assertNotIn('Claude bypass mode', result.stdout)
 
     def test_bypass_launch_does_not_add_image_exists_calls(self):
-        result = self.run_c3c('claude', '--bypass', str(self.proj))
+        result = self.run_c3c('--bypass', str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertEqual(len(self.image_exists_calls()), IMAGE_EXISTS_CALLS_CLAUDE_LAUNCH)
 
     def test_bypass_pins_main_run_to_checked_image_id(self):
         self.state['image_id'] = 'cd' * 32
-        result = self.run_c3c('claude', '--bypass', str(self.proj))
+        result = self.run_c3c('--bypass', str(self.proj))
         self.assert_single_run(result, 'claude')
         run = self.main_runs()[0]
         self.assertEqual(len(self.pin_args(run)), 1, run['args'])
@@ -1291,14 +1288,14 @@ class ClaudeBypassTests(LaunchCase):
                 for key in ('pinned_label', 'pinned_layout', 'pinned_managed', 'image_id', 'pin_output', 'pin_inspect_rc'):
                     self.state.pop(key, None)
                 self.state.update(state)
-                result = self.run_c3c('claude', '--bypass', str(self.proj))
+                result = self.run_c3c('--bypass', str(self.proj))
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(self.main_runs(), [])
 
     def test_rebuild_bypass_pins_after_build(self):
-        for label, args, state in (('-b', ('claude', '-b', '--bypass'), {}),
-                                   ('unbuilt', ('claude', '--bypass'), {'image_exists': False})):
+        for label, args, state in (('-b', ('-b', '--bypass'), {}),
+                                   ('unbuilt', ('--bypass',), {'image_exists': False})):
             with self.subTest(case=label):
                 self.state.update(state)
                 self.state['image_id'] = 'ef' * 32
@@ -1352,7 +1349,7 @@ class RunImagePinTests(LaunchCase):
                 for key in ('image_id', 'pin_output', 'pin_inspect_rc'):
                     self.state.pop(key, None)
                 self.state.update(state)
-                result = self.run_c3c('claude', str(self.proj))
+                result = self.run_c3c(str(self.proj))
                 run = self.assert_single_run(result, 'claude')
                 self.assertEqual(self.pin_args(run), [], run['args'])
                 self.assertEqual(run['env']['C3C_IMAGE_REF'], '')
@@ -1363,7 +1360,7 @@ class RunImagePinTests(LaunchCase):
             for key in ('image_id', 'pin_output', 'pin_inspect_rc'):
                 self.state.pop(key, None)
             (self.runner / 'compose.image-pin.yml').unlink()
-            result = self.run_c3c('claude', str(self.proj))
+            result = self.run_c3c(str(self.proj))
             self.assertNotEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.main_runs(), [])
             self.assertIn('compose.image-pin.yml', result.stderr)
@@ -1379,14 +1376,14 @@ class RunImagePinTests(LaunchCase):
 
     def test_shell_value_cannot_choose_pinned_id(self):
         self.state['image_id'] = '12' * 32
-        result = self.run_c3c('claude', str(self.proj),
+        result = self.run_c3c(str(self.proj),
                               env_extra={'C3C_IMAGE_REF': 'evil', 'RUN_IMAGE_PIN_ARGS': '-f /evil.yml'})
         run = self.assert_single_run(result, 'claude')
         self.assertEqual(len(self.pin_args(run)), 1, run['args'])
         self.assertNotIn('/evil.yml', run['args'])
         self.assertEqual(run['env']['C3C_IMAGE_REF'], '12' * 32)
         self.state['image_id'] = '34' * 32
-        result = self.run_c3c('claude', '--bypass', str(self.proj), env_extra={'C3C_IMAGE_REF': 'evil'})
+        result = self.run_c3c('--bypass', str(self.proj), env_extra={'C3C_IMAGE_REF': 'evil'})
         self.assert_single_run(result, 'claude')
         self.assertEqual(self.main_runs()[0]['env']['C3C_IMAGE_REF'], '34' * 32)
 
@@ -1539,7 +1536,7 @@ class LaunchIdentityTests(LaunchCase):
 
     def test_identity_image_id_null_when_not_pinned(self):
         self.state['pin_inspect_rc'] = 125
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         run, path, doc = self.main_identity(result)
         self.assertIsNone(doc['image_id'])
         self.assertEqual(doc['project_name'], self.project_name())
@@ -1559,12 +1556,12 @@ class LaunchIdentityTests(LaunchCase):
         rc, reference = reference_fingerprint(self.conf, self.env)
         self.assertEqual(rc, 0)
         self.assertRegex(reference, r'^[0-9a-f]{64}$')
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertEqual(self.main_identity(result)[2]['project_config_sha256'], reference)
         shutil.rmtree(self.conf)
         self.conf.mkdir()
         self.assertEqual(reference_fingerprint(self.conf, self.env), (0, EMPTY_C3C_FINGERPRINT))
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertEqual(self.main_identity(result)[2]['project_config_sha256'], EMPTY_C3C_FINGERPRINT)
 
     def test_identity_fingerprint_null_cases(self):
@@ -1582,7 +1579,7 @@ class LaunchIdentityTests(LaunchCase):
                     (self.conf / 'fp-unreadable').write_text('secret\n')
                     (self.conf / 'fp-unreadable').chmod(0)
                 self.assertNotEqual(reference_fingerprint(self.conf, self.env)[0], 0)
-                result = self.run_c3c('claude', str(self.proj))
+                result = self.run_c3c(str(self.proj))
                 run, path, doc = self.main_identity(result)
                 self.assertIsNone(doc['project_config_sha256'])
                 self.assertEqual(doc['project_name'], self.project_name())
@@ -1597,7 +1594,7 @@ class LaunchIdentityTests(LaunchCase):
         rc, reference = reference_fingerprint(self.conf, dict(self.env, PATH=path))
         self.assertEqual(rc, 0)  # 参照のコマンドは symlink の一覧の段の失敗を隠す
         self.assertRegex(reference, r'^[0-9a-f]{64}$')
-        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+        result = self.run_c3c(str(self.proj), env_extra={'PATH': path})
         self.assertIsNone(self.main_identity(result)[2]['project_config_sha256'])
 
     def test_identity_env_created_at_first_snapshot_is_read(self):
@@ -1615,7 +1612,7 @@ class LaunchIdentityTests(LaunchCase):
                                  '  fi ;;\n'
                                  'esac\n'
                                  'exec ' + real + ' "$@"\n')
-        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+        result = self.run_c3c(str(self.proj), env_extra={'PATH': path})
         self.assertTrue(marker.exists())
         run, _, doc = self.main_identity(result)
         self.assertEqual(run['env']['TZ'], 'Etc/GMT+7', result.stderr)
@@ -1707,18 +1704,18 @@ class LaunchIdentityTests(LaunchCase):
         (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nEXTRA_MOUNT={alias}\n')
         prefix = ('unshare', '--user', '--map-root-user', '--mount', 'bash', '-c',
                   'mount --bind "$1" "$2" && shift 2 && exec bash "$@"', 'sh', str(local), str(alias))
-        result = self.run_entry(self.c3c, 'claude', str(self.proj), command_prefix=prefix)
+        result = self.run_entry(self.c3c, str(self.proj), command_prefix=prefix)
         self.assert_withheld(result, 'EXTRA_MOUNT')
 
     def test_identity_path_cannot_be_injected(self):
         (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nC3C_LAUNCH_IDENTITY_FILE=/evil\n')
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertIn('キー C3C_LAUNCH_IDENTITY_FILE は c3c が解釈しないため無視します', result.stderr)
         run, path, doc = self.main_identity(result)
         self.assertTrue(path.startswith(str(self.identity_dir()) + '/launch.'), path)
         (self.home / '.local/state').mkdir(parents=True, exist_ok=True)
         (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nEXTRA_MOUNT={self.home / ".local/state"}\n')
-        result = self.run_c3c('claude', str(self.proj), env_extra={'C3C_LAUNCH_IDENTITY_FILE': '/evil'})
+        result = self.run_c3c(str(self.proj), env_extra={'C3C_LAUNCH_IDENTITY_FILE': '/evil'})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         (run,) = self.main_runs()
         self.assertEqual(run['env']['C3C_LAUNCH_IDENTITY_FILE'], '')
@@ -1727,7 +1724,7 @@ class LaunchIdentityTests(LaunchCase):
         directory = self.identity_dir()
         directory.mkdir(parents=True)
         (directory / 'launch.other').write_text('x')
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         run, path, doc = self.main_identity(result)
         self.assertNotEqual(path, str(directory / 'launch.other'))
         self.assertEqual((directory / 'launch.other').read_text(), 'x')
@@ -1735,7 +1732,7 @@ class LaunchIdentityTests(LaunchCase):
 
     def test_identity_removed_after_failed_run(self):
         self.state['run_rc'] = 3
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertEqual(result.returncode, 3, result.stderr)
         (run,) = self.main_runs()
         self.assertTrue(run['identity']['exists'], run)
@@ -1746,7 +1743,7 @@ class LaunchIdentityTests(LaunchCase):
         for sig in ('INT', 'TERM', 'HUP'):
             with self.subTest(signal=sig):
                 self.state['signal_parent'] = sig
-                result = self.run_c3c('claude', str(self.proj))
+                result = self.run_c3c(str(self.proj))
                 self.assertEqual(result.returncode, SIGNAL_EXIT[sig], result.stderr)
                 (run,) = self.main_runs()
                 self.assertTrue(run['identity']['exists'], run)
@@ -1770,7 +1767,7 @@ class LaunchIdentityTests(LaunchCase):
                     left.unlink()  # 前の回に残ったものを数えない
                 self.state['signal_group'] = {'sender': sender, 'signals': list(signals), 'gap': gap,
                                               'helper': str(helper)}
-                result = self.run_c3c('claude', str(self.proj))
+                result = self.run_c3c(str(self.proj))
                 # 2 つの信号が本起動の終わる前に揃うと、bash は番号の小さい HUP の trap を先に走らせる。
                 self.assertIn(result.returncode, {SIGNAL_EXIT[s] for s in signals}, result.stderr)
                 (run,) = self.main_runs()
@@ -1793,7 +1790,7 @@ class LaunchIdentityTests(LaunchCase):
             for sig in ('INT', 'TERM', 'HUP'):
                 with self.subTest(path=label, signal=sig):
                     self.state.update({'signal_parent': sig, 'run_linger': 0.5, 'linger_out': str(out)})
-                    result = self.run_c3c('claude', str(self.proj), env_extra=env_extra)
+                    result = self.run_c3c(str(self.proj), env_extra=env_extra)
                     self.assertEqual(json.loads(out.read_text()), {'launcher_gone_after': None}, result.stderr)
                     self.assertEqual(result.returncode, SIGNAL_EXIT[sig], result.stderr)
                     self.assertEqual(len(self.main_runs()), 1)
@@ -1810,7 +1807,7 @@ class LaunchIdentityTests(LaunchCase):
                 path = self.fake_command('rm', '#!/bin/sh\n'
                                          'case "$*" in */launch-identity/*) kill -s ' + sig + ' 0 ;; esac\n'
                                          'exec ' + real + ' "$@"\n')
-                result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+                result = self.run_c3c(str(self.proj), env_extra={'PATH': path})
                 (run,) = self.main_runs()
                 self.assertTrue(run['identity']['exists'], run)
                 self.assertEqual(self.launch_files(), [])
@@ -1818,7 +1815,7 @@ class LaunchIdentityTests(LaunchCase):
 
     def test_identity_removed_when_creation_fails_midway(self):
         path = self.fake_mktemp('exit 1')
-        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+        result = self.run_c3c(str(self.proj), env_extra={'PATH': path})
         self.assert_withheld(result)
 
     def test_identity_removed_when_signal_arrives_before_publish(self):
@@ -1826,7 +1823,7 @@ class LaunchIdentityTests(LaunchCase):
             with self.subTest(signal=sig):
                 path = self.fake_mktemp('pid=${f##*launch.}; pid=${pid%%.*}\n'
                                         'kill -s ' + sig + ' "$pid"\nsleep 0.5\nprintf \'%s\\n\' "$f"')
-                result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+                result = self.run_c3c(str(self.proj), env_extra={'PATH': path})
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.main_runs(), [])
                 time.sleep(1)
@@ -1837,13 +1834,13 @@ class LaunchIdentityTests(LaunchCase):
         if os.geteuid() == 0:
             self.skipTest('root は mode 400 のファイルにも書ける')
         path = self.fake_mktemp('chmod 400 "$f"\nprintf \'%s\\n\' "$f"')
-        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': path})
+        result = self.run_c3c(str(self.proj), env_extra={'PATH': path})
         self.assert_withheld(result)
 
     def test_identity_withheld_when_dir_cannot_be_made(self):
         self.state_dir.mkdir(parents=True)
         (self.state_dir / 'launch-identity').write_text('')
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         (run,) = self.main_runs()
         self.assertFalse(run['env']['C3C_LAUNCH_IDENTITY_FILE'], run['env'])
@@ -1873,7 +1870,7 @@ class LaunchIdentityTests(LaunchCase):
                     store.mkdir(parents=True)
                     self.identity_dir().symlink_to(outside)
                 before = self.outside_tree(outside)
-                result = self.run_c3c('claude', str(self.proj))
+                result = self.run_c3c(str(self.proj))
                 self.assert_withheld(result, 'symlink')
                 self.assertEqual(self.outside_tree(outside), before)
 
@@ -1908,7 +1905,7 @@ class LaunchIdentityTests(LaunchCase):
                   '  fi ;;\n'
                   'esac\n'
                   'exec ' + shutil.which('mkdir') + ' "$@"\n')
-        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': self.fake_command('mkdir', script)})
+        result = self.run_c3c(str(self.proj), env_extra={'PATH': self.fake_command('mkdir', script)})
         self.assertTrue(marker.exists())
         self.assert_withheld_outside_kept(result, outside, before)
 
@@ -1928,7 +1925,7 @@ class LaunchIdentityTests(LaunchCase):
                   'esac\n'
                   "printf '%s\\n' \"$out\"\n"
                   'exit $rc\n')
-        result = self.run_c3c('claude', str(self.proj), env_extra={'PATH': self.fake_command('stat', script)})
+        result = self.run_c3c(str(self.proj), env_extra={'PATH': self.fake_command('stat', script)})
         self.assertTrue(marker.exists())
         self.assert_withheld_outside_kept(result, outside, before)
 
@@ -1938,7 +1935,7 @@ class LaunchIdentityTests(LaunchCase):
         outside.mkdir()
         self.state['swap_store_on_run'] = {'store': str(self.state_dir / 'launch-identity'), 'outside': str(outside),
                                            'project': self.project_name()}
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(list((outside / self.project_name()).glob('launch.*.decoy'))), 1)
         self.assertIn('WARNING: 起動の身元情報のファイルを削除できません', result.stderr)
@@ -2054,7 +2051,7 @@ class BaseImageRefreshTests(LaunchCase):
         return next(i for i, c in enumerate(self.calls) if predicate(c))
 
     def test_rebuild_pulls_base_before_build(self):
-        result = self.run_c3c('claude', '-b', str(self.proj))
+        result = self.run_c3c('-b', str(self.proj))
         self.assert_single_run(result, 'claude')
         (pull,) = self.pull_calls()
         self.assertEqual(pull['args'], ['pull', 'docker.io/library/debian:stable'])
@@ -2073,7 +2070,7 @@ class BaseImageRefreshTests(LaunchCase):
         for value, expected in cases.items():
             with self.subTest(value=value):
                 (self.conf / 'base-image.txt').write_text(value + '\n')
-                result = self.run_c3c('claude', '-b', str(self.proj))
+                result = self.run_c3c('-b', str(self.proj))
                 run = self.assert_single_run(result, 'claude')
                 (pull,) = self.pull_calls()
                 self.assertEqual(pull['args'], ['pull', expected])
@@ -2084,21 +2081,21 @@ class BaseImageRefreshTests(LaunchCase):
     def test_base_image_drift_compares_normalized(self):
         # #248 より前のイメージは短い名前を記録している。正規化して比べ、同じベースなら WARNING を出さない。
         self.state['base_image_label'] = 'debian:stable'
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertNotIn('ベースイメージの設定', result.stderr)
         self.state['base_image_label'] = 'docker.io/library/debian:stable'
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertNotIn('ベースイメージの設定', result.stderr)
         # 違うベースなら、正規化しても WARNING が出る。
         self.state['base_image_label'] = 'docker.io/library/debian:testing'
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertIn('ベースイメージの設定', result.stderr)
 
     def test_pull_failure_stops_before_compose(self):
         self.state['pull_rc'] = 125
-        result = self.run_c3c('claude', '-b', str(self.proj))
+        result = self.run_c3c('-b', str(self.proj))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('docker.io/library/debian:stable をレジストリから取り直せませんでした', result.stderr)
         self.assertIn('終了コード 125', result.stderr)
@@ -2107,7 +2104,7 @@ class BaseImageRefreshTests(LaunchCase):
 
     def test_build_failure_message(self):
         self.state['build_rc'] = 3
-        result = self.run_c3c('claude', '-b', str(self.proj))
+        result = self.run_c3c('-b', str(self.proj))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('podman compose build の終了コード 3', result.stderr)
         self.assertEqual(self.main_runs(), [])
@@ -2115,7 +2112,7 @@ class BaseImageRefreshTests(LaunchCase):
     def test_absent_image_builds_explicitly_claude(self):
         # .claude も .mcp.json も無い Claude の経路（ゲートなし）でも、compose の暗黙のビルドに頼らない。
         self.state['image_exists'] = False
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertEqual(len(self.pull_calls()), 1)
         self.assertEqual(len(self.compose_calls('build')), 1)
@@ -2126,7 +2123,7 @@ class BaseImageRefreshTests(LaunchCase):
     def test_absent_image_pull_failure_does_not_run(self):
         self.state['image_exists'] = False
         self.state['pull_rc'] = 125
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('をレジストリから取り直せませんでした', result.stderr)
         self.assertEqual(self.compose_calls(), [])
@@ -2141,7 +2138,7 @@ class BaseImageRefreshTests(LaunchCase):
         self.assertEqual(preflight['env']['BASE_IMAGE'], 'docker.io/library/debian:testing')
 
     def test_existing_image_without_rebuild_does_not_pull(self):
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertEqual(self.pull_calls(), [])
         self.assertEqual(self.compose_calls('build'), [])
@@ -2156,7 +2153,7 @@ class ImageAgeWarningTests(LaunchCase):
 
     def test_old_image_warns(self):
         self.state['build_epoch'] = int(time.time()) - 31 * 86400
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertIn('は 31 日前にビルドされました', result.stderr)
         self.assertIn('-b で再ビルド', result.stderr)
@@ -2164,16 +2161,16 @@ class ImageAgeWarningTests(LaunchCase):
     def test_boundary(self):
         now = int(time.time())
         self.state['build_epoch'] = now - 30 * 86400 + 60
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertNotIn(self.AGE, result.stderr)
         self.state['build_epoch'] = now - 30 * 86400 - 60
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertIn('は 30 日前にビルドされました', result.stderr)
 
     def test_fresh_image_does_not_warn(self):
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertNotIn(self.AGE, result.stderr)
 
@@ -2181,13 +2178,13 @@ class ImageAgeWarningTests(LaunchCase):
         for value in ('', 'unknown', 'abc', '09', '99999999999999999999', str(int(time.time()) + 86400)):
             with self.subTest(value=value):
                 self.state['build_epoch'] = value
-                result = self.run_c3c('claude', str(self.proj))
+                result = self.run_c3c(str(self.proj))
                 self.assert_single_run(result, 'claude')
                 self.assertNotIn(self.AGE, result.stderr)
 
     def test_rebuild_does_not_warn(self):
         self.state['build_epoch'] = int(time.time()) - 400 * 86400
-        result = self.run_c3c('claude', '-b', str(self.proj))
+        result = self.run_c3c('-b', str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertNotIn(self.AGE, result.stdout + result.stderr)
 

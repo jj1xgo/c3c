@@ -490,7 +490,7 @@ class ImageLabelTests(LaunchCase):
 
     def test_claude_path_ignores_codex_label(self):
         self.state = {'image_exists': True, 'label': '', 'preflight': {'stdout': protocol()}}
-        result = self.run_launcher('claude', str(self.proj))
+        result = self.run_launcher(str(self.proj))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(self.main_runs()), 1)
 
@@ -894,7 +894,7 @@ class LaunchIdentityPreflightTests(LaunchCase):
         (self.proj / '.claude' / 'settings.json').write_text('{"hooks": {}}')
         gate = json.dumps({'protocol_version': 1, 'hash': HASH_A, 'count': 0, 'lines': []}) + '\n'
         self.state.update({'claude_label': '1', 'claude_preflight': {'stdout': gate}})
-        result = self.run_launcher('--agent', 'claude', str(self.proj))
+        result = self.run_launcher(str(self.proj))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         (pre,) = self.preflight_calls()
         self.assertEqual(pre['env']['CC_AGENT'], 'claude')

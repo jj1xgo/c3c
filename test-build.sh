@@ -861,7 +861,7 @@ launcher_sandbox_reset_records() {
 
 run_launcher() {
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "$@" "${SCRIPT_DIR}/c3c" claude "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "$@" "${SCRIPT_DIR}/c3c" "$proj" 2>&1) && rc=0 || rc=$?
 }
 
 # run_launcher の --check 版（同じ環境の隔離、同じプロジェクト）。引数は省略可。
@@ -1362,7 +1362,7 @@ SHIM
   missing="$root/missing project"
   printf '通常ファイル\n' > "$root/file"
   for input in "$missing" "$root/file" ''; do
-    out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude "$input" 2>&1) && rc=0 || rc=$?
+    out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" "$input" 2>&1) && rc=0 || rc=$?
     check "通常起動は不正なディレクトリを ERROR で案内する: '$input'" \
       bash -c '[ "$1" != 0 ] && [[ "$2" == *"ERROR:"* && "$2" != *": cd:"* ]] && [ ! -e "$3/podman-args" ] && [ ! -e "$4" ]' _ "$rc" "$out" "$home" "$ledger"
     out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" --clean "$input" 2>&1) && rc=0 || rc=$?
@@ -1387,7 +1387,7 @@ SHIM
       ln -s "$root/nested/deep" "$root/parent-link"
       launcher_sandbox_reset_records
       out=$(cd "$root/parent-link" && env -i HOME="$home" PATH="$bin:$PATH" PWD="$PWD" \
-        "${SCRIPT_DIR}/c3c" claude "../parent/$kind project" 2>&1) && rc=0 || rc=$?
+        "${SCRIPT_DIR}/c3c" "../parent/$kind project" 2>&1) && rc=0 || rc=$?
     else
       run_launcher
     fi
@@ -1932,7 +1932,7 @@ run_ipv6_launcher_tests() {
   run_launcher_check TEST_IPV6_SUPPORT=
   check "IPv6 未対応の旧イメージを --check も拒否" [ "$rc" -ne 0 ]
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" TEST_IPV6_SUPPORT= "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" TEST_IPV6_SUPPORT= "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
   check "IPv6=1 の build と run は同じ override を使う" \
     bash -c '[ "$1" -eq 0 ] && [ "$(grep -cxF "$2/compose.ipv6.yml" "$3/compose-args")" -eq 2 ] && grep -qF "https://api.github.com/meta" "$3/curl-calls"' _ "$rc" "$SCRIPT_DIR" "$root"
   printf '%s\n' "$out" >> "$LOG_FILE"
@@ -1957,7 +1957,7 @@ run_ipv6_launcher_tests() {
   check "LY-9: --check は配置 label が 2 の既存イメージを FAIL にし -b を案内する（rc=$rc）" \
     bash -c '[ "$1" -ne 0 ] && printf "%s" "$2" | grep -q "結果: FAIL" && printf "%s" "$2" | grep -F "今の c3c のコンテナ内の配置に対応していません" | grep -qF -- "-b で再ビルド"' _ "$rc" "$out"
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" TEST_IMAGE_LAYOUT=2 "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" TEST_IMAGE_LAYOUT=2 "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
   check "LY-10: -b なら配置 label が 2 でも止まらない（rc=$rc）" bash -c '[ "$1" -eq 0 ] && grep -qx build "$2/compose-args.1"' _ "$rc" "$root"
   # LY-5・6: image exists の不在（rc 1）以外の失敗（rc 125 等）は未ビルドと扱わず止める（PR #186 の Codex 指摘）。
   run_launcher TEST_IMAGE_EXISTS_RC=125
@@ -2153,7 +2153,7 @@ run_config_ro_launcher_tests() {
   printf '%s\n' "$out" >> "$LOG_FILE"
 
   # F: 作業ディレクトリが基点の .claude を含む（= 別の rw 経路で書ける）→ WARNING
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude "$home" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" "$home" 2>&1) && rc=0 || rc=$?
   check "F: 作業ディレクトリが ~/.claude を含むと WARNING（rc=$rc）" \
     bash -c "[ $rc -eq 0 ] && printf '%s' \"\$0\" | grep -q 'WARNING' && printf '%s' \"\$0\" | grep -q '別の rw'" "$out"
   printf '%s\n' "$out" >> "$LOG_FILE"
@@ -2267,7 +2267,7 @@ CASES
 
   # P2: -b では build・run の各呼び出しに export と override が 1 回ずつ渡る
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
   check "P2: -b の build と run の各呼び出しに別名が渡る（rc=$rc）" \
     bash -c '[ "$1" -eq 0 ] && [ "$(cat "$3/compose-calls")" -eq 2 ] \
       && grep -qx build "$3/compose-args.1" && grep -qx run "$3/compose-args.2" \
@@ -2282,7 +2282,7 @@ CASES
   mkdir -p "$proj/.c3c"
   printf 'C3C_IPV6=1\n' > "$proj/.c3c/env"
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
   check "P3: IPv6 override と別名 override が build・run に共存する（rc=$rc）" \
     bash -c '[ "$1" -eq 0 ] && [ "$(cat "$2/compose-calls")" -eq 2 ] && for n in 1 2; do
       [ "$(grep -cxF "$3/compose.ipv6.yml" "$2/compose-args.$n")" -eq 1 ] || exit 1
@@ -2301,7 +2301,7 @@ CASES
   # P5: HOME がシンボリックリンク → launcher は綴り（リンク）を保つ（実体パスに解決しない）
   ln -s "$home" "$root/home-link"
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$root/home-link" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$root/home-link" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" "$proj" 2>&1) && rc=0 || rc=$?
   check "P5: symlink の HOME でも別名はリンクの綴り（rc=$rc）" \
     bash -c '[ "$1" -eq 0 ] && grep -qxF "CLAUDE_PLUGINS_HOST_PATH=$2/home-link/.claude/plugins" "$2/compose-env"' _ "$rc" "$root"
   printf '%s\n' "$out" >> "$LOG_FILE"
@@ -2381,7 +2381,7 @@ run_instruction_mount_launcher_tests() {
 
   launcher_sandbox_reset_records
   out=$(env -i HOME="$home" PATH="$bin:$PATH" C3C_IPV6=1 \
-    "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
+    "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
   check "build と run に共有・スキル・plugin・IPv6 の override が共存する" \
     bash -c '[ "$1" = 0 ] && [ "$(cat "$2/compose-calls")" = 2 ] && grep -qF "https://api.github.com/meta" "$2/curl-calls" || exit 1
       for n in 1 2; do for f in shared-home shared-host agents plugins-alias ipv6; do
@@ -2537,7 +2537,7 @@ run_home_mount_launcher_tests() {
   printf '%s\n' "$out" >> "$LOG_FILE"
 
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
   check "-b でも build と run の両方に渡す" \
     bash -c '[ "$1" = 0 ] && [ "$(cat "$2/compose-calls")" = 2 ] || exit 1
       for n in 1 2; do
@@ -2589,7 +2589,7 @@ run_home_mount_launcher_tests() {
   mkdir -p "$home/data/guard/wproj/.c3c"
   printf 'HOME_MOUNT_RO=~/data/guard\n' > "$home/data/guard/wproj/.c3c/env"
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude "$home/data/guard/wproj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" "$home/data/guard/wproj" 2>&1) && rc=0 || rc=$?
   check "rw の別マウントと重なると警告して起動する: HOME_MOUNT_RO と作業ディレクトリ" \
     bash -c '[ "$1" = 0 ] && grep -F "WARNING:" <<< "$2" | grep -F "HOME_MOUNT_RO" | grep -qF "重な"' _ "$rc" "$out"
 
@@ -3377,7 +3377,7 @@ echo "GITCONFIG_FILE=$ENV_TESTROOT/dummy-gitconfig" > "$ENV_PROJECT_DIR/.c3c/env
 BEFORE_BUILD_CONTEXTS="$(ls -1 "${SCRIPT_DIR}/.build-context/" 2>/dev/null || true)"
 # 他のランチャーテストと同じく env -i で隔離する。隔離しないと record_project_in_ledger() が
 # 実ユーザーの $HOME の起動台帳に一時パスを 1 行残す（#59）。
-env -i HOME="$ENV_TESTROOT" PATH="$ENV_TESTROOT/bin:$PATH" "${SCRIPT_DIR}/c3c" claude "$ENV_PROJECT_DIR" >/dev/null 2>&1
+env -i HOME="$ENV_TESTROOT" PATH="$ENV_TESTROOT/bin:$PATH" "${SCRIPT_DIR}/c3c" "$ENV_PROJECT_DIR" >/dev/null 2>&1
 AFTER_BUILD_CONTEXTS="$(ls -1 "${SCRIPT_DIR}/.build-context/" 2>/dev/null || true)"
 NEW_BUILD_CONTEXT="$(comm -13 <(echo "$BEFORE_BUILD_CONTEXTS" | sort) <(echo "$AFTER_BUILD_CONTEXTS" | sort) | head -1)"
 

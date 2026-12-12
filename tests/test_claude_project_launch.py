@@ -44,7 +44,7 @@ class ClaudeProjectLaunchCase(LaunchCase):
         return record
 
     def launch(self, **kwargs):
-        return self.run_launcher('--agent', 'claude', str(self.proj), **kwargs)
+        return self.run_launcher(str(self.proj), **kwargs)
 
 
 class GateSelectionTests(ClaudeProjectLaunchCase):
@@ -105,7 +105,7 @@ class GateSelectionTests(ClaudeProjectLaunchCase):
                 if name.startswith('python') or (bare / name).exists() or not os.access(target, os.X_OK):
                     continue
                 (bare / name).symlink_to(target)
-        result = self.run_launcher('--agent', 'claude', str(self.proj),
+        result = self.run_launcher(str(self.proj),
                                    env_extra={'PATH': str(self.bin) + ':' + str(bare)})
         self.assertNotEqual(result.returncode, 0)
         # python3 の不在で止めたのがこのゲートであることを、ゲート固有の文言で確かめる。
@@ -243,7 +243,7 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         # #278: 検査用コンテナと本起動の両方を、label を確かめたイメージの ID で起動し、ゲートの label もその ID で読む。
         self.approve_claude()
         self.state['image_id'] = '12' * 32
-        result = self.run_launcher('--agent', 'claude', '--bypass', str(self.proj))
+        result = self.run_launcher('--bypass', str(self.proj))
         self.assertEqual(result.returncode, 0, result.stderr)
         for call in (self.preflight_calls()[0], self.main_runs()[0]):
             self.assertTrue(any(a.endswith('compose.image-pin.yml') for a in call['args']), call['args'])
@@ -258,7 +258,7 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         self.approve_claude()
         self.state['image_id'] = '56' * 32
         self.state['claude_label'] = ''
-        result = self.run_launcher('--agent', 'claude', '--bypass', str(self.proj))
+        result = self.run_launcher('--bypass', str(self.proj))
         self.assertEqual(result.returncode, 1, result.stderr)
         errors = [line for line in result.stderr.splitlines() if line.startswith('ERROR:')]
         self.assertTrue(any('ID ' + '56' * 6 in line for line in errors), errors)
@@ -267,7 +267,7 @@ class ApprovalTests(ClaudeProjectLaunchCase):
     def test_bypass_pin_failure_starts_no_container(self):
         self.approve_claude()
         self.state['pinned_label'] = ''
-        result = self.run_launcher('--agent', 'claude', '--bypass', str(self.proj))
+        result = self.run_launcher('--bypass', str(self.proj))
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(self.preflight_calls(), [])
         self.assertEqual(self.main_runs(), [])
@@ -324,7 +324,7 @@ class CleanTests(ClaudeProjectLaunchCase):
 
 class CheckTests(ClaudeProjectLaunchCase):
     def check(self):
-        return self.run_launcher('--check', '--agent', 'claude', str(self.proj))
+        return self.run_launcher('--check', str(self.proj))
 
     def test_no_targets_is_ok(self):
         shutil.rmtree(self.proj / '.claude')

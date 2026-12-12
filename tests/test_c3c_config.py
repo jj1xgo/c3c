@@ -111,7 +111,7 @@ class SelectionTableTests(ConfigCase):
     def test_no_config_dir_uses_c3c_as_reference_without_creating_it(self):
         self.use_no_layout()
         self.state['image_exists'] = False
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assert_single_run(result, 'claude')
         self.assertFalse(self.new.exists(), '.c3c を作らない')
         self.assertFalse(self.legacy.exists(), '旧名も作らない')
@@ -150,8 +150,8 @@ class SelectionTableTests(ConfigCase):
         # 改名 第 2 段: 旧名 .claude-container.d は、.c3c の有無に関わらず存在するだけで ERROR。env を読まず、
         # ビルドへも進まない。案内は mv -T（.c3c が既にあっても中へ入れない）。
         self.make_env(self.use_legacy_layout(), f'{ENV_PROBE}=/x\n')
-        for entry, runner, args in (('c3c', self.run_c3c, ['claude', str(self.proj)]),
-                                    ('legacy', self.run_legacy, ['claude', str(self.proj)])):
+        for entry, runner, args in (('c3c', self.run_c3c, [str(self.proj)]),
+                                    ('legacy', self.run_legacy, [str(self.proj)])):
             with self.subTest(entry=entry):
                 result = runner(*args)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -167,7 +167,7 @@ class SelectionTableTests(ConfigCase):
     def test_legacy_directory_is_rejected_even_next_to_new(self):
         self.make_env(self.new)
         self.legacy.mkdir()
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(LEGACY, result.stderr)
 
@@ -221,7 +221,7 @@ class SelectionTableTests(ConfigCase):
             with self.subTest(case=arrange.__name__):
                 self.clear_layout()
                 arrange()
-                result = self.run_c3c('claude', str(self.proj))
+                result = self.run_c3c(str(self.proj))
                 self.assertEqual(result.returncode, 1, arrange.__name__ + ': ' + result.stdout + result.stderr)
                 self.assertIn('ERROR', result.stderr)
                 self.assertEqual(self.calls, [])
@@ -286,8 +286,8 @@ class SelectionTableTests(ConfigCase):
                 arrange(target)
                 before = self.snapshot(self.proj)
                 self.state = {'image_exists': False, 'preflight': {}}
-                for entry, runner, args in (('c3c', self.run_c3c, ['claude', str(self.proj)]),
-                                            ('legacy', self.run_legacy, ['claude', '-b', str(self.proj)])):
+                for entry, runner, args in (('c3c', self.run_c3c, [str(self.proj)]),
+                                            ('legacy', self.run_legacy, ['-b', str(self.proj)])):
                     result = runner(*args)
                     self.assertEqual(result.returncode, 1, f'{label}/{entry}: ' + result.stdout + result.stderr)
                     self.assertIn('ERROR', result.stderr)
@@ -351,7 +351,7 @@ class CheckAndCleanContractTests(ConfigCase):
         # まず正常に起動してイメージ・build-context・台帳・承認記録を作る。
         self.approve_codex()
         self.state['image_exists'] = False
-        self.assert_single_run(self.run_c3c('claude', str(self.proj)), 'claude')
+        self.assert_single_run(self.run_c3c(str(self.proj)), 'claude')
         name = self.project_name()
         self.assertIsNotNone(self.staged_files())
         self.assertIn(str(self.proj), (self.state_dir / 'projects').read_text())
@@ -370,7 +370,7 @@ class CheckAndCleanContractTests(ConfigCase):
                 (self.state_dir / 'projects').write_text(f'{self.proj}\n{self.root}/keep\n')
                 self.state['image_exists'] = True
                 # 設定が不正でも通常起動は止まる…
-                result = self.run_c3c('claude', str(self.proj))
+                result = self.run_c3c(str(self.proj))
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 # …が、清掃は既存契約どおり進む（c3c 直接と旧名 symlink 経由の両方）。
                 for entry, runner in (('c3c', self.run_c3c), ('legacy', self.run_legacy)):
@@ -424,7 +424,7 @@ class ResolverConsistencyTests(ConfigCase):
     def test_inputs_are_staged_and_env_file_is_not_interpolated(self):
         self.fill_inputs(self.new)
         (self.proj / '.env').write_text('CODEX_DIR=/evil\nC3C_NO_FIREWALL=1\n')
-        run, staged = self.run_and_capture('claude', str(self.proj))
+        run, staged = self.run_and_capture(str(self.proj))
         self.assertIsNotNone(staged)
         self.assertEqual(staged and hashlib.sha256(b'htop\n').hexdigest(), staged['packages.txt'])
         self.assertNotIn('env', staged, 'ランタイム設定を焼き込まない')
@@ -438,18 +438,18 @@ class ResolverConsistencyTests(ConfigCase):
         self.assertEqual(run['env']['CODEX_DIR'], str(self.codex_dir))
         # 入力を変えれば hash は変わる（比較が空の一致でないことの確認）。
         (self.new / 'packages.txt').write_text('htop\nvim\n')
-        changed_run, changed_staged = self.run_and_capture('claude', str(self.proj))
+        changed_run, changed_staged = self.run_and_capture(str(self.proj))
         self.assertNotEqual(changed_run['env']['ASSET_HASH'], run['env']['ASSET_HASH'])
         self.assertNotEqual(changed_staged['packages.txt'], staged['packages.txt'])
 
     def test_fixed_boundary_assets_cannot_be_overridden_from_the_new_layout(self):
         self.use_new_layout()
-        baseline_run, baseline_staged = self.run_and_capture('claude', str(self.proj))
+        baseline_run, baseline_staged = self.run_and_capture(str(self.proj))
         for name in ('entrypoint.sh', 'init-firewall.sh', 'git-askpass.sh', 'validate-build-input.sh',
                      'Dockerfile.claude', 'codex-mcp-audit.py', 'claude-project-audit.py', 'codex-launcher.sh', 'install-apt-sources.sh', 'check-boundary-files.sh', 'ipv6-firewall.py', 'firewall-refresh.py',
                      'compose.ipv6.yml', 'compose.codex-preflight.yml', 'compose.image-pin.yml', 'compose.home-mount.yml', 'compose.home-mount-ro.yml'):
             (self.new / name).write_text('#!/bin/sh\nexit 99\n')
-        run, staged = self.run_and_capture('claude', str(self.proj))
+        run, staged = self.run_and_capture(str(self.proj))
         self.assertEqual(staged, baseline_staged, 'project 側の同名ファイルはステージされない')
         self.assertEqual(run['env']['ASSET_HASH'], baseline_run['env']['ASSET_HASH'])
         for name in ('entrypoint.sh', 'validate-build-input.sh'):
@@ -464,7 +464,7 @@ class AptSourcesInputTests(ConfigCase):
 
     def launch(self):
         self.state = {'image_exists': False, 'label': '2', 'preflight': {}}
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         run = self.assert_single_run(result, 'claude')
         return result, run, self.staged_files()
 
@@ -532,7 +532,7 @@ class GuidanceTests(ConfigCase):
         self.use_new_layout()
         (self.new / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nBASE_IMAGE=debian:testing\n')
         (self.new / 'base-image.txt').write_text('ubuntu:latest\n')
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f'{self.proj}/{NEW}/base-image.txt', result.stderr)
         self.assertNotIn(LEGACY, result.stderr)
@@ -560,7 +560,7 @@ class BuildInputDefaultTests(ConfigCase):
 
     def launch_claude(self, *extra):
         self.state = {'image_exists': False, 'label': '2', 'preflight': {}}
-        result = self.run_c3c('claude', *extra, str(self.proj))
+        result = self.run_c3c(*extra, str(self.proj))
         run = self.assert_single_run(result, 'claude')
         return result, run, self.staged_files()
 
@@ -752,14 +752,14 @@ class BuildInputDefaultTests(ConfigCase):
     def assert_leftover_copilot_stops(self, check_rebuild=False, message=None):
         message = message or self.leftover_copilot_message()
         self.state = {'image_exists': False, 'label': '2', 'preflight': {}}
-        result = self.run_c3c('claude', str(self.proj))
+        result = self.run_c3c(str(self.proj))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(message, result.stderr.splitlines())
         self.assert_no_containers()
         self.assertEqual(self.compose_calls('build'), [])
         if check_rebuild:
             self.state = {'image_exists': False, 'label': '2', 'preflight': {}}
-            rebuild = self.run_c3c('claude', '-b', str(self.proj))
+            rebuild = self.run_c3c('-b', str(self.proj))
             self.assertEqual(rebuild.returncode, 1, rebuild.stdout + rebuild.stderr)
             self.assertIn(message, rebuild.stderr.splitlines())
             self.assertEqual(self.compose_calls('build'), [])

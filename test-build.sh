@@ -1010,18 +1010,6 @@ JCASES
       _ "$rc" "$root" "$out" "$j_real_root"
   printf '%s\n' "$out" >> "$LOG_FILE"
 
-  # Codex 経路も同じ compose サービスを使うので、検査用コンテナより前に止まる。
-  # CODEX_DIR が無いと guard_codex_agent が先に止めるので、専用の認証ディレクトリを用意する。
-  rm -rf "$j_base"; mkdir -p "$j_base/.claude" "$root/codex-home" "$proj/.c3c"
-  printf 'CODEX_DIR=%s\n' "$root/codex-home" > "$proj/.c3c/env"
-  launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" CLAUDE_CONFIG_DIR="$j_base" "${SCRIPT_DIR}/c3c" codex "$proj" 2>&1) && rc=0 || rc=$?
-  rm -rf "$proj/.c3c"
-  check "J: Codex 経路も .claude.json の欠落で preflight より前に止まる（rc=$rc）" \
-    bash -c '[ "$1" -ne 0 ] && [ ! -e "$2/compose-calls" ] && printf "%s" "$3" | grep -F "ERROR" | grep -qF ".claude.json"' \
-      _ "$rc" "$root" "$out"
-  printf '%s\n' "$out" >> "$LOG_FILE"
-
   rm -rf "$j_base"
   launcher_sandbox_cleanup
 }
@@ -1139,18 +1127,6 @@ NCASES
       _ "$rc" "$out" "$n_base"
   printf '%s\n' "$out" >> "$LOG_FILE"
 
-  # N8: Codex 経路も同じ compose サービスを使うので、同じマウント先を用意する
-  rm -rf "$n_base"; mkdir -p "$n_base/.claude" "$root/codex-home" "$proj/.c3c"; printf '{}\n' > "$n_base/.claude.json"
-  printf 'CODEX_DIR=%s\n' "$root/codex-home" > "$proj/.c3c/env"
-  launcher_sandbox_reset_records
-  # 未ビルド扱い（TEST_IMAGE_EXISTS_RC=1）にして、Codex の label guard より先の compose の build まで進める
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" CLAUDE_CONFIG_DIR="$n_base" TEST_IMAGE_EXISTS_RC=1 "${SCRIPT_DIR}/c3c" codex "$proj" 2>&1) && rc=0 || rc=$?
-  rm -rf "$proj/.c3c"
-  check "N8: Codex 経路もマウント先を作り、名前を compose に渡す（rc=$rc）" \
-    bash -c '[ -f "$1/.claude/.claude.json" ] && [ -e "$2/compose-calls" ] && grep -qxF "C3C_CLAUDE_PROJECT_DIR_NAME=$3" "$2/compose-env.1"' \
-      _ "$n_base" "$root" "$n_name"
-  printf '%s\n' "$out" >> "$LOG_FILE"
-
   # N9: 作成の直後にもう一度型を検査する（作成と検査の間の置き換えへの防御）。関数を抽出し、
   # 型検査を「作成の後は不正」と答える stub に替えて、作成の前後で 2 回呼ばれ、後の失敗で止まることを見る。
   local fn n_got
@@ -1197,8 +1173,8 @@ run_launcher_tests() {
   check "旧 state の検出と案内（読まない・移さない・消さない、mv -T の案内）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_legacy_state.py"
   check "Codex 起動時 MCP 審査 helper（正規化・strict schema・timeout・verify）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_mcp_audit.py"
   check "Claude project 設定ゲート helper（全体 hash・停止条件・判定不能・verify）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_audit.py"
-  check "--agent codex の launcher 経路（parser・label guard・preflight・独立承認・check/clean）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_launch.py"
-  check "--agent claude の project 設定ゲート（対象判定・label・preflight・TOFU 承認・atomic 記録・env 非参照・clean）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_launch.py"
+  check "launcher の検査用コンテナと起動の身元情報（.c3c の途中の変更・symlink の張り替えの検出）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_launch_preflight.py"
+  check "Claude の project 設定ゲート（対象判定・label・preflight・TOFU 承認・atomic 記録・env 非参照・clean）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_launch.py"
   check "c3c 入口（symlink 解決・旧名 symlink の同一契約・parser・CLI 無指定は Claude・本 run 終了コード保持・残った記録の案内と全消し）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_c3c_launch.py"
   check "設定ディレクトリの選択（.c3c/旧名/なし/二重配置/型不正・symlink、check の継続と無書込、clean の独立、新旧配置の hash 同一）と Node/Codex の既定ビルド入力（同梱 default・project pin・空 opt-out・npm WARNING）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_c3c_config.py"
   check "entrypoint の agent 分岐（enum・preflight 分離・固定 home/CLI・verify→exec・Claude 順序）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_entrypoint.py"
@@ -1457,7 +1433,7 @@ SHIM
   printf '%s\n' "/victim" > "$ledger"
   cp "$ledger" "$root/ledger-before-dot"
   mkdir -p "$root/sibling"
-  for input in "--clean ." "--clean .." "claude ." "--check ." "--check .." "--check --clean-missing ." "--clean ../sibling"; do
+  for input in "--clean ." "--clean .." "." "--check ." "--check .." "--check --clean-missing ." "--clean ../sibling"; do
     for pwd_env in none stale; do
       read -ra args <<<"$input"
       mkdir -p "$root/gone"

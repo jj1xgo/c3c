@@ -112,7 +112,7 @@ class SelectionTableTests(ConfigCase):
         self.use_no_layout()
         self.state['image_exists'] = False
         result = self.run_c3c(str(self.proj))
-        self.assert_single_run(result, 'claude')
+        self.assert_single_run(result)
         self.assertFalse(self.new.exists(), '.c3c を作らない')
         self.assertFalse(self.legacy.exists(), '旧名も作らない')
         self.assertNotIn('旧名', result.stderr)
@@ -129,12 +129,10 @@ class SelectionTableTests(ConfigCase):
 
     def test_new_layout_is_adopted_by_both_entries_without_warning(self):
         self.use_new_layout()
-        self.approve_codex()
-        for label, runner, args in (('c3c', self.run_c3c, ['codex', str(self.proj)]),
-                                    ('legacy', self.run_legacy, ['--agent', 'codex', str(self.proj)])):
+        for label, runner in (('c3c', self.run_c3c), ('legacy', self.run_legacy)):
             with self.subTest(entry=label):
-                result = runner(*args)
-                run = self.assert_single_run(result, 'codex')
+                result = runner(str(self.proj))
+                run = self.assert_single_run(result)
                 self.assertEqual(run['env']['CODEX_DIR'], str(self.codex_dir), '.c3c/env を読んでいる')
                 self.assertNotIn('旧名', result.stderr)
                 self.assertNotIn(LEGACY, result.stderr)
@@ -176,10 +174,9 @@ class SelectionTableTests(ConfigCase):
         self.legacy.mkdir()
         (self.legacy / 'env').write_text((self.new / 'env').read_text())
         before = self.snapshot(self.proj)
-        for label, runner, args in (('c3c', self.run_c3c, ['claude', str(self.proj)]),
-                                    ('c3c codex', self.run_c3c, ['codex', str(self.proj)]),
-                                    ('legacy-name', self.run_legacy, ['claude', str(self.proj)]),
-                                    ('legacy-name -b', self.run_legacy, ['claude', '-b', str(self.proj)])):
+        for label, runner, args in (('c3c', self.run_c3c, [str(self.proj)]),
+                                    ('legacy-name', self.run_legacy, [str(self.proj)]),
+                                    ('legacy-name -b', self.run_legacy, ['-b', str(self.proj)])):
             with self.subTest(entry=label):
                 result = runner(*args)
                 self.assertEqual(result.returncode, 1, label + ': ' + result.stdout + result.stderr)
@@ -235,11 +232,10 @@ class SelectionTableTests(ConfigCase):
         self.make_env(real)
         (real / 'codex-version.txt').write_text(SUPPORTED + '\n')
         (real / 'node-version.txt').write_text('22\n')
-        self.approve_codex()
         with self.subTest(name=NEW):
             self.use_no_layout()
             self.new.symlink_to(real)
-            run = self.assert_single_run(self.run_c3c('codex', str(self.proj)), 'codex')
+            run = self.assert_single_run(self.run_c3c(str(self.proj)))
             self.assertEqual(run['env']['CODEX_DIR'], str(self.codex_dir))
             result = self.run_check('legacy', self.proj)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -248,7 +244,7 @@ class SelectionTableTests(ConfigCase):
         with self.subTest(name=LEGACY):
             # 旧名は directory への symlink でも ERROR（改名 第 2 段）。リンクは動かさない。
             self.legacy.symlink_to(Path('..') / 'conf-real')
-            result = self.run_c3c('codex', str(self.proj))
+            result = self.run_c3c(str(self.proj))
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn(LEGACY, result.stderr)
             self.assertEqual(self.compose_calls(), [])
@@ -285,7 +281,7 @@ class SelectionTableTests(ConfigCase):
                     self.make_env(keep_dir, f'{ENV_PROBE}=x\n')
                 arrange(target)
                 before = self.snapshot(self.proj)
-                self.state = {'image_exists': False, 'preflight': {}}
+                self.state = {'image_exists': False}
                 for entry, runner, args in (('c3c', self.run_c3c, [str(self.proj)]),
                                             ('legacy', self.run_legacy, ['-b', str(self.proj)])):
                     result = runner(*args)
@@ -348,15 +344,13 @@ class CheckAndCleanContractTests(ConfigCase):
                                       self.snapshot(self.build_context)), before, '何も書かない')
 
     def test_clean_removes_existing_targets_regardless_of_config_state(self):
-        # まず正常に起動してイメージ・build-context・台帳・承認記録を作る。
-        self.approve_codex()
+        # まず正常に起動してイメージ・build-context・台帳を作る。承認記録は Claude の MCP 承認記録を置く。
         self.state['image_exists'] = False
-        self.assert_single_run(self.run_c3c(str(self.proj)), 'claude')
+        self.assert_single_run(self.run_c3c(str(self.proj)))
         name = self.project_name()
         self.assertIsNotNone(self.staged_files())
         self.assertIn(str(self.proj), (self.state_dir / 'projects').read_text())
-        record = self.store / 'codex' / name
-        self.assertTrue(record.is_dir())
+        record = self.store / name
         for label, arrange in (('double placement', lambda: (self.make_env(self.new), self.legacy.mkdir(exist_ok=True))),
                                ('.c3c is a file', lambda: self.new.write_text('x'))):
             with self.subTest(case=label):
@@ -365,8 +359,8 @@ class CheckAndCleanContractTests(ConfigCase):
                 # 清掃対象を再度用意する（前の subTest が消しているため）。
                 (self.build_context / name).mkdir(parents=True, exist_ok=True)
                 (self.build_context / name / 'packages.txt').write_text('')
-                record.mkdir(parents=True, exist_ok=True)
-                (record / 'project-config.json').write_text('{}')
+                record.parent.mkdir(parents=True, exist_ok=True)
+                record.write_text('{}')
                 (self.state_dir / 'projects').write_text(f'{self.proj}\n{self.root}/keep\n')
                 self.state['image_exists'] = True
                 # 設定が不正でも通常起動は止まる…
@@ -383,7 +377,7 @@ class CheckAndCleanContractTests(ConfigCase):
                     self.assertEqual((self.state_dir / 'projects').read_text(), f'{self.root}/keep\n')
                     self.assertNotIn('ERROR', result.stderr)
                     (self.build_context / name).mkdir(parents=True, exist_ok=True)
-                    record.mkdir(parents=True, exist_ok=True)
+                    record.write_text('{}')
                     (self.state_dir / 'projects').write_text(f'{self.proj}\n{self.root}/keep\n')
         # --clean（全件）も設定状態に依存しない。
         result = self.run_c3c('--clean')
@@ -395,9 +389,8 @@ class CheckAndCleanContractTests(ConfigCase):
         self.make_env(evil)
         (self.new / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nPROJECT_CONF_DIR={evil}\nPROJECT_CONF_NAME=evil\n')
         (evil / 'base-image.txt').write_text('debian:evil\n')
-        self.approve_codex()
-        result = self.run_c3c('codex', str(self.proj))
-        run = self.assert_single_run(result, 'codex')
+        result = self.run_c3c(str(self.proj))
+        run = self.assert_single_run(result)
         self.assertEqual(run['env']['CODEX_DIR'], str(self.codex_dir))
         # compose に渡る値は完全名（base_image_pull_ref()。#248）。
         self.assertEqual(run['env']['BASE_IMAGE'], 'docker.io/library/debian:stable', 'evil 側の base-image.txt は読まれない')
@@ -415,9 +408,9 @@ class ResolverConsistencyTests(ConfigCase):
         (directory / 'base-image.txt').write_text('debian:testing\n')
 
     def run_and_capture(self, *args):
-        self.state = {'image_exists': False, 'label': '2', 'preflight': {}}
+        self.state = {'image_exists': False}
         result = self.run_c3c(*args)
-        run = self.assert_single_run(result, 'claude')
+        run = self.assert_single_run(result)
         self.assertEqual(run['env']['CODEX_DIR'], str(self.codex_dir), '採用した配置の env を読んでいる')
         return run, self.staged_files()
 
@@ -463,9 +456,9 @@ class AptSourcesInputTests(ConfigCase):
             'https://packages.mozilla.org/apt mozilla main\n')
 
     def launch(self):
-        self.state = {'image_exists': False, 'label': '2', 'preflight': {}}
+        self.state = {'image_exists': False}
         result = self.run_c3c(str(self.proj))
-        run = self.assert_single_run(result, 'claude')
+        run = self.assert_single_run(result)
         return result, run, self.staged_files()
 
     def test_missing_file_is_staged_empty_without_warning(self):
@@ -515,19 +508,6 @@ class AptSourcesInputTests(ConfigCase):
 class GuidanceTests(ConfigCase):
     """エラー・警告の案内先は採用パス（.c3c）を使う。"""
 
-    def test_codex_guard_names_the_adopted_env_path(self):
-        (self.new / 'env').write_text('')
-        result = self.run_c3c('codex', str(self.proj))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(f'{self.proj}/{NEW}/env', result.stderr)
-        self.assertNotIn(LEGACY, result.stderr)
-        # 空ファイルは明示 opt-out（欠落は同梱 default に倒れるので、案内先の検証は空ファイルで行う）。
-        (self.new / 'codex-version.txt').write_text('')
-        (self.new / 'env').write_text(f'CODEX_DIR={self.codex_dir}\n')
-        result = self.run_c3c('codex', str(self.proj))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(f'{self.proj}/{NEW}/codex-version.txt', result.stderr)
-
     def test_base_image_guidance_and_missing_fallback_name_the_adopted_directory(self):
         self.use_new_layout()
         (self.new / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nBASE_IMAGE=debian:testing\n')
@@ -559,9 +539,9 @@ class BuildInputDefaultTests(ConfigCase):
         yield 'new', self.new
 
     def launch_claude(self, *extra):
-        self.state = {'image_exists': False, 'label': '2', 'preflight': {}}
+        self.state = {'image_exists': False}
         result = self.run_c3c(*extra, str(self.proj))
-        run = self.assert_single_run(result, 'claude')
+        run = self.assert_single_run(result)
         return result, run, self.staged_files()
 
     def test_rebuild_cachebust_follows_resolved_codex_version(self):
@@ -655,7 +635,6 @@ class BuildInputDefaultTests(ConfigCase):
 
     def test_empty_project_file_is_an_explicit_opt_out_not_missing(self):
         """計画 §8-5: 空の project 設定を missing と同一視して Codex を勝手に導入しない。"""
-        self.approve_codex()
         for label, conf in self.layouts():
             with self.subTest(layout=label):
                 (conf / 'node-version.txt').write_text('')
@@ -667,21 +646,7 @@ class BuildInputDefaultTests(ConfigCase):
                 self.assertRegex(result.stderr, r'INFO: Codex 版: なし（' + re.escape(str(conf / 'codex-version.txt')) + r' が空 = opt-out')
                 self.assertNotIn('同梱 default', result.stderr)
                 self.assertNotIn('npm', result.stderr, '両方 opt-out なら npm の WARNING は出ない')
-                # Codex を起動しようとすると opt-out を理由に止まり、container を起動しない。
-                for entry, runner, args in (('c3c', self.run_c3c, ['codex', str(self.proj)]),
-                                            ('legacy', self.run_legacy, ['--agent', 'codex', str(self.proj)])):
-                    self.state = {'image_exists': True, 'label': '2', 'preflight': {}}
-                    result = runner(*args)
-                    self.assertEqual(result.returncode, 1, f'{entry}: ' + result.stdout + result.stderr)
-                    self.assertIn(f'{conf}/codex-version.txt', result.stderr)
-                    self.assertIn('opt-out', result.stderr)
-                    self.assertIn('latest', result.stderr, '使うなら固定版か latest を案内する')
-                    self.assert_no_containers()
-                check = self.run_c3c('codex', '--check', str(self.proj))
-                self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
-                self.assertIn('→ 結果: FAIL', check.stdout)
-                self.assertIn('opt-out', check.stdout)
-                # Claude の check は opt-out を表示するだけで FAIL にしない。
+                # --check は opt-out を表示するだけで FAIL にしない。
                 check = self.run_check('legacy', self.proj)
                 self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
                 self.assertRegex(check.stdout, r'\[INFO\] Node\.js 版: なし（.* が空 = opt-out')
@@ -751,14 +716,14 @@ class BuildInputDefaultTests(ConfigCase):
 
     def assert_leftover_copilot_stops(self, check_rebuild=False, message=None):
         message = message or self.leftover_copilot_message()
-        self.state = {'image_exists': False, 'label': '2', 'preflight': {}}
+        self.state = {'image_exists': False}
         result = self.run_c3c(str(self.proj))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(message, result.stderr.splitlines())
         self.assert_no_containers()
         self.assertEqual(self.compose_calls('build'), [])
         if check_rebuild:
-            self.state = {'image_exists': False, 'label': '2', 'preflight': {}}
+            self.state = {'image_exists': False}
             rebuild = self.run_c3c('-b', str(self.proj))
             self.assertEqual(rebuild.returncode, 1, rebuild.stdout + rebuild.stderr)
             self.assertIn(message, rebuild.stderr.splitlines())
@@ -923,14 +888,14 @@ class RemovedHostPluginsTests(ConfigCase):
             with self.subTest(where='.c3c/env', value=value):
                 self.write_env(f'CODEX_HOST_PLUGINS={value}\n')
                 result = self.run_c3c(str(self.proj))
-                self.assert_single_run(result, 'claude')
+                self.assert_single_run(result)
                 self.assertIn(self.IGNORED_KEY, result.stderr)
                 self.assertNotIn(self.REMOVED, result.stderr)
         self.write_env('')
         for value in ('', '0'):
             with self.subTest(where='shell', value=value):
                 result = self.run_c3c(str(self.proj), env_extra={'CODEX_HOST_PLUGINS': value})
-                self.assert_single_run(result, 'claude')
+                self.assert_single_run(result)
                 self.assertNotIn(self.REMOVED, result.stderr)
 
     def test_other_values_and_duplicate_lines_stop(self):
@@ -947,7 +912,7 @@ class RemovedHostPluginsTests(ConfigCase):
 
     def test_plugins_override_is_never_passed(self):
         result = self.run_c3c(str(self.proj))
-        run = self.assert_single_run(result, 'claude')
+        run = self.assert_single_run(result)
         self.assertFalse(any(a.endswith('compose.codex-plugins.yml') for a in run['args']), run['args'])
 
 if __name__ == '__main__':

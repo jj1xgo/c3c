@@ -41,12 +41,12 @@ services:
       C3C_NO_FIREWALL: ${C3C_NO_FIREWALL:-}
       # mode と sysctls/network の不一致を避ける。IPv6用overrideが固定値1へ変える。
       C3C_IPV6: "0"
-      # 起動する CLI（c3c 第1段階）。launcher が CLI 引数から導出して明示 export する値だけを渡す
-      # （.c3c/env の許可リスト外）。entrypoint.sh が enum を再検証する。
-      # CC_CODEX_START_MODE の既定は run（検査用は compose.codex-preflight.yml を選んだ launcher が
-      # preflight を明示する）。既定は「未設定のときだけ」（`${VAR-default}`）。`:-` だと明示した空文字が
-      # 既定値に化け、entrypoint の空文字拒否に届かない（計画: 未設定のみ既定、空文字を含む不正値は拒否）。
-      CC_AGENT: ${CC_AGENT-claude}
+      # 起動する CLI は Claude Code だけ（v22）。補間しない固定値なので、シェル環境・.c3c/env の CC_AGENT では
+      # 変えられない（作り直していない古いイメージの entrypoint.sh も常に Claude の経路を通る）。
+      # 下の CC_CODEX_* は v21 の Codex の経路の名残で、CC_AGENT が claude の間は entrypoint.sh が読まない。
+      # 既定は「未設定のときだけ」（`${VAR-default}`）。`:-` だと明示した空文字が既定値に化け、entrypoint の
+      # 空文字拒否に届かない（未設定のみ既定、空文字を含む不正値は拒否）。
+      CC_AGENT: claude
       CC_CODEX_START_MODE: ${CC_CODEX_START_MODE-run}
       CC_CODEX_READ_ONLY: ${CC_CODEX_READ_ONLY-0}
       # Claude 経路の起動モード（#163）。preflight は project 設定ゲートの検査用コンテナ。launcher が

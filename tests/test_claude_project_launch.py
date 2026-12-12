@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """launcher の Claude project 設定ゲート（#163）の回帰試験。
 
-tests/test_codex_launch.py の LaunchCase（隔離 HOME・fixture project・fake podman/compose・専用 PTY）を使う。
+tests/test_launch_preflight.py の LaunchCase（隔離 HOME・fixture project・fake podman/compose・専用 PTY）を使う。
 検査用コンテナの protocol は fake compose が state['claude_preflight'] から返す。
 """
 
@@ -12,7 +12,7 @@ import shutil
 import sys
 import unittest
 
-from test_codex_launch import LaunchCase
+from test_launch_preflight import LaunchCase
 
 HASH_A = 'a' * 64
 HASH_B = 'b' * 64
@@ -119,7 +119,6 @@ class PreflightTests(ClaudeProjectLaunchCase):
         self.approve_claude()
         self.launch()
         call = self.preflight_calls()[0]
-        self.assertEqual(call['env']['CC_AGENT'], 'claude')
         self.assertEqual(call['env']['CC_CLAUDE_START_MODE'], 'preflight')
         self.assertEqual(call['stdin'], '/dev/null')
         self.assertIn('-T', call['args'])
@@ -296,14 +295,6 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         self.assertEqual(list(record.parent.glob('.tmp.*')), [])
         self.assertEqual(self.main_runs(), [])
 
-    def test_codex_path_exports_empty_claude_gate_variables(self):
-        (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\n')
-        self.approve()
-        result = self.run_launcher('--agent', 'codex', str(self.proj))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for call in self.preflight_calls() + self.main_runs():
-            self.assertEqual(call['env']['CLAUDE_PROJECT_APPROVAL_FILE'], '')
-
 
 class CleanTests(ClaudeProjectLaunchCase):
     def test_clean_project_removes_record_and_keeps_others(self):
@@ -401,10 +392,6 @@ class CheckTests(ClaudeProjectLaunchCase):
         self.assertIn('-b', result.stdout)
         self.assertNotEqual(result.returncode, 0)
 
-    def test_codex_check_says_not_used(self):
-        (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\n')
-        result = self.run_launcher('--check', '--agent', 'codex', str(self.proj))
-        self.assertIn('[INFO] Claude project 設定ゲート: Codex 経路では使用しない', result.stdout)
 
 if __name__ == '__main__':
     unittest.main()

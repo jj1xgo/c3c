@@ -588,16 +588,10 @@ class ComposeContractTests(EntrypointCase):
 
     def test_explicit_empty_or_unknown_values_are_not_defaulted_and_are_rejected(self):
         cases = {
-            'empty agent': ({'CC_AGENT': ''}, 'CC_AGENT', ''),
-            'unknown agent': ({'CC_AGENT': 'gemini'}, 'CC_AGENT', 'gemini'),
-            'empty mode': ({'CC_AGENT': 'codex', 'CC_CODEX_START_MODE': ''}, 'CC_CODEX_START_MODE', ''),
-            'unknown mode': ({'CC_AGENT': 'codex', 'CC_CODEX_START_MODE': 'verify'}, 'CC_CODEX_START_MODE', 'verify'),
-            'empty read-only': ({'CC_AGENT': 'codex', 'CC_CODEX_READ_ONLY': ''}, 'CC_CODEX_READ_ONLY', ''),
-            'unknown read-only': ({'CC_AGENT': 'codex', 'CC_CODEX_READ_ONLY': 'yes'}, 'CC_CODEX_READ_ONLY', 'yes'),
-            'empty claude mode': ({'CC_AGENT': 'claude', 'CC_CLAUDE_START_MODE': ''}, 'CC_CLAUDE_START_MODE', ''),
-            'unknown claude mode': ({'CC_AGENT': 'claude', 'CC_CLAUDE_START_MODE': 'verify'}, 'CC_CLAUDE_START_MODE', 'verify'),
-            'empty permission mode': ({'CC_AGENT': 'claude', 'CC_CLAUDE_PERMISSION_MODE': ''}, 'CC_CLAUDE_PERMISSION_MODE', ''),
-            'unknown permission mode': ({'CC_AGENT': 'claude', 'CC_CLAUDE_PERMISSION_MODE': 'yes'}, 'CC_CLAUDE_PERMISSION_MODE', 'yes'),
+            'empty claude mode': ({'CC_CLAUDE_START_MODE': ''}, 'CC_CLAUDE_START_MODE', ''),
+            'unknown claude mode': ({'CC_CLAUDE_START_MODE': 'verify'}, 'CC_CLAUDE_START_MODE', 'verify'),
+            'empty permission mode': ({'CC_CLAUDE_PERMISSION_MODE': ''}, 'CC_CLAUDE_PERMISSION_MODE', ''),
+            'unknown permission mode': ({'CC_CLAUDE_PERMISSION_MODE': 'yes'}, 'CC_CLAUDE_PERMISSION_MODE', 'yes'),
         }
         for label, (overrides, key, expected) in cases.items():
             with self.subTest(case=label):
@@ -611,12 +605,17 @@ class ComposeContractTests(EntrypointCase):
                 self.assertEqual(self.records, [])
                 self.assertEqual(self.codex_calls, [])
 
-    def test_codex_selection_resolves_to_run_or_preflight_only_when_explicit(self):
-        for mode in ('run', 'preflight'):
-            with self.subTest(mode=mode):
-                values = self.resolved({'CC_AGENT': 'codex', 'CC_CODEX_START_MODE': mode, 'CC_CODEX_READ_ONLY': '1'})
-                self.assertEqual(values, {'CC_AGENT': 'codex', 'CC_CODEX_START_MODE': mode, 'CC_CODEX_READ_ONLY': '1',
-                                          'CC_CLAUDE_START_MODE': 'run', 'CC_CLAUDE_PERMISSION_MODE': 'auto'})
+    def test_shell_cc_agent_does_not_reach_compose(self):
+        # v22: compose.yml の CC_AGENT は補間しない固定値。シェル環境に何があっても claude に解決し、Claude の argv まで届く。
+        for value in ('codex', '', 'gemini'):
+            with self.subTest(value=value):
+                values = self.resolved({'CC_AGENT': value})
+                self.assertEqual(values['CC_AGENT'], 'claude', values)
+                result = self.run_entrypoint(values['CC_AGENT'], values['CC_CODEX_START_MODE'], values['CC_CODEX_READ_ONLY'],
+                                             permission_mode=values['CC_CLAUDE_PERMISSION_MODE'])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('claude --permission-mode auto', self.records)
+                self.assertEqual(self.codex_calls, [])
 
 
 class SecretIsolationTests(EntrypointCase):

@@ -12,15 +12,10 @@ trap 'exit 1' INT
 # 起動の種類を決めるフラグ（引数解析が 1 にする）。
 BUILD=0 CLEAN=0 CHECK=0 CLEAN_MISSING=0
 
-# 起動する CLI（c3c 第1段階）。CLI 引数だけから決め、project env・シェル環境の CC_AGENT では
-# 選べない（許可リスト外なので export されず、finalize_agent() で readonly にする）。
-# 無指定は Claude（finalize_agent() が埋める。v22 で CLI の選択の記憶と初回選択を外した）。
-AGENT=""
-AGENT_SET=0
-READ_ONLY=0
-READ_ONLY_SET=0
+# 起動する CLI は Claude Code だけ（v22 で CLI の選択と Codex の対話起動を外した）。launcher は CC_AGENT を
+# 決めず export もしない。コンテナへ渡る値は compose.yml の固定値 claude だけ（シェル環境・.c3c/env では変えられない）。
 # Claude の bypass mode（#278）。CLI 引数 --bypass だけから決め、project env・シェル環境の BYPASS や
-# CC_CLAUDE_PERMISSION_MODE では選べない（ここで無条件に 0 にし、finalize_agent() で readonly にする）。
+# CC_CLAUDE_PERMISSION_MODE では選べない（ここで無条件に 0 にし、finalize_permission_mode() で readonly にする）。
 BYPASS=0
 BYPASS_SET=0
 # 本起動を固定するイメージの ID と、その -f 引数列（#278・#281。pin_run_image() だけが入れる）。
@@ -34,11 +29,6 @@ C3C_LAUNCH_IDENTITY_FILE=""
 export C3C_LAUNCH_IDENTITY_FILE
 # 置き場にファイルを作る段に入ったら 1（cleanup_launch_identity() はそのときだけ消す。渡さない起動では置き場に触れない）。
 LAUNCH_IDENTITY_CREATING=0
-# Codex の起動時 MCP 審査の protocol（codex-mcp-audit.py・Dockerfile.claude の label と同期）。
-# protocol 2（#150）から Codex の版には依存しない。未知 protocol は同じ審査方式として黙認しない。
-CODEX_AUDIT_PROTOCOL_VERSION=2
-CODEX_AUDIT_PROTOCOL_LABEL=io.c3c.codex-audit-protocol
-readonly CODEX_AUDIT_PROTOCOL_VERSION CODEX_AUDIT_PROTOCOL_LABEL
 # Claude 経路の project 設定ゲートの protocol（#163。claude-project-audit.py・Dockerfile.claude の label と同期）。
 CLAUDE_PROJECT_AUDIT_PROTOCOL_VERSION=1
 CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL=io.c3c.claude-project-audit-protocol
@@ -97,39 +87,27 @@ guard_warn() {
 
 usage() {
   cat <<EOF
-使い方: c3c [claude|codex] [オプション] [<ディレクトリ>]
-        c3c [claude|codex] --check [<ディレクトリ>...]
+使い方: c3c [オプション] [<ディレクトリ>]
+        c3c --check [<ディレクトリ>...]
         c3c --clean [<ディレクトリ>]
         c3c --check --clean-missing [<ディレクトリ>...]
 
 指定したディレクトリ（省略時は現在のディレクトリ）を作業ディレクトリにして、コンテナ化した
-Claude Code または Codex CLI を起動する。最初の位置引数が claude / codex ならサブコマンドとして
-CLI を指定する（同名のディレクトリは ./codex や -- codex と書く）。CLI を指定しない起動は
-Claude Code を起動する。
-旧入口 claude-container は削除済み。旧入口の Claude 固定の呼び出しは c3c claude <dir> に移行する。
-
-サブコマンド:
-  claude                Claude Code を起動する
-  codex                 Codex CLI を起動する（CODEX_DIR と対応イメージが必要。起動前に
-                        設定済み MCP のローカル command 定義を検査し、初回・変更時に確認する）
+Claude Code を起動する。最初の位置引数の claude / codex は v21 までの書き方として案内して止まるので、
+その名前のディレクトリは ./codex や -- codex と書く。
+旧入口 claude-container は削除済み。
 
 オプション:
   -b, --build          コンテナイメージを強制的に再ビルドしてから起動する
-  --agent <claude|codex>
-                        サブコマンドと同じ意味の別表記。サブコマンドとの併用は同値でも不可
-  --read-only           Codex 専用。Codex を read-only sandbox で起動する（諮問用）。
-                        最終的に選ばれた CLI が Claude なら終了コード 2
-  --bypass              Claude 専用。Claude を bypass mode（--permission-mode bypassPermissions）
-                        で起動する。既定は auto mode。最終的に選ばれた CLI が Codex なら
-                        終了コード 2
+  --bypass              Claude を bypass mode（--permission-mode bypassPermissions）で起動する。
+                        既定は auto mode
   --                    以降をすべてディレクトリ引数として扱う
   --clean <ディレクトリ>
                         そのプロジェクト分のイメージ・ネットワーク・
-                        ステージング済みビルドコンテキストを削除して終了する。
-                        CLI の指定とは併用できない
+                        ステージング済みビルドコンテキストを削除して終了する
   --clean              （ディレクトリなし）全プロジェクト分を削除して終了する
   --check [<ディレクトリ>...]
-                        起動せずに診断する（CLI 無指定は Claude の診断）
+                        起動せずに診断する
   --check --clean-missing [<ディレクトリ>...]
                         欠落パスの確認済みイメージだけを削除する
   -h, --help            このヘルプを表示して終了する
@@ -138,29 +116,41 @@ Claude Code を起動する。
 EOF
 }
 
-# --agent の値の共通処理（サブコマンドと --agent の両方から呼ぶ）。値欠落（末尾、または次が別オプション）・未知値・
-# 複数指定は exit 2。別 CLI へ fallback しない。
-set_agent_option() {
-  if [[ $AGENT_SET -eq 1 ]]; then
-    echo "ERROR: --agent は 1 回だけ指定してください。" >&2
-    exit 2
-  fi
-  case "$1" in
-    claude|codex) AGENT="$1" ;;
-    *)
-      echo "ERROR: --agent の値が不明です: '$1'（claude または codex）。" >&2
-      exit 2
-      ;;
+# v22 で外した CLI の選択（claude / codex のサブコマンド、--agent、--read-only）の案内（設計「旧い書き方の案内」）。
+# 引数解析の中から呼び、ほかの処理（ディレクトリの解決、.c3c/env の読み込み、ビルド、台帳への記録）より前に
+# 終了コード 2 で止める。通常起動・--check・--clean のどれでも同じ。
+# $1: claude・codex・both（どの案内を出すか）、$2: 最初の位置引数で止めたときの語（ディレクトリの書き方を添える）。
+reject_removed_syntax() {
+  local kind="$1" word="${2:-}"
+  {
+    echo "ERROR: c3c v22 で CLI の選択（claude / codex のサブコマンド、--agent、--read-only）を外しました。"
+    if [[ "$kind" == claude || "$kind" == both ]]; then
+      echo "  CLI の指定は要りません。c3c <ディレクトリ> で Claude Code を起動します（-b・--bypass はそのまま使えます）。"
+    fi
+    if [[ "$kind" == codex || "$kind" == both ]]; then
+      echo "  コンテナの中で Codex を対話で起動する機能はありません。Codex の対話はホストで起動してください。"
+      echo "  Claude のセッションから codex exec で呼ぶ使い方は残っています（README「Codex CLI をセカンドオピニオンとして使う」）。"
+    fi
+    if [[ -n "$word" ]]; then
+      echo "  $word という名前のディレクトリを指すときは ./$word か -- $word と書いてください。"
+    fi
+  } >&2
+  exit 2
+}
+# --agent の値から案内の種類を選ぶ（claude・codex はそのもの、無い・空・未知は両方）。
+removed_agent_kind() {
+  case "${1-}" in
+    claude|codex) printf '%s' "$1" ;;
+    *) printf both ;;
   esac
-  AGENT_SET=1
 }
 
-# 引数を解析する。最初の位置引数の claude / codex だけをサブコマンド（agent の明示指定）にする。
-# `--` 以降はすべて位置引数。未知オプションは exit 2（旧入口の「位置引数として扱う」解釈は削除済み）。
-# 同名ディレクトリは ./codex や -- codex と書く。
-# 結果は POSITIONAL_ARGS・C3C_SUBCOMMAND と各フラグの変数に置く。引数は配列の添字で順に読む。
+# 引数を解析する。引数は配列の添字で左から 1 回だけ読み、先に現れたものに従う（c3c claude --help は案内して 2、
+# c3c --help claude は usage を出して 0）。最初の位置引数の claude / codex、--agent、--read-only は
+# reject_removed_syntax() で止める（`--` 以降と 2 つ目以降の位置引数はディレクトリ）。同名ディレクトリは
+# ./codex や -- codex と書く。未知オプションは exit 2（旧入口の「位置引数として扱う」解釈は削除済み）。
+# 結果は POSITIONAL_ARGS と各フラグの変数に置く。
 declare -a POSITIONAL_ARGS=()
-C3C_SUBCOMMAND=""
 parse_cli_args() {
   local -a args=("$@")
   local argc=$# next=0 arg
@@ -176,24 +166,15 @@ parse_cli_args() {
       --clean) CLEAN=1 ;;
       --check) CHECK=1 ;;
       --clean-missing) CLEAN_MISSING=1 ;;
-      --agent=*) set_agent_option "${arg#--agent=}" ;;
+      --agent=*) reject_removed_syntax "$(removed_agent_kind "${arg#--agent=}")" ;;
       --agent)
-        # 値が無い（末尾、または次が別のオプション）ときは、次の引数を値として取らない。
-        if (( next >= argc )) || [[ ${args[next]} == -* ]]; then
-          echo "ERROR: --agent には claude または codex を指定してください。" >&2
-          exit 2
+        # 次の引数は覗くだけで値として取らない（案内の種類を選ぶだけ。末尾なら両方の案内）。
+        if (( next < argc )); then
+          reject_removed_syntax "$(removed_agent_kind "${args[next]}")"
         fi
-        set_agent_option "${args[next]}"
-        next=$((next + 1))
+        reject_removed_syntax both
         ;;
-      --read-only)
-        if [[ $READ_ONLY_SET -eq 1 ]]; then
-          echo "ERROR: --read-only は 1 回だけ指定してください。" >&2
-          exit 2
-        fi
-        READ_ONLY=1
-        READ_ONLY_SET=1
-        ;;
+      --read-only) reject_removed_syntax codex ;;
       --bypass)
         if [[ $BYPASS_SET -eq 1 ]]; then
           echo "ERROR: --bypass は 1 回だけ指定してください。" >&2
@@ -211,11 +192,10 @@ parse_cli_args() {
         exit 2
         ;;
       claude|codex)
-        if [[ ${#POSITIONAL_ARGS[@]} -eq 0 && -z "$C3C_SUBCOMMAND" ]]; then
-          C3C_SUBCOMMAND=$arg
-        else
-          POSITIONAL_ARGS+=("$arg")
+        if [[ ${#POSITIONAL_ARGS[@]} -eq 0 ]]; then
+          reject_removed_syntax "$arg" "$arg"
         fi
+        POSITIONAL_ARGS+=("$arg")
         ;;
       *) POSITIONAL_ARGS+=("$arg") ;;
     esac
@@ -224,14 +204,6 @@ parse_cli_args() {
 parse_cli_args "$@"
 # 解析し終えた元の引数は使わない（位置引数は dispatch の前に POSITIONAL_ARGS から入れ直す）。
 set --
-if [[ -n "$C3C_SUBCOMMAND" ]]; then
-  if [[ $AGENT_SET -eq 1 ]]; then
-    echo "ERROR: サブコマンド $C3C_SUBCOMMAND と --agent は併用できません（同じ値でも不可）。どちらか一方で指定してください。" >&2
-    exit 2
-  fi
-  set_agent_option "$C3C_SUBCOMMAND"
-fi
-readonly C3C_SUBCOMMAND
 # 通常起動と --clean のディレクトリは最大 1 件。通常起動だけ省略を `.` で補う（--check/--clean の
 # 引数なしは従来どおり「台帳全件」「全プロジェクト」の意味で `.` に置き換えない）。
 if [[ $CHECK -eq 0 ]]; then
@@ -247,55 +219,25 @@ fi
 # 黙って無効化されるのを防ぐ（#39）
 readonly BUILD
 readonly CLEAN_MISSING
-# --agent と clean 系は意味が曖昧（清掃は両 agent の記録を対象にする）なので併用を拒否する。
-if [[ $AGENT_SET -eq 1 && ( $CLEAN -eq 1 || $CLEAN_MISSING -eq 1 ) ]]; then
-  echo "ERROR: --agent は --clean / --clean-missing と併用できません。" >&2
-  exit 2
-fi
-# --read-only の検証は最終的に選ばれた agent に対して行う（finalize_agent()）。明示指定なら
-# ここで確定できるので早く止める。無指定は finalize_agent() が Claude にした後に同じ検査を通す。
-if [[ $READ_ONLY -eq 1 && $AGENT_SET -eq 1 && "$AGENT" != codex ]]; then
-  echo "ERROR: --read-only は --agent codex と併用してください。" >&2
-  exit 2
-fi
-# --bypass（#278）も同じく、明示指定ならここで止める。最終的な agent の検査は finalize_agent()。
+# --bypass（#278）は清掃と併用できない。
 if [[ $BYPASS -eq 1 && ( $CLEAN -eq 1 || $CLEAN_MISSING -eq 1 ) ]]; then
   echo "ERROR: --bypass は --clean / --clean-missing と併用できません。" >&2
   exit 2
 fi
-if [[ $BYPASS -eq 1 && $AGENT_SET -eq 1 && "$AGENT" != claude ]]; then
-  echo "ERROR: --bypass は Claude 専用です。c3c claude --bypass のように指定してください。" >&2
-  exit 2
-fi
 
-# agent の確定（各 dispatch 経路でちょうど 1 回）。無指定の既定は Claude。
-# Compose へは CLI 解析から導出したこの値だけを明示して渡す。
-# project env の読込より前に freeze し、利用側 env の許可リストには加えない（container 側も
-# enum を検証する）。CC_CODEX_START_MODE は preflight/run の段階で launcher が都度設定する。
-finalize_agent() {
-  [[ -n "$AGENT" ]] || AGENT=claude
-  if [[ $READ_ONLY -eq 1 && "$AGENT" != codex ]]; then
-    echo "ERROR: --read-only は Codex 専用です（選ばれた CLI: $AGENT）。c3c codex --read-only のように指定してください。" >&2
-    exit 2
-  fi
-  if [[ $BYPASS -eq 1 && "$AGENT" != claude ]]; then
-    echo "ERROR: --bypass は Claude 専用です（選ばれた CLI: $AGENT）。c3c claude --bypass のように指定してください。" >&2
-    exit 2
-  fi
-  readonly AGENT READ_ONLY BYPASS
-  CC_AGENT="$AGENT"
-  CC_CODEX_READ_ONLY="$READ_ONLY"
+# Claude の permission mode の確定（各 dispatch 経路でちょうど 1 回。通常起動は対象ディレクトリの解決の後、
+# .c3c/env を読むより前）。--bypass だけから決め、readonly にして export する（.c3c/env の許可リストには加えない。
+# container 側も enum を検証する）。
+finalize_permission_mode() {
+  readonly BYPASS
   if [[ $BYPASS -eq 1 ]]; then
     CC_CLAUDE_PERMISSION_MODE=bypass
   else
     CC_CLAUDE_PERMISSION_MODE=auto
   fi
-  readonly CC_AGENT CC_CODEX_READ_ONLY CC_CLAUDE_PERMISSION_MODE
-  CC_CODEX_START_MODE=""
-  export CC_AGENT CC_CODEX_READ_ONLY CC_CODEX_START_MODE CC_CLAUDE_PERMISSION_MODE
+  readonly CC_CLAUDE_PERMISSION_MODE
+  export CC_CLAUDE_PERMISSION_MODE
 }
-# 確定は dispatch の各経路で行う（通常起動は対象ディレクトリ解決の後、--check/--clean は
-# その直前）。引数解析直後には確定しない。
 
 # 曖昧な併用を clean_all の判定より先に拒否する（#118）。
 if [[ $CLEAN -eq 1 && ( $CHECK -eq 1 || $CLEAN_MISSING -eq 1 ) ]] \
@@ -424,9 +366,6 @@ clean_project() {
   rm -rf "$BUILD_CONTEXT_DIR" && echo "削除しました。" || echo "見つからないのでスキップします。"
   echo "MCP 承認記録を削除します: $MCP_APPROVAL_RECORD"
   rm -f "$MCP_APPROVAL_RECORD" && echo "削除しました。" || echo "見つからないのでスキップします。"
-  # Codex の承認記録はこのプロジェクトの subdirectory ごと（過去版を含む）削除し、他プロジェクトは残す。
-  echo "Codex MCP 承認記録を削除します: $CODEX_APPROVAL_DIR"
-  rm -rf "$CODEX_APPROVAL_DIR" && echo "削除しました。" || echo "見つからないのでスキップします。"
   echo "Claude project 設定の承認記録を削除します: $CLAUDE_PROJECT_APPROVAL_RECORD"
   rm -f "$CLAUDE_PROJECT_APPROVAL_RECORD" && echo "削除しました。" || echo "見つからないのでスキップします。"
   # 起動の身元情報（#281）は本起動の後に消すが、SIGKILL などで残ったものをこのプロジェクトの置き場ごと消す（他プロジェクトは残す）。
@@ -555,19 +494,15 @@ freeze_project_paths() {
   # MCP監査ゲートのTOFU承認記録の格納パス（#28）。
   MCP_APPROVAL_STORE="$CC_STATE_DIR/mcp-approvals"
   MCP_APPROVAL_RECORD="$MCP_APPROVAL_STORE/$PROJECT_NAME"
-  # Codex の起動時 MCP 審査の承認記録（#150 の protocol 2）。既存の Claude 記録とは別に、agent 固定の
-  # subdirectory へ hash を保存する。版は含めない（旧 <版>.json は読まない）。同じく env 読込前に freeze する。
-  CODEX_APPROVAL_DIR="$MCP_APPROVAL_STORE/codex/$PROJECT_NAME"
   CLAUDE_PROJECT_APPROVAL_DIR="$MCP_APPROVAL_STORE/claude-project"
   CLAUDE_PROJECT_APPROVAL_RECORD="$CLAUDE_PROJECT_APPROVAL_DIR/$PROJECT_NAME.json"
-  CODEX_APPROVAL_RECORD="$CODEX_APPROVAL_DIR/project-config.json"
   # ビルドコンテキストのステージング先。プロジェクトごとに分離しつつ、mktemp のような
   # ランダムパスは使わず固定パスにすることで、ビルドキャッシュを安定させ、trap による
   # クリーンアップも不要にする。
   BUILD_CONTEXT_DIR="$RUN_DIR/.build-context/$PROJECT_NAME"
   # 起動の身元情報（#281）の置き場。起動ごとに別のファイル（launch.<launcher の PID>.*）をこの下に作り、本起動の後に消す。
   LAUNCH_IDENTITY_DIR="$CC_STATE_DIR/launch-identity/$PROJECT_NAME"
-  readonly MCP_APPROVAL_STORE MCP_APPROVAL_RECORD CODEX_APPROVAL_DIR CODEX_APPROVAL_RECORD CLAUDE_PROJECT_APPROVAL_DIR CLAUDE_PROJECT_APPROVAL_RECORD BUILD_CONTEXT_DIR LAUNCH_IDENTITY_DIR
+  readonly MCP_APPROVAL_STORE MCP_APPROVAL_RECORD CLAUDE_PROJECT_APPROVAL_DIR CLAUDE_PROJECT_APPROVAL_RECORD BUILD_CONTEXT_DIR LAUNCH_IDENTITY_DIR
   # compose へはコマンド前置代入でなく export で渡す（readonly 変数への前置代入は
   # 一時上書きでなく代入エラーになり、set -euo pipefail 下で起動が abort する。
   # #39。compose.yml の context: ${BUILD_CONTEXT_DIR} が環境から解決する）
@@ -1015,7 +950,7 @@ guard_codex_dir() {
 # 内容（空 = 明示 opt-out）から決め、ここで別の解決規則を持たない。Node が opt-out で Codex が有効な
 # 組合せは、ベースイメージや packages.txt で npm が入るかをホスト側では判定できない（断定しない）ため
 # ビルド前に WARNING を出す（通常起動は進行可、--check は WARN 集計）。Node・Codex の値の妥当性
-# （書式）は Dockerfile.claude のビルド時検証と guard_codex_agent() が担う。
+# （書式）は Dockerfile.claude のビルド時検証が担う。
 # 残った copilot-version.txt（v21 で Copilot CLI の opt-in を廃止）は、resolve_asset_source() を通さずに
 # project の置き場だけを見て、空白だけの通常のファイル以外は起動・-b・--check で止める。
 guard_build_input_defaults() {
@@ -1070,55 +1005,10 @@ guard_build_input_defaults() {
   return 0
 }
 
-# --agent codex の静的前提（c3c 第1段階）。専用 home（CODEX_DIR）と Codex の版指定
-# （codex-version.txt。同梱 default は latest で、project 側の空ファイルは opt-out）を、
-# 通常起動と --check の両方で診断する。起動時審査は Codex の版に依存しない（#150）。固定版・latest の
-# どちらも通し、空ファイル（opt-out）だけを止める。
-guard_codex_agent() {
-  [[ "$AGENT" == codex ]] || return 0
-  if [[ -z "${CODEX_DIR:-}" ]]; then
-    guard_fail "ERROR: --agent codex には Codex 専用の認証ディレクトリ CODEX_DIR が必要です。$PROJECT_CONF_DIR/env に CODEX_DIR=~/.codex-container のように設定してください（ホストの実 ~/.codex は指定できません。README「Codex CLI を対話で使う」節）。起動を中止します。" || return 1
-  fi
-  resolve_asset_source codex-version.txt
-  local value origin_text="同梱 default"
-  [[ "$ASSET_ORIGIN" == "project" ]] && origin_text="project"
-  value="$(tr -d '[:space:]' < "$ASSET_PATH")" || {
-    guard_fail "ERROR: $ASSET_PATH を読めません。起動を中止します。" || return 1
-  }
-  case "$value" in
-    "")
-      guard_fail "ERROR: $PROJECT_CONF_DIR/codex-version.txt が空です（Codex の opt-out。このイメージには Codex CLI を導入しません）。Codex を使うには固定版（例: 0.156.0）か latest を書くか、ファイルを削除して同梱 default を使い、-b で再ビルドしてください（npm が必要なため node-version.txt も空にしないでください）。起動を中止します。" || return 1
-      ;;
-    *)
-      # 書式は Dockerfile.claude のビルド時検証と同じ（素の X.Y.Z か latest）。ビルドで必ず止まる値を先に診断する。
-      if [[ ! "$value" =~ ^([0-9]+\.[0-9]+\.[0-9]+|latest)$ ]]; then
-        guard_fail "ERROR: $ASSET_PATH の $value は Codex の版指定の書式ではありません（0.156.0 のような素のバージョンか latest）。起動を中止します。" || return 1
-      fi
-      [[ ${CHECK_MODE:-0} -eq 1 ]] && echo "[OK]   Codex 版指定: $value（採用元: $origin_text）"
-      ;;
-  esac
-  return 0
-}
-
-# 対応 image の確認。固定 label io.c3c.codex-audit-protocol が対応 protocol と一致するイメージでだけ
-# 検査用コンテナと本起動を行う。label 欠落・未知値（旧イメージ）では preflight 自体を起動しない。
-# 通常起動では必要な明示ビルドの後に呼び、--check では既存イメージの静的診断として呼ぶ。
-guard_codex_image_support() {
-  local label
-  if ! label=$(podman image inspect --format "{{index .Labels \"$CODEX_AUDIT_PROTOCOL_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null); then
-    guard_fail "ERROR: イメージ $IMAGE_NAME を inspect できないため Codex 対応を確認できません。起動を中止します。" || return 1
-  fi
-  if [[ "$label" != "$CODEX_AUDIT_PROTOCOL_VERSION" ]]; then
-    guard_fail "ERROR: イメージ $IMAGE_NAME は Codex 起動時 MCP 審査（protocol $CODEX_AUDIT_PROTOCOL_VERSION）に対応していません（label $CODEX_AUDIT_PROTOCOL_LABEL=${label:-なし}）。-b で再ビルドしてください。起動を中止します。" || return 1
-  fi
-  [[ ${CHECK_MODE:-0} -eq 1 ]] && echo "[OK]   Codex 審査 protocol: $CODEX_AUDIT_PROTOCOL_LABEL=$label"
-  return 0
-}
-
 # コンテナ内の配置の確認（改名 第 2 段。#241 で版を 3 に上げた）。v16 の compose は承認記録を /etc/c3c/*、秘密を
 # 新パスにだけ載せ、v15.1 以前のイメージの entrypoint.sh はそこを読まない。#241 より前のイメージは記録の置き場の
 # 名前を検証せず、古い Claude Code では名前が黙って無視される。既存イメージの label が対応値でなければ -b を案内して
-# 止める（guard_codex_image_support() と同じ型）。未ビルドなら何もしない（run_explicit_build() が label 付きで
+# 止める。未ビルドなら何もしない（run_explicit_build() が label 付きで
 # 作る。#248）。通常起動の -b は、この後の明示ビルドで作り直すので見ない（guard_ipv6() と同じ）。通常起動ではガード列で
 # 呼び、ホストの MCP 承認の対話・検査用コンテナ・本起動より前に止める。--check では既存イメージの静的診断。
 # 未ビルドと扱うのは podman image exists の rc 1（不在）だけ。ストレージの検査失敗（rc 125 等）で素通りすると、
@@ -1153,11 +1043,8 @@ check_image_layout() {
 }
 
 # コンテナの中の /cd を止める managed settings（#243）を持つイメージかを label で確かめる。check_image_layout() が
-# イメージの存在（rc 0）と配置を確かめた後にだけ呼ぶので、podman image exists は呼び直さない。Codex 経路は
-# Claude Code の /cd を使わないので見ない（止めると Codex の利用者に不要な -b を強いる）。--check は agent 無指定
-# なら Claude の診断なので、ここも判定する。
+# イメージの存在（rc 0）と配置を確かめた後にだけ呼ぶので、podman image exists は呼び直さない。
 check_claude_managed_settings() {
-  [[ "$AGENT" == claude ]] || return 0
   local v
   if ! v=$(podman image inspect --format "{{index .Labels \"$CLAUDE_MANAGED_SETTINGS_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null); then
     guard_fail "ERROR: イメージ $IMAGE_NAME を inspect できないため、managed settings への対応を確認できません。起動を中止します。" || return 1
@@ -1261,258 +1148,6 @@ apply_run_image_pin() {
   export C3C_IMAGE_REF
   RUN_IMAGE_PIN_ARGS=(-f "$2")
   echo "INFO: 起動するイメージを ID $1 に固定します。" >&2
-}
-
-# 承認記録の正本の形。launcher が書き、コンテナ内の codex-mcp-audit.py verify が :ro で読む。
-codex_record_content() {
-  printf '{"protocol_version":%s,"hash":"%s"}\n' "$CODEX_AUDIT_PROTOCOL_VERSION" "$1"
-}
-
-# 承認記録の静的検証（--check 用）。JSON 1 文書・重複 key 拒否・key 集合の完全一致・int の protocol・
-# 小文字 hash を python3 -I で検証する（grep の正規表現では前後の garbage や
-# `.` の任意一致を通してしまう）。通常起動は codex_record_content() との完全一致で照合する。
-validate_codex_record_file() {
-  python3 -I - "$1" "$CODEX_AUDIT_PROTOCOL_VERSION" <<'PYTHON' 2>/dev/null
-import json
-import re
-import sys
-
-path, protocol_version = sys.argv[1:3]
-
-
-def pairs(items):
-    result = {}
-    for key, value in items:
-        if key in result:
-            raise ValueError('duplicate key')
-        result[key] = value
-    return result
-
-
-def reject(_name):
-    raise ValueError('non-standard constant')
-
-
-try:
-    with open(path, 'rb') as handle:
-        doc = json.loads(handle.read().decode('utf-8'), object_pairs_hook=pairs, parse_constant=reject)
-except (OSError, ValueError):
-    sys.exit(1)
-ok = (isinstance(doc, dict) and set(doc) == {'protocol_version', 'hash'}
-      and type(doc['protocol_version']) is int and doc['protocol_version'] == int(protocol_version)
-      and isinstance(doc['hash'], str) and re.fullmatch(r'[0-9a-f]{64}', doc['hash']) is not None)
-sys.exit(0 if ok else 1)
-PYTHON
-}
-
-# 承認記録を dir 0700 / file 0600、同一 dir の一時ファイルからの atomic replace で書く。
-write_codex_record() {
-  local hash="$1" tmp
-  (
-    umask 077
-    mkdir -p "$CODEX_APPROVAL_DIR" || exit 1
-    chmod 700 "$MCP_APPROVAL_STORE" "$MCP_APPROVAL_STORE/codex" "$CODEX_APPROVAL_DIR" || exit 1
-    tmp=$(mktemp "$CODEX_APPROVAL_DIR/.tmp.XXXXXX") || exit 1
-    trap 'rm -f -- "$tmp"' EXIT
-    chmod 600 "$tmp" || exit 1
-    codex_record_content "$hash" > "$tmp" || exit 1
-    mv -f -- "$tmp" "$CODEX_APPROVAL_RECORD" || exit 1
-    trap - EXIT
-  ) || {
-    echo "ERROR: Codex MCP 承認記録を書けません: $CODEX_APPROVAL_RECORD。起動を中止します" >&2
-    exit 1
-  }
-}
-
-# 検査用コンテナ（非 TTY、stdin は /dev/null）を起動し、stdout の protocol 2 文書だけを厳密に検証する。
-# 結果は CODEX_HASH / CODEX_COUNT / CODEX_DISPLAY[] に入れる。protocol には利用者が埋め込んだ秘密が
-# command/args に含まれうるため永続ログへ保存せず、0700 の一時 dir に置いて終了時に削除する。
-CODEX_PREFLIGHT_TMP=""
-cleanup_codex_preflight() {
-  [[ -n "$CODEX_PREFLIGHT_TMP" ]] && rm -rf -- "$CODEX_PREFLIGHT_TMP"
-  CODEX_PREFLIGHT_TMP=""
-  return 0
-}
-run_codex_preflight() {
-  CODEX_HASH=""
-  CODEX_COUNT=""
-  CODEX_DISPLAY=()
-  local override="$RUN_DIR/compose.codex-preflight.yml" rc=0
-  if [[ ! -f "$override" ]]; then
-    echo "ERROR: 検査用の固定 Compose override がありません: $override。起動を中止します" >&2
-    exit 1
-  fi
-  CODEX_PREFLIGHT_TMP=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/cc-codex-preflight.XXXXXX") || {
-    echo "ERROR: 検査用の一時ディレクトリを作成できません。起動を中止します" >&2
-    exit 1
-  }
-  trap 'cleanup_codex_preflight' EXIT
-  chmod 700 "$CODEX_PREFLIGHT_TMP"
-  ( umask 077; : > "$CODEX_PREFLIGHT_TMP/protocol" ) || exit 1
-  echo "INFO: Codex 起動時 MCP 審査: リポジトリの .codex/config.toml の MCP 定義を検査用コンテナで読みます（agent と MCP command は起動しません）" >&2
-  CC_CODEX_START_MODE=preflight
-  export CC_CODEX_START_MODE
-  # 検査と本起動で同じ mount・working directory・固定引数を使う。preflight 専用 override は
-  # tty/stdin_open だけを上書きし、-T と </dev/null でホスト側の TTY も要求しない。
-  # BASE_IMAGE は build と本起動と同じ完全名にそろえる（run_main_compose() と同じ。#248）。
-  local ref
-  ref=$(base_image_pull_ref) || exit 1
-  CONTEXT="$WORKING_DIR" C3C_DIR="$RUN_DIR" ASSET_HASH="$ASSET_HASH" BASE_IMAGE="$ref" \
-    podman compose -f "$RUN_DIR/compose.yml" "${COMPOSE_OVERRIDE_ARGS[@]}" -f "$override" -p "$PROJECT_NAME" --in-pod false --env-file /dev/null \
-    run --rm -T claude-auth-workspace </dev/null >"$CODEX_PREFLIGHT_TMP/protocol" || rc=$?
-  if [[ $rc -ne 0 ]]; then
-    echo "ERROR: Codex 起動時 MCP 審査: 検査用コンテナが終了コード $rc で失敗しました。本起動は行いません" >&2
-    exit 1
-  fi
-  # stdout 全体が対応 protocol の JSON 1 文書であることを python3 -I で検証する（shell で再解釈しない）。
-  # summary は 1 行目 hash、2 行目件数、以降が表示用行（制御文字は除去済み）。
-  if ! python3 -I - "$CODEX_PREFLIGHT_TMP/protocol" "$CODEX_PREFLIGHT_TMP/summary" \
-      "$CODEX_AUDIT_PROTOCOL_VERSION" <<'PYTHON'
-import json
-import re
-import sys
-
-source, summary, protocol_version = sys.argv[1:4]
-CONTROL = re.compile(r'[\x00-\x1f\x7f]')
-
-
-def fail(message):
-    print('ERROR: Codex 起動時 MCP 審査: ' + message + '。本起動は行いません', file=sys.stderr)
-    sys.exit(1)
-
-
-def pairs(items):
-    result = {}
-    for key, value in items:
-        if key in result:
-            fail('protocol に重複 key があります')
-        result[key] = value
-    return result
-
-
-def is_str(value):
-    return isinstance(value, str)
-
-
-def is_str_list(value):
-    return isinstance(value, list) and all(is_str(item) for item in value)
-
-
-def is_env_var(item):
-    # codex-mcp-audit.py と同じ受理範囲: 文字列名か {name, source?}（source は null/local/remote）。
-    if is_str(item):
-        return True
-    return (isinstance(item, dict) and 'name' in item and set(item) <= {'name', 'source'}
-            and is_str(item['name']) and item.get('source') in (None, 'local', 'remote'))
-
-
-try:
-    with open(source, 'rb') as handle:
-        text = handle.read().decode('utf-8')
-except (OSError, UnicodeDecodeError):
-    fail('検査用コンテナの stdout を UTF-8 として読めません')
-try:
-    doc = json.loads(text, object_pairs_hook=pairs, parse_constant=lambda name: fail('protocol に非標準の定数があります'))
-except ValueError:
-    fail('検査用コンテナの stdout が protocol の JSON 1 文書ではありません（余分な出力・破損・欠落）')
-if not isinstance(doc, dict) or set(doc) != {'protocol_version', 'hash', 'count', 'servers'}:
-    fail('protocol の形式が対応 protocol と異なります')
-if type(doc['protocol_version']) is not int or doc['protocol_version'] != int(protocol_version):
-    fail('protocol version が対応 protocol と異なります')
-if not is_str(doc['hash']) or not re.fullmatch(r'[0-9a-f]{64}', doc['hash']):
-    fail('hash の形式が不正です')
-if type(doc['count']) is not int or doc['count'] < 0:
-    fail('count の形式が不正です')
-servers = doc['servers']
-if not isinstance(servers, list) or doc['count'] != len(servers):
-    fail('servers と count が一致しません')
-lines = []
-for server in servers:
-    if not isinstance(server, dict) or set(server) != {'name', 'command', 'args', 'cwd', 'env_keys', 'env_vars',
-                                                       'environment_id'}:
-        fail('servers の要素の形式が対応 protocol と異なります')
-    if not (is_str(server['name']) and is_str(server['command']) and is_str_list(server['args'])
-            and (server['cwd'] is None or is_str(server['cwd'])) and is_str_list(server['env_keys'])
-            and isinstance(server['env_vars'], list) and all(is_env_var(item) for item in server['env_vars'])
-            and (server['environment_id'] is None or is_str(server['environment_id']))):
-        fail('servers の要素の型が対応 protocol と異なります')
-    env_vars = []
-    for item in server['env_vars']:
-        if is_str(item):
-            env_vars.append(item)
-        else:
-            env_vars.append(item['name'] + ('[' + item['source'] + ']' if item.get('source') else ''))
-    line = '  - %s: %s%s（cwd: %s、env: %s、env_vars: %s%s）' % (
-        server['name'], server['command'], ''.join(' ' + arg for arg in server['args']),
-        server['cwd'] if server['cwd'] is not None else '-',
-        ', '.join(server['env_keys']) or '-', ', '.join(env_vars) or '-',
-        '、environment: ' + server['environment_id'] if server['environment_id'] is not None else '')
-    lines.append(CONTROL.sub('', line))
-# 一時ファイルは umask に依らず 0600 で作る（表示行に command/args が含まれるため）。
-import os
-fd = os.open(summary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-    handle.write(doc['hash'] + '\n' + str(doc['count']) + '\n')
-    for line in lines:
-        handle.write(line + '\n')
-PYTHON
-  then
-    exit 1
-  fi
-  local -a summary_lines=()
-  mapfile -t summary_lines < "$CODEX_PREFLIGHT_TMP/summary"
-  CODEX_HASH="${summary_lines[0]:-}"
-  CODEX_COUNT="${summary_lines[1]:-}"
-  if [[ ! "$CODEX_HASH" =~ ^[0-9a-f]{64}$ || ! "$CODEX_COUNT" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: Codex 起動時 MCP 審査: 検証結果を読み取れません。本起動は行いません" >&2
-    exit 1
-  fi
-  CODEX_DISPLAY=("${summary_lines[@]:2}")
-  cleanup_codex_preflight
-  trap - EXIT
-  return 0
-}
-
-# Codex の独立承認（TOFU＋変更検知）。既存 Claude の check_mcp_approval() と同じ人間ゲートだが、
-# 拒否・TTY 無し・EOF ではコンテナ内のゲートへ委ねず Codex を起動しない。count=0 も空定義の
-# hash として記録し、本起動へ :ro で渡す（人間への確認は省略できる）。
-# CODEX_MCP_APPROVAL_FILE は全分岐の末尾で無条件 export する（env 由来の値を信用しない）。
-check_codex_approval() {
-  local expected recorded=""
-  expected=$(codex_record_content "$CODEX_HASH")
-  if [[ -f "$CODEX_APPROVAL_RECORD" ]]; then
-    recorded=$(cat "$CODEX_APPROVAL_RECORD" 2>/dev/null || echo "")
-  fi
-  if [[ -n "$recorded" && "$recorded" == "$expected" ]]; then
-    echo "INFO: Codex MCP 審査: ローカル command 定義（$CODEX_COUNT 件）は承認済み（ハッシュ一致）。確認を省略します" >&2
-  elif [[ "$CODEX_COUNT" -eq 0 ]]; then
-    echo "INFO: Codex MCP 審査: 対象のローカル command 定義は 0 件です。空定義として記録し、本起動でも照合します" >&2
-    write_codex_record "$CODEX_HASH"
-  else
-    echo "WARNING: リポジトリの .codex/config.toml に、前回の承認から変わっている（または未承認の）ローカル command 定義があります。そのコードは Codex のセッション中に実行され、export された全ての秘密を読めます:" >&2
-    if [[ -n "$recorded" ]]; then
-      echo "  （注: 前回のホスト側承認から定義が変わっています）" >&2
-    fi
-    # 各値の制御文字は protocol 検証時に除去済み。表示用の改行は残し、定義ごとに区切る。
-    printf '%s\n' "${CODEX_DISPLAY[@]}" >&2
-    printf 'これらの MCP サーバーの起動を許可し、この承認を記憶しますか? [y/N] ' >&2
-    local codex_confirm=""
-    if ! { read -r codex_confirm </dev/tty; } 2>/dev/null; then
-      echo "ERROR: 対話可能な TTY がないため Codex の MCP 実行定義を確認できません。Codex は起動しません" >&2
-      exit 1
-    fi
-    case "$codex_confirm" in
-      y | Y | yes | YES | Yes)
-        write_codex_record "$CODEX_HASH"
-        ;;
-      *)
-        echo "ERROR: Codex の MCP 実行定義の確認が拒否されました。Codex は起動しません" >&2
-        exit 1
-        ;;
-    esac
-  fi
-  CODEX_MCP_APPROVAL_FILE="$CODEX_APPROVAL_RECORD"
-  export CODEX_MCP_APPROVAL_FILE
 }
 
 # Claude 経路の project 設定ゲート（#163）。.claude か .mcp.json が存在する（symlink を含む）repo でだけ
@@ -1808,7 +1443,7 @@ validate_claude_config_ro_path() {
 # 基点の .claude.json を compose より前に検査する（#159）。compose.yml は短い書式で bind するので、
 # source が無いと podman が空のディレクトリを作り、イメージ内の通常ファイル /home/node/.claude.json
 # へのマウントが crun の Not a directory（rc=126）で分かりにくく失敗する。作られたディレクトリは
-# 残り、利用者が手で消すまで同じ失敗が続く。Codex 経路も同じ compose サービスを使うので同じ扱い。
+# 残り、利用者が手で消すまで同じ失敗が続く。
 # 通常ファイルへの symlink は通す（:ro 保護の 13 項目と違い、もともと rw の共有で、ホストの dotfile
 # 管理で symlink にしている構成を壊さないため）。基点が解決できないときは何も言わずに通し、
 # 診断は prepare_claude_config_ro() に任せる。{} の自動作成はしない。
@@ -2412,6 +2047,9 @@ guard_home_mounts() {
   # HOME_MOUNT（rw）だけが止まる、:ro で守っているものとホストで実行・参照されるもの。既存の rw マウントは
   # 警告に留めている（README「ホストの Claude Code 設定の読み取り専用保護」の限界 (1)）が、新しいキーは最初から塞ぐ。
   # 相対パスの GITCONFIG_FILE も、HOME_MOUNT_RO だけのときを含めて止める（比べられないため）。
+  # HOME の .codex/plugins/cache は v22 で外したホストの Codex plugin の共有の置き場だが、残す: ホストの Codex が
+  # その skill・hook を読む。重なりは祖先も見るので、ホストの ~/.codex（config.toml の notify などで、ホストで
+  # コマンドを走らせられる）を HOME_MOUNT で rw につなぐ値も、この項が止めている。名残として消さない。
   for item in "GITCONFIG_FILE|${GITCONFIG_FILE:-}" "AGENTS_DIR|${AGENTS_DIR:-}" "AGENTS_DIR|${AGENTS_DIR_SPELLED:-}" \
               "HOME の .codex/plugins/cache|$HOME/.codex/plugins/cache" "RUN_DIR|$RUN_DIR" "state directory|$CC_STATE_DIR" \
               "HOME_MOUNT_RO|$ro_source" "HOME_MOUNT_RO|$ro_spelled"; do
@@ -3354,7 +2992,6 @@ check_one_project() {
   guard_secrets_dir || true
   guard_codex_dir || true
   guard_build_input_defaults || true
-  guard_codex_agent || true
   guard_shared_mount || true
   guard_shared_home_alias || true
   guard_agents_dir || true
@@ -3439,33 +3076,9 @@ check_one_project() {
 
   guard_asset_drift || true
 
-  # --agent codex の静的診断（起動・書込みなし）。対応 label と承認記録の存在・形式だけを見る。
-  # 実効 MCP の動的照合は検査用コンテナが必要なので not run とし、承認済みとは報告しない。
-  if [[ "$AGENT" == codex ]]; then
-    if ! command -v podman >/dev/null 2>&1; then
-      echo "[SKIP] podman が見つからないため Codex 対応イメージの確認をスキップ"
-    elif podman image exists "$IMAGE_NAME" 2>/dev/null; then
-      guard_codex_image_support || true
-    else
-      echo "[INFO] Codex 対応イメージ: 未ビルド（初回の --agent codex 起動時に明示ビルドしてから $CODEX_AUDIT_PROTOCOL_LABEL を確認します）"
-    fi
-    if [[ -f "$CODEX_APPROVAL_RECORD" ]]; then
-      if validate_codex_record_file "$CODEX_APPROVAL_RECORD"; then
-        echo "[OK]   Codex MCP 承認記録: あり（形式 OK、$CODEX_APPROVAL_RECORD）"
-      else
-        guard_warn "[WARN] Codex MCP 承認記録の形式が不正です（$CODEX_APPROVAL_RECORD）。起動時に改めて確認します"
-      fi
-    else
-      echo "[INFO] Codex MCP 承認記録: なし。初回起動時に確認プロンプトが出ます"
-    fi
-    echo "[INFO] Codex 実効 MCP の動的照合: not run（--check は検査用コンテナを起動しないため、記録が現在の定義と一致するかは判定しません）"
-  fi
-
   # Claude の project 設定ゲート（#163）。--check は検査用コンテナを起動しない。ホストに python3 があれば
   # 同じ helper をホスト上で参考実行する（repo のファイルを読むだけ。git も repo のコードも実行しない）。
-  if [[ "$AGENT" == codex ]]; then
-    echo "[INFO] Claude project 設定ゲート: Codex 経路では使用しない（Claude の診断は --agent claude で行う）"
-  elif ! claude_project_gate_needed; then
+  if ! claude_project_gate_needed; then
     echo "[OK]   Claude project 設定ゲート: 対象なし（.claude も .mcp.json も無い）"
   else
     if ! command -v podman >/dev/null 2>&1; then
@@ -3506,17 +3119,9 @@ check_one_project() {
     fi
   fi
 
-  # Claude の .mcp.json ゲートの診断は Claude 経路だけ。Codex 経路では Codex の審査（上）を使い、
-  # Claude 側の承認状態を Codex の承認として表示しない（通常起動の分岐と同じ）。
-  if [[ "$AGENT" == codex ]]; then
-    echo "[INFO] Claude の .mcp.json ゲート: Codex 経路では使用しない（Claude の診断は --agent claude で行う）"
-    MCP_STATE="skipped-codex"
-  else
-    compute_mcp_state
-  fi
+  # Claude の .mcp.json ゲートの診断。
+  compute_mcp_state
   case "$MCP_STATE" in
-    skipped-codex)
-      ;;
     nojq)
       echo "[SKIP] jq が見つからないため MCP 監査ゲートの事前承認確認をスキップ"
       ;;
@@ -3559,6 +3164,7 @@ report_leftover_place() {
 }
 check_leftover_state() {
   report_leftover_place "$CC_STATE_DIR/agent-preferences" "v21 までの CLI の選択の記憶"
+  report_leftover_place "$CC_STATE_DIR/mcp-approvals/codex" "v21 までの Codex の MCP 承認記録"
   return 0
 }
 
@@ -3600,7 +3206,7 @@ run_check_mode() (
   fi
 
   # 入口以外の呼び出し経路は走査しない。
-  echo "[INFO] 入口移行: 旧入口は削除済み。外部スクリプト・alias・PATH の呼び出しは c3c claude / c3c codex へ移行してください（c3c 無指定は Claude）。"
+  echo "[INFO] 入口: v21 までの c3c claude / c3c codex / --agent / --read-only は v22 で外しました。外部スクリプト・alias・PATH の呼び出しは c3c [オプション] [<ディレクトリ>] に直してください（--check はそれらの呼び出しを探しません）。"
   check_leftover_state
   # シェル環境の CODEX_HOST_PLUGINS はプロジェクトに属さないので、対象の数によらずここで 1 回だけ見る
   # （プロジェクトごとの guard_removed_codex_host_plugins() は .c3c/env の行だけを見る）。当たれば最後に 1 で終わる。
@@ -3731,17 +3337,15 @@ for row in data["paths"]:
 (( ${#POSITIONAL_ARGS[@]} == 0 )) || set -- "${POSITIONAL_ARGS[@]}"
 
 # --clean をディレクトリ引数なしで呼んだ場合は全プロジェクト分を削除して終了
-# （agent 確定はこの経路では既定の Claude）
 if [[ $CLEAN -eq 1 && $# -eq 0 ]]; then
-  finalize_agent
+  finalize_permission_mode
   clean_all
   exit 0
 fi
 
 # --check（内部運用issue参照）: 引数なしは起動台帳の全件診断（parser は `.` に置き換えない）。
-# agent 無指定は Claude の診断。
 if [[ $CHECK -eq 1 ]]; then
-  finalize_agent
+  finalize_permission_mode
   run_check_mode ${POSITIONAL_ARGS[@]+"${POSITIONAL_ARGS[@]}"}
   exit $?
 fi
@@ -3758,14 +3362,13 @@ freeze_project_paths
 
 # --clean <directory>: このプロジェクト分のみ削除して終了
 if [[ $CLEAN -eq 1 ]]; then
-  finalize_agent
+  finalize_permission_mode
   clean_project
   exit 0
 fi
 
-# 通常起動: 対象ディレクトリの解決後・env 読込前に agent を確定する（明示指定、無指定は Claude）。
-# --read-only の検証は finalize_agent() 内で最終的な agent に対して行う。
-finalize_agent
+# 通常起動: 対象ディレクトリの解決後・env 読込前に permission mode を確定する。
+finalize_permission_mode
 
 cd -- "$WORKING_DIR" 2>/dev/null || guard_fail "ERROR: ディレクトリを開けません: $WORKING_DIR" \
   "パスが存在するディレクトリか、アクセス権があるかを確認してください。"
@@ -3800,7 +3403,6 @@ guard_gitconfig_file
 guard_secrets_dir
 guard_codex_dir
 guard_build_input_defaults
-guard_codex_agent
 guard_shared_mount
 guard_shared_home_alias
 guard_agents_dir
@@ -3815,29 +3417,21 @@ if [[ $BYPASS -eq 1 ]]; then
   echo "INFO: Claude を bypass mode（--permission-mode bypassPermissions）で起動します。" >&2
 fi
 
-# 選択した CLI 側のゲートだけを通す。Claude の .mcp.json ゲートは従来どおり、Codex は
-# 検査用コンテナの結果に対する独立承認（下の check_codex_approval）を使い、互いに代用しない。
-# CODEX_MCP_APPROVAL_FILE も MCP_APPROVAL_FILE と同じく、全経路で launcher の値だけを export する。
+# compose.yml に v21 の Codex の承認記録のマウント（${CODEX_MCP_APPROVAL_FILE:-/dev/null}）が残る間は、
+# シェル環境の値を渡さないよう空にして export する（マウントと一緒に外す）。
 CODEX_MCP_APPROVAL_FILE=""
 export CODEX_MCP_APPROVAL_FILE
-# Claude の project 設定ゲートの変数も、全経路で launcher の値だけを export する（env 由来の値を使わない）。
+# Claude の project 設定ゲートの変数は、launcher の値だけを export する（env 由来の値を使わない）。
 CLAUDE_PROJECT_APPROVAL_FILE=""
 CC_CLAUDE_START_MODE=run
 export CLAUDE_PROJECT_APPROVAL_FILE CC_CLAUDE_START_MODE
 CLAUDE_PROJECT_GATE=0
-if [[ "$AGENT" == claude ]] && claude_project_gate_needed; then
+if claude_project_gate_needed; then
   CLAUDE_PROJECT_GATE=1
 fi
-if [[ "$AGENT" == claude ]]; then
-  check_mcp_approval
-else
-  MCP_APPROVAL_FILE=""
-  export MCP_APPROVAL_FILE
-fi
+check_mcp_approval
 
-# Claude 経路では MCP 承認後にホストの Claude 設定へ placeholder を作る。
-# Codex 経路では同じ mount を使う検査のため、placeholder・必要な build が承認より先行する。
-# Codex 承認を拒否しても、これらや native CLI による専用 home への書込みは残りうる。
+# MCP 承認後にホストの Claude 設定へ placeholder を作る。
 prepare_claude_config_ro
 prepare_claude_json_mountpoint
 guard_plugins_alias
@@ -3875,24 +3469,15 @@ if [[ -z "${TZ:-}" ]]; then
 fi
 
 # -b のビルドは run と分離して実行する（run_explicit_build() 参照、fail-closed）。
-# イメージが無いときも、経路（Claude・Codex・project 設定ゲートの有無）によらず -b なしで明示ビルドする
-# （#248）。compose の暗黙ビルドは、ベースを取り直さず、失敗しても古いイメージで起動しうる（fail-open）うえ、
-# Codex やゲートの経路では続く label 確認の前に本起動へ進んでしまうため。イメージがあり -b なしならビルドしない。
+# イメージが無いときも、project 設定ゲートの有無によらず -b なしで明示ビルドする（#248）。compose の暗黙ビルドは、
+# ベースを取り直さず、失敗しても古いイメージで起動しうる（fail-open）うえ、ゲートの経路では続く label 確認の前に
+# 本起動へ進んでしまうため。イメージがあり -b なしならビルドしない。
 if [[ $BUILD -eq 1 || $IMAGE_PRESENT -eq 0 ]]; then
   run_explicit_build
 fi
 
-if [[ "$AGENT" == codex ]]; then
-  # 実際に起動する image（-b 後は再ビルド後のもの）を inspect し、対応 label でだけ先へ進む。
-  guard_codex_image_support
-  run_codex_preflight
-  check_codex_approval
-  CC_CODEX_START_MODE=run
-  export CC_CODEX_START_MODE
-fi
-
-# ビルドの後・Claude の検査用コンテナと本起動の前に、起動するイメージを ID へ固定する（#278・#281）。Codex の検査用
-# コンテナ（上）は固定の前に名前で起動する。--bypass は label も確かめ、読めなければ止める。それ以外は名前で起動を続ける。
+# ビルドの後・Claude の検査用コンテナと本起動の前に、起動するイメージを ID へ固定する（#278・#281）。
+# --bypass は label も確かめ、読めなければ止める。それ以外は名前で起動を続ける。
 pin_run_image
 
 if [[ $CLAUDE_PROJECT_GATE -eq 1 ]]; then

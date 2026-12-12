@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """launcher の Claude project 設定ゲート（#163）の回帰試験。
 
-tests/test_codex_launch.py の LaunchCase（隔離 HOME・fixture project・fake podman/compose・専用 PTY）を使う。
+tests/test_launch_preflight.py の LaunchCase（隔離 HOME・fixture project・fake podman/compose・専用 PTY）を使う。
 検査用コンテナの protocol は fake compose が state['claude_preflight'] から返す。
 """
 
@@ -12,7 +12,7 @@ import shutil
 import sys
 import unittest
 
-from test_codex_launch import LaunchCase
+from test_launch_preflight import LaunchCase
 
 HASH_A = 'a' * 64
 HASH_B = 'b' * 64
@@ -44,7 +44,7 @@ class ClaudeProjectLaunchCase(LaunchCase):
         return record
 
     def launch(self, **kwargs):
-        return self.run_launcher('--agent', 'claude', str(self.proj), **kwargs)
+        return self.run_launcher(str(self.proj), **kwargs)
 
 
 class GateSelectionTests(ClaudeProjectLaunchCase):
@@ -105,10 +105,10 @@ class GateSelectionTests(ClaudeProjectLaunchCase):
                 if name.startswith('python') or (bare / name).exists() or not os.access(target, os.X_OK):
                     continue
                 (bare / name).symlink_to(target)
-        result = self.run_launcher('--agent', 'claude', str(self.proj),
+        result = self.run_launcher(str(self.proj),
                                    env_extra={'PATH': str(self.bin) + ':' + str(bare)})
         self.assertNotEqual(result.returncode, 0)
-        # CLI 選択記憶も python3 不在の WARNING を出すので、ゲート固有の文言で確かめる。
+        # python3 の不在で止めたのがこのゲートであることを、ゲート固有の文言で確かめる。
         self.assertIn('Claude project 設定ゲート', result.stderr)
         self.assertIn('python3', result.stderr)
         self.assertEqual(self.main_runs(), [])
@@ -119,7 +119,6 @@ class PreflightTests(ClaudeProjectLaunchCase):
         self.approve_claude()
         self.launch()
         call = self.preflight_calls()[0]
-        self.assertEqual(call['env']['CC_AGENT'], 'claude')
         self.assertEqual(call['env']['CC_CLAUDE_START_MODE'], 'preflight')
         self.assertEqual(call['stdin'], '/dev/null')
         self.assertIn('-T', call['args'])
@@ -243,7 +242,7 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         # #278: 検査用コンテナと本起動の両方を、label を確かめたイメージの ID で起動し、ゲートの label もその ID で読む。
         self.approve_claude()
         self.state['image_id'] = '12' * 32
-        result = self.run_launcher('--agent', 'claude', '--bypass', str(self.proj))
+        result = self.run_launcher('--bypass', str(self.proj))
         self.assertEqual(result.returncode, 0, result.stderr)
         for call in (self.preflight_calls()[0], self.main_runs()[0]):
             self.assertTrue(any(a.endswith('compose.image-pin.yml') for a in call['args']), call['args'])
@@ -258,7 +257,7 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         self.approve_claude()
         self.state['image_id'] = '56' * 32
         self.state['claude_label'] = ''
-        result = self.run_launcher('--agent', 'claude', '--bypass', str(self.proj))
+        result = self.run_launcher('--bypass', str(self.proj))
         self.assertEqual(result.returncode, 1, result.stderr)
         errors = [line for line in result.stderr.splitlines() if line.startswith('ERROR:')]
         self.assertTrue(any('ID ' + '56' * 6 in line for line in errors), errors)
@@ -267,7 +266,7 @@ class ApprovalTests(ClaudeProjectLaunchCase):
     def test_bypass_pin_failure_starts_no_container(self):
         self.approve_claude()
         self.state['pinned_label'] = ''
-        result = self.run_launcher('--agent', 'claude', '--bypass', str(self.proj))
+        result = self.run_launcher('--bypass', str(self.proj))
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(self.preflight_calls(), [])
         self.assertEqual(self.main_runs(), [])
@@ -296,14 +295,6 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         self.assertEqual(list(record.parent.glob('.tmp.*')), [])
         self.assertEqual(self.main_runs(), [])
 
-    def test_codex_path_exports_empty_claude_gate_variables(self):
-        (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\n')
-        self.approve()
-        result = self.run_launcher('--agent', 'codex', str(self.proj))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for call in self.preflight_calls() + self.main_runs():
-            self.assertEqual(call['env']['CLAUDE_PROJECT_APPROVAL_FILE'], '')
-
 
 class CleanTests(ClaudeProjectLaunchCase):
     def test_clean_project_removes_record_and_keeps_others(self):
@@ -324,7 +315,7 @@ class CleanTests(ClaudeProjectLaunchCase):
 
 class CheckTests(ClaudeProjectLaunchCase):
     def check(self):
-        return self.run_launcher('--check', '--agent', 'claude', str(self.proj))
+        return self.run_launcher('--check', str(self.proj))
 
     def test_no_targets_is_ok(self):
         shutil.rmtree(self.proj / '.claude')
@@ -401,10 +392,6 @@ class CheckTests(ClaudeProjectLaunchCase):
         self.assertIn('-b', result.stdout)
         self.assertNotEqual(result.returncode, 0)
 
-    def test_codex_check_says_not_used(self):
-        (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\n')
-        result = self.run_launcher('--check', '--agent', 'codex', str(self.proj))
-        self.assertIn('[INFO] Claude project 設定ゲート: Codex 経路では使用しない', result.stdout)
 
 if __name__ == '__main__':
     unittest.main()

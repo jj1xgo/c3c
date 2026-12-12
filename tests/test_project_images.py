@@ -599,7 +599,7 @@ exit 2
             with self.subTest(extra=extra):
                 log = self.root / 'compose-metadata'
                 log.write_text('')
-                result = self.run_launcher('claude', *extra, self.live)
+                result = self.run_launcher(*extra, self.live)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual([json.loads(line) for line in log.read_text().splitlines()], [expected] * count)
 

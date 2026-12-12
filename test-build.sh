@@ -567,34 +567,6 @@ if echo x > /shared/shared-probe 2>/dev/null; then echo "RW-OK /shared"; else ec
 exit $fail
 '
 
-# ホストの Codex plugin キャッシュ共有。キャッシュは読めて書けず、その親の CODEX_DIR（rw）には書けることを確認する。
-# shellcheck disable=SC2016  # コンテナ内 bash へ渡す文字列。$ はコンテナ側で展開させる意図
-CODEX_PLUGINS_PROBE='
-set -u
-fail=0
-expect_ro() {
-  local label="$1"; shift
-  local out
-  if out=$("$@" 2>&1); then
-    echo "RW-LEAK $label (succeeded)"; fail=1; return
-  fi
-  case "$out" in
-    *"Read-only file system"*|*"Device or resource busy"*) echo "RO-OK $label" ;;
-    *) echo "RO-WRONG-REASON $label ($out)"; fail=1 ;;
-  esac
-}
-d=/home/node/.codex/plugins/cache
-if [ "$(cat "$d/seed" 2>/dev/null)" = seed ]; then echo "READ-OK $d"; else echo "READ-BROKEN $d"; fail=1; fi
-expect_ro "cache/create"  sh -c "echo x > $d/probe-new"
-expect_ro "cache/append"  sh -c "echo x >> $d/seed"
-expect_ro "cache/delete"  rm -f "$d/seed"
-expect_ro "cache/replace" sh -c "echo x > $d/seed.tmp && mv -f $d/seed.tmp $d/seed"
-expect_ro "cache/rmdir"   rmdir "$d"
-if mkdir -p /home/node/.codex/plugins/.staging-probe 2>/dev/null; then echo "RW-OK plugins/"; else echo "RW-BROKEN plugins/"; fail=1; fi
-if echo x > /home/node/.codex/rw-probe 2>/dev/null; then echo "RW-OK .codex"; else echo "RW-BROKEN .codex"; fail=1; fi
-exit $fail
-'
-
 # HOME_MOUNT（rw）と HOME_MOUNT_RO（:ro）の実構成（#259）。rw の側は書けてホストに残り、ro の側は読めて書けない。
 # shellcheck disable=SC2016  # コンテナ内 bash へ渡す文字列。$ はコンテナ側で展開させる意図
 HOME_MOUNT_PROBE='
@@ -734,21 +706,6 @@ run_config_ro_tests() {
   # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェル内で評価する
   check "別名経由の書き込み試行後もホスト側 seed が不変で、/shared 経由の書き込みだけ残る" \
     bash -c '[ "$(cat "$1/vault/seed")" = seed ] && [ ! -e "$1/vault/probe-new" ] && [ -e "$1/vault/shared-probe" ] && [ "$(cat "$1/agents/seed")" = seed ] && [ ! -e "$1/agents/probe-new" ]' _ "$root"
-  # ホストの Codex plugin キャッシュ共有の実構成。
-  # source は CONTEXT（= $root、/workspace に rw でマウントされる）の外に置き、この override だけの経路を見る。
-  local codex_home="$root/codex-home" codex_src
-  codex_src="$(mktemp -d)"
-  mkdir -p "$codex_home/plugins/cache"
-  echo seed > "$codex_src/seed"
-  check "Codex plugin キャッシュは読めて書けず、CODEX_DIR には書ける" env \
-    CLAUDE_CONFIG_DIR="$root" CONTEXT="$root" C3C_DIR="$SCRIPT_DIR" BUILD_CONTEXT_DIR="$root" \
-    CODEX_DIR="$codex_home" C3C_CODEX_PLUGINS_SOURCE="$codex_src" \
-    podman compose "${compose_args[@]}" -f "${SCRIPT_DIR}/compose.codex-plugins.yml" -p "$proj" --in-pod false \
-      run --rm -T --entrypoint bash claude-auth-workspace -c "$CODEX_PLUGINS_PROBE"
-  # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェル内で評価する
-  check "書き込み試行後もホスト側 source が不変で、CODEX_DIR 側の書き込みだけ残る" \
-    bash -c '[ "$(cat "$2/seed")" = seed ] && [ "$(ls -A "$2")" = seed ] && [ -e "$1/codex-home/rw-probe" ] && [ -d "$1/codex-home/plugins/.staging-probe" ]' _ "$root" "$codex_src"
-  rm -rf "$codex_src"
   # HOME_MOUNT と HOME_MOUNT_RO の実構成（#259）。source は CONTEXT（= $root）の外に置き、この override だけの経路を見る。
   local hm hmro lfd
   hm="$(mktemp -d)"; hmro="$(mktemp -d)"
@@ -904,7 +861,7 @@ launcher_sandbox_reset_records() {
 
 run_launcher() {
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "$@" "${SCRIPT_DIR}/c3c" claude "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "$@" "${SCRIPT_DIR}/c3c" "$proj" 2>&1) && rc=0 || rc=$?
 }
 
 # run_launcher の --check 版（同じ環境の隔離、同じプロジェクト）。引数は省略可。
@@ -1053,18 +1010,6 @@ JCASES
       _ "$rc" "$root" "$out" "$j_real_root"
   printf '%s\n' "$out" >> "$LOG_FILE"
 
-  # Codex 経路も同じ compose サービスを使うので、検査用コンテナより前に止まる。
-  # CODEX_DIR が無いと guard_codex_agent が先に止めるので、専用の認証ディレクトリを用意する。
-  rm -rf "$j_base"; mkdir -p "$j_base/.claude" "$root/codex-home" "$proj/.c3c"
-  printf 'CODEX_DIR=%s\n' "$root/codex-home" > "$proj/.c3c/env"
-  launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" CLAUDE_CONFIG_DIR="$j_base" "${SCRIPT_DIR}/c3c" codex "$proj" 2>&1) && rc=0 || rc=$?
-  rm -rf "$proj/.c3c"
-  check "J: Codex 経路も .claude.json の欠落で preflight より前に止まる（rc=$rc）" \
-    bash -c '[ "$1" -ne 0 ] && [ ! -e "$2/compose-calls" ] && printf "%s" "$3" | grep -F "ERROR" | grep -qF ".claude.json"' \
-      _ "$rc" "$root" "$out"
-  printf '%s\n' "$out" >> "$LOG_FILE"
-
   rm -rf "$j_base"
   launcher_sandbox_cleanup
 }
@@ -1182,18 +1127,6 @@ NCASES
       _ "$rc" "$out" "$n_base"
   printf '%s\n' "$out" >> "$LOG_FILE"
 
-  # N8: Codex 経路も同じ compose サービスを使うので、同じマウント先を用意する
-  rm -rf "$n_base"; mkdir -p "$n_base/.claude" "$root/codex-home" "$proj/.c3c"; printf '{}\n' > "$n_base/.claude.json"
-  printf 'CODEX_DIR=%s\n' "$root/codex-home" > "$proj/.c3c/env"
-  launcher_sandbox_reset_records
-  # 未ビルド扱い（TEST_IMAGE_EXISTS_RC=1）にして、Codex の label guard より先の compose の build まで進める
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" CLAUDE_CONFIG_DIR="$n_base" TEST_IMAGE_EXISTS_RC=1 "${SCRIPT_DIR}/c3c" codex "$proj" 2>&1) && rc=0 || rc=$?
-  rm -rf "$proj/.c3c"
-  check "N8: Codex 経路もマウント先を作り、名前を compose に渡す（rc=$rc）" \
-    bash -c '[ -f "$1/.claude/.claude.json" ] && [ -e "$2/compose-calls" ] && grep -qxF "C3C_CLAUDE_PROJECT_DIR_NAME=$3" "$2/compose-env.1"' \
-      _ "$n_base" "$root" "$n_name"
-  printf '%s\n' "$out" >> "$LOG_FILE"
-
   # N9: 作成の直後にもう一度型を検査する（作成と検査の間の置き換えへの防御）。関数を抽出し、
   # 型検査を「作成の後は不正」と答える stub に替えて、作成の前後で 2 回呼ばれ、後の失敗で止まることを見る。
   local fn n_got
@@ -1238,22 +1171,19 @@ run_launcher_tests() {
   check "lint の Markdown のアンカーの検査（GitHub の見出しの id・重複の番号・コードの中を読まない・相対パス・外のリンクを見ない）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_md_anchors.py"
   check "欠落プロジェクトの限定清掃・残存イメージ診断" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_project_images.py"
   check "旧 state の検出と案内（読まない・移さない・消さない、mv -T の案内）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_legacy_state.py"
-  check "Codex 起動時 MCP 審査 helper（正規化・strict schema・timeout・verify）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_mcp_audit.py"
   check "Claude project 設定ゲート helper（全体 hash・停止条件・判定不能・verify）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_audit.py"
-  check "--agent codex の launcher 経路（parser・label guard・preflight・独立承認・check/clean）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_launch.py"
-  check "--agent claude の project 設定ゲート（対象判定・label・preflight・TOFU 承認・atomic 記録・env 非参照・clean）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_launch.py"
-  check "CLI 選択記憶 helper（Git 識別・strict JSON・無書込 read・原子的 write）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_agent_preference.py"
-  check "c3c 入口（symlink 解決・旧名 symlink の同一契約・parser・初回選択/記憶・本 run 終了コード保持・check/clean の無書込）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_c3c_launch.py"
+  check "launcher の検査用コンテナと起動の身元情報（.c3c の途中の変更・symlink の張り替えの検出）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_launch_preflight.py"
+  check "Claude の project 設定ゲート（対象判定・label・preflight・TOFU 承認・atomic 記録・env 非参照・clean）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_launch.py"
+  check "c3c 入口（symlink 解決・旧名 symlink の同一契約・parser・CLI 無指定は Claude・本 run 終了コード保持・残った記録の案内と全消し）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_c3c_launch.py"
   check "設定ディレクトリの選択（.c3c/旧名/なし/二重配置/型不正・symlink、check の継続と無書込、clean の独立、新旧配置の hash 同一）と Node/Codex の既定ビルド入力（同梱 default・project pin・空 opt-out・npm WARNING）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_c3c_config.py"
-  check "entrypoint の agent 分岐（enum・preflight 分離・固定 home/CLI・verify→exec・Claude 順序）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_entrypoint.py"
+  check "entrypoint（CC_AGENT は claude だけ・記録の置き場・秘密の export・Claude の起動引数・compose との契約）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_entrypoint.py"
   check "entrypoint の Claude project 設定ゲート（preflight の fd3 分離・enum・再照合・TTY 確認・秘密より前）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_entrypoint.py"
   check "Codex 同梱 bubblewrap の解決（npm の nested/hoisted/legacy・x64/arm64・欠落/実行不能/target 外/help 4 項目の fail-closed）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_bwrap.py"
-  check "Codex 起動口（同梱 bubblewrap の PATH 先頭化・冪等・空 PATH・引数と終了コードの透過・欠落/dangling/実行不能の fail-closed・entrypoint との固定値一致）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_launcher.py"
+  check "Codex 起動口（同梱 bubblewrap の PATH 先頭化・冪等・空 PATH・引数と終了コードの透過・欠落/dangling/実行不能の fail-closed・Dockerfile.claude との固定値一致）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_launcher.py"
   check "lint の compose config 検査（provider 差: 短縮 / long syntax、:ro と TTY 無効）" bash "${SCRIPT_DIR}/tests/test-lint-compose-checks.sh"
   check "lint の ruff の検査（無い・必須・版違い・版の読み取り・引数・終了コード・対象の集め方・配線）" bash "${SCRIPT_DIR}/tests/test-lint-ruff.sh"
   run_base_image_launcher_tests
   run_codex_dir_launcher_tests
-  run_codex_host_plugins_launcher_tests
   run_env_file_launcher_tests
   run_clean_ledger_launcher_tests
   run_missing_directory_launcher_tests
@@ -1407,7 +1337,7 @@ SHIM
   missing="$root/missing project"
   printf '通常ファイル\n' > "$root/file"
   for input in "$missing" "$root/file" ''; do
-    out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude "$input" 2>&1) && rc=0 || rc=$?
+    out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" "$input" 2>&1) && rc=0 || rc=$?
     check "通常起動は不正なディレクトリを ERROR で案内する: '$input'" \
       bash -c '[ "$1" != 0 ] && [[ "$2" == *"ERROR:"* && "$2" != *": cd:"* ]] && [ ! -e "$3/podman-args" ] && [ ! -e "$4" ]' _ "$rc" "$out" "$home" "$ledger"
     out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" --clean "$input" 2>&1) && rc=0 || rc=$?
@@ -1432,7 +1362,7 @@ SHIM
       ln -s "$root/nested/deep" "$root/parent-link"
       launcher_sandbox_reset_records
       out=$(cd "$root/parent-link" && env -i HOME="$home" PATH="$bin:$PATH" PWD="$PWD" \
-        "${SCRIPT_DIR}/c3c" claude "../parent/$kind project" 2>&1) && rc=0 || rc=$?
+        "${SCRIPT_DIR}/c3c" "../parent/$kind project" 2>&1) && rc=0 || rc=$?
     else
       run_launcher
     fi
@@ -1502,7 +1432,7 @@ SHIM
   printf '%s\n' "/victim" > "$ledger"
   cp "$ledger" "$root/ledger-before-dot"
   mkdir -p "$root/sibling"
-  for input in "--clean ." "--clean .." "claude ." "--check ." "--check .." "--check --clean-missing ." "--clean ../sibling"; do
+  for input in "--clean ." "--clean .." "." "--check ." "--check .." "--check --clean-missing ." "--clean ../sibling"; do
     for pwd_env in none stale; do
       read -ra args <<<"$input"
       mkdir -p "$root/gone"
@@ -1664,16 +1594,32 @@ run_codex_dir_launcher_tests() {
   ln -s "$home/.codex" "$home/codex-link"
   ln -s "$home/.codex-container" "$home/link-container"
 
-  # 拒否側: 通常起動は ERROR で compose に進まず、--check は FAIL
+  # 拒否側: 通常起動は ERROR で compose に進まず、--check は FAIL。3 番目以降の引数はランチャーへ渡す環境変数。
   reject_case() {
     local label="$1" value="$2"
-    run_launcher CODEX_DIR="$value"
+    shift 2
+    reject_case_expect "$label" "$value" "" "$@"
+  }
+  # reject_case に加え、狙った検査で止まったことを、そのエラー文に固有の部分（$3）で見分ける（同じ値がほかの検査で
+  # 止まっても PASS にしない）。4 番目以降の引数はランチャーへ渡す環境変数。
+  reject_case_expect() {
+    local label="$1" value="$2" expect="$3"
+    shift 3
+    run_launcher "$@" CODEX_DIR="$value"
     check "$label は ERROR で起動中止（rc=$rc）" \
       bash -c "[ $rc -ne 0 ] && printf '%s' \"\$0\" | grep -q 'ERROR' && printf '%s' \"\$0\" | grep -q 'CODEX_DIR' && [ ! -e '$root/compose-env' ]" "$out"
+    if [[ -n "$expect" ]]; then
+      # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェルの中で評価する
+      check "$label は狙った検査のエラー文で止まる" bash -c 'printf "%s" "$1" | grep -qF -- "$2"' _ "$out" "$expect"
+    fi
     printf '%s\n' "$out" >> "$LOG_FILE"
-    run_launcher_check CODEX_DIR="$value"
+    run_launcher_check "$@" CODEX_DIR="$value"
     check "$label を --check は FAIL で報告する（rc=$rc）" \
       bash -c "[ $rc -ne 0 ] && printf '%s' \"\$0\" | grep -q 'ERROR' && printf '%s' \"\$0\" | grep -q '結果: FAIL'" "$out"
+    if [[ -n "$expect" ]]; then
+      # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェルの中で評価する
+      check "$label を --check も狙った検査のエラー文で報告する" bash -c 'printf "%s" "$1" | grep -qF -- "$2"' _ "$out" "$expect"
+    fi
     printf '%s\n' "$out" >> "$LOG_FILE"
   }
   reject_case "H1: 末尾 // の実 ~/.codex"        "$home/.codex//"
@@ -1692,6 +1638,111 @@ run_codex_dir_launcher_tests() {
   mkdir -p "$home/.codex"
   # H8: 存在しないパス → 既存の ERROR
   reject_case "H8: 存在しない CODEX_DIR"            "$home/no-such-dir"
+  # H12〜H14: ホストのシェル環境の CODEX_HOME（ホストの Codex の設定ディレクトリ）と同じ実体も、~/.codex と同じ理由で拒否する
+  mkdir -p "$home/host-codex-home"; ln -s "$home/host-codex-home" "$home/hch-link"
+  reject_case "H12: ホストの CODEX_HOME と同じディレクトリ"   "$home/host-codex-home" CODEX_HOME="$home/host-codex-home"
+  reject_case "H13: ホストの CODEX_HOME への symlink"        "$home/hch-link"        CODEX_HOME="$home/host-codex-home"
+  reject_case "H14: ~/ 始まりのホストの CODEX_HOME"           "$home/host-codex-home" CODEX_HOME="~/host-codex-home"
+  run_launcher CODEX_HOME="$home/host-codex-home" CODEX_DIR="$home/.codex-container"
+  check "H15: ホストの CODEX_HOME と別の専用ディレクトリは起動が進む（rc=$rc）" [ "$rc" -eq 0 ]
+  # H16: 相対パスの CODEX_HOME は、ホストの Codex を起動する場所で指す先が変わり、同じ実体かを比べられないので止める
+  # （c3c の作業ディレクトリ〈対象のプロジェクト〉を基準に比べて、別の場所から起動するホストの Codex の設定を見逃さない）。
+  mkdir -p "$proj/host-codex-home"
+  # ホストの Codex を ~ で起動すれば ~/host-codex-home を読む値を、CODEX_DIR にも書いた形（プロジェクトの中の同じ名前は別物）。
+  reject_case "H16: 相対パスのホストの CODEX_HOME"           "$home/host-codex-home" CODEX_HOME="host-codex-home"
+  rm -rf -- "${proj:?}/host-codex-home"
+  # H17〜H22: ホストの Codex の設定ディレクトリ（~/.codex・CODEX_HOME）と重なる（含む・含まれる）値も拒否する。同じ実体だけを
+  # 比べると、CODEX_DIR=~/ や CODEX_HOME の親で、rw でつなぐ範囲にホストの config.toml が入る（PR #285 の PR 後レビューの m1）。
+  # 比べる相手はまだ無いパスでもよい（H19）。
+  mkdir -p "$home/.codex/container" "$home/cd-parent/inner" "$home/cd-parent2" "$home/host-codex-home/sub"
+  # shellcheck disable=SC2088  # 展開前の綴り ~/ をそのまま渡し、c3c の展開を通す
+  reject_case "H17: HOME 全体（~/）"                         '~/'
+  reject_case "H18: ホストの CODEX_HOME の親"                  "$home/cd-parent"           CODEX_HOME="$home/cd-parent/inner"
+  reject_case "H19: まだ無いホストの CODEX_HOME の親"            "$home/cd-parent2"          CODEX_HOME="$home/cd-parent2/not-yet"
+  reject_case "H20: ~/.codex の中"                           "$home/.codex/container"
+  reject_case "H21: ホストの CODEX_HOME の中"                  "$home/host-codex-home/sub" CODEX_HOME="$home/host-codex-home"
+  # H22: ~/.codex が HOME の外への symlink でも、symlink の位置（~/.codex）を含む値は止める（コンテナから差し替えられる）。
+  rm -rf "$home/.codex"; mkdir -p "$root/outside-codex"; ln -s "$root/outside-codex" "$home/.codex"
+  # shellcheck disable=SC2088  # 同上
+  reject_case "H22: HOME の外への symlink の ~/.codex を、その位置で含む値" '~/'
+  rm -f "$home/.codex"; mkdir -p "$home/.codex"
+  # H25〜H29: 比べ方は HOME_MOUNT（rw）と同じ。中の auth.json・config.toml・plugins/cache が
+  # CODEX_DIR の中への symlink（ホストとコンテナで共有する形。リンク先は未作成でもよい）、ホストの設定ディレクトリへ向かう解決の
+  # 途中の symlink が CODEX_DIR の中にある形、解決できない（symlink のループ）形も止める。
+  ln -s "$home/.codex-container/config.toml" "$home/.codex/config.toml"
+  reject_case "H25: ~/.codex/config.toml が CODEX_DIR の中への symlink"         "$home/.codex-container"
+  rm -f "$home/.codex/config.toml"
+  ln -s "$home/.codex-container/auth.json" "$home/host-codex-home/auth.json"
+  reject_case "H26: CODEX_HOME の auth.json が CODEX_DIR の中への symlink"     "$home/.codex-container" CODEX_HOME="$home/host-codex-home"
+  rm -f "$home/host-codex-home/auth.json"
+  mkdir -p "$home/.codex/plugins"; ln -s "$home/.codex-container/plugins/cache" "$home/.codex/plugins/cache"
+  reject_case "H27: ~/.codex/plugins/cache が CODEX_DIR の中への symlink"     "$home/.codex-container"
+  rm -rf "$home/.codex/plugins"
+  # H28・H29 は、綴りと実体の重なりでは止まらない形にし、エラー文で途中の段（H28）と解決できない（H29）の検査を見分ける。
+  # 途中の段のパスは home_mount_forms() が辿った後の実体で出るので、期待も実体で作る（一時ディレクトリの途中に symlink が
+  # あっても合う）。H29 の文は渡した綴りのパスを出す。
+  local cc_real
+  cc_real="$(cd -P "$home/.codex-container" && pwd -P)"
+  rm -rf "$home/.codex"; ln -s "$home/.codex-container/mid" "$home/.codex"; ln -s "$root/outside-codex2" "$home/.codex-container/mid"
+  reject_case_expect "H28: ~/.codex へ向かう途中の symlink が CODEX_DIR の中にある" "$home/.codex-container" \
+    "へ向かう解決の途中の段（$cc_real/mid。"
+  rm -f "$home/.codex" "$home/.codex-container/mid"
+  ln -s "$home/.codex" "$home/.codex"
+  reject_case_expect "H29: 解決できない（symlink のループの）~/.codex"             "$home/.codex-container" \
+    "ホストの Codex の設定（HOME の .codex の $home/.codex）を解決できません"
+  rm -f "$home/.codex"; mkdir -p "$home/.codex"
+  # H30: CODEX_HOME の値に | があっても、比べる相手がずれない（表示名と値の区切りに | を使うので、値を表示名に入れない）。
+  mkdir -p "$home/pp|/inner"
+  reject_case "H30: | を含むホストの CODEX_HOME の親"                          "$home/pp|"                 CODEX_HOME="$home/pp|/inner"
+  # H31: 比べる相手の側（CODEX_HOME）が、CODEX_DIR の中のディレクトリを通って .. で出る形も止める（コンテナがそのディレクトリを
+  # symlink に差し替えると、.. の行き先が変わり、ホストの Codex が読む先を変えられる）。綴りと実体は CODEX_DIR と重ならないので、
+  # 止めるのは途中の段の検査だけ（H28 の symlink と別の枝。エラー文の段で見分ける）。
+  mkdir -p "$home/.codex-container/sub"
+  reject_case_expect "H31: CODEX_HOME が CODEX_DIR の中を通って .. で出る" "$home/.codex-container" \
+    "へ向かう解決の途中の段（$cc_real/sub。" CODEX_HOME="$home/.codex-container/sub/../../host-codex-home"
+  rmdir "$home/.codex-container/sub"
+  # H23・H24: .. の前に symlink がある値は、カーネルと同じ物理解決（cd -P）の実体をつなぎ、検査もその実体にする。論理的な
+  # cd で link/.. を文字で畳むと、-d・-ef が見た実体と別のディレクトリ（ここではホストの ~/.codex・CODEX_HOME）を rw で
+  # つなぐ（PR #285 の PR 後レビューの C1）。物理解決の実体はホストの設定ディレクトリではないので、起動は進む。
+  # v21 と比べてつなぐ先が変わるので、通常の起動と --check は、両方の先を書いた WARNING を出す（移行の案内）。
+  # --check の対照（H23・H24 と H9〜H11 で使う。PR #285 の PR 後レビューの確認限定巡 1 の Codex Minor 2）: ほかの WARN の出どころ
+  # （プロジェクトの packages.txt・requirements.txt・allowed-domains.txt の欠け、~/.claude の 13 項目と .claude.json の欠け、
+  # イメージのハッシュラベルの欠け、CODEX_DIR のパーミッション）を除く。通常の値の --check は PASS、v21 とつなぐ先が変わる値だけが
+  # WARN になることで、移行の WARNING が --check の集計に効いたことを見分ける。13 項目は明示の起動で作り、ハッシュはプロジェクトの
+  # 設定ファイルを置いた後の起動から取る（偽の podman がその値をハッシュラベルとして返す）。
+  local c1_real c1_logical
+  local -a check_env=()
+  mkdir -p "$proj/.c3c" "$home/nested/level" "$home/nested/.codex" "$home/nested/host-codex-home"
+  : > "$proj/.c3c/packages.txt"; : > "$proj/.c3c/requirements.txt"; : > "$proj/.c3c/allowed-domains.txt"
+  chmod 700 "$home/.codex-container" "$home/nested/.codex" "$home/nested/host-codex-home"
+  run_launcher CODEX_DIR="$home/.codex-container"
+  check_env=(TEST_ASSET_HASH="$(sed -n 's/^ASSET_HASH=//p' "$root/compose-env")" TEST_BASE_IMAGE="$(sed -n 's/^BASE_IMAGE=//p' "$root/compose-env")")
+  run_launcher_check "${check_env[@]}" CODEX_DIR="$home/.codex-container"
+  # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェルの中で評価する
+  check "H23・H24 の対照: ほかの WARN を除いた通常の値の --check は PASS で終える（rc=$rc）" \
+    bash -c '[ "$1" -eq 0 ] && printf "%s" "$2" | grep -q "結果: PASS"' _ "$rc" "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  ln -s "$home/nested/level" "$home/c1-link"
+  for label in "H23: ~/link/../.codex|.codex|" "H24: ~/link/../<CODEX_HOME の名前>|host-codex-home|CODEX_HOME=$home/host-codex-home"; do
+    value="${label#*|}"; label="${label%%|*}"
+    local c1_name="${value%%|*}" c1_env="${value#*|}"
+    local -a c1_extra=()
+    [[ -n "$c1_env" ]] && c1_extra=("$c1_env")
+    c1_real="$(cd -P "$home/nested/$c1_name" && pwd -P)"
+    c1_logical="$(cd -P "$home/$c1_name" && pwd -P)"
+    run_launcher "${c1_extra[@]}" CODEX_DIR="$home/c1-link/../$c1_name"
+    check "$label は物理解決の実体で起動が進む（rc=$rc）" [ "$rc" -eq 0 ]
+    check "$label は compose へ物理解決の実体が渡り、ホストの設定ディレクトリではない" \
+      grep -qxF "CODEX_DIR=$c1_real" "$root/compose-env"
+    # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェルの中で評価する
+    check "$label は v21 とつなぐ先が変わることを、両方の先を書いた WARNING で知らせる" \
+      bash -c 'w=$(printf "%s" "$1" | grep "^WARNING: CODEX_DIR=.*symlink の後の \.\.") && [[ "$w" == *"（$2）"* && "$w" == *"v21 までは $3 に"* ]]' _ "$out" "$c1_real" "$c1_logical"
+    printf '%s\n' "$out" >> "$LOG_FILE"
+    run_launcher_check "${check_env[@]}" "${c1_extra[@]}" CODEX_DIR="$home/c1-link/../$c1_name"
+    check "$label を --check は WARNING を出して WARN で終える（対照は PASS。rc=$rc）" \
+      bash -c "[ $rc -eq 0 ] && printf '%s' \"\$0\" | grep -q '^WARNING: CODEX_DIR=.*symlink の後の \.\.' && printf '%s' \"\$0\" | grep -q '結果: WARN'" "$out"
+    printf '%s\n' "$out" >> "$LOG_FILE"
+  done
 
   # 通過側: 正規化済み絶対パスが compose へ渡る（正規化を実装しないと落ちる対照）
   expected="$(cd "$home/.codex-container" && pwd -P)"
@@ -1701,133 +1752,17 @@ run_codex_dir_launcher_tests() {
     check "$label は起動が進む（rc=$rc）" [ "$rc" -eq 0 ]
     check "$label は compose へ正規化済み絶対パスが渡る" \
       grep -qxF "CODEX_DIR=$expected" "$root/compose-env"
+    check "$label は symlink の後の .. の WARNING を出さない（v21 とつなぐ先が同じ）" \
+      bash -c "! printf '%s' \"\$0\" | grep -q 'symlink の後の \.\.'" "$out"
     printf '%s\n' "$out" >> "$LOG_FILE"
-    run_launcher_check CODEX_DIR="$value"
-    check "$label を --check は最後まで診断して PASS/WARN で終える（rc=$rc）" \
-      bash -c "[ $rc -eq 0 ] && printf '%s' \"\$0\" | grep -qE '結果: (PASS|WARN)'" "$out"
+    # --check は上の対照と同じ形（ほかの WARN を除く）で、移行の WARNING を出さず PASS で終える。
+    run_launcher_check "${check_env[@]}" CODEX_DIR="$value"
+    check "$label を --check は最後まで診断して PASS で終える（rc=$rc）" \
+      bash -c "[ $rc -eq 0 ] && printf '%s' \"\$0\" | grep -q '結果: PASS'" "$out"
+    check "$label を --check も symlink の後の .. の WARNING を出さない" \
+      bash -c "! printf '%s' \"\$0\" | grep -q 'symlink の後の \.\.'" "$out"
     printf '%s\n' "$out" >> "$LOG_FILE"
   done
-
-  launcher_sandbox_cleanup
-}
-
-# CODEX_HOST_PLUGINS（ホストの Codex plugin キャッシュを CODEX_DIR の内側へ :ro で重ねる opt-in）の検証。
-# opt-in の配線（build と run の両方）、不正値・前提欠落・symlink のマウント先を compose 前に拒否すること、
-# --check が何も作らないこと、既存内容が隠れる WARNING を見る。
-# shellcheck disable=SC2016  # bash -c の検証式は親で展開せず、位置引数を子シェル内で評価する
-run_codex_host_plugins_launcher_tests() {
-  local root bin home proj out rc before_ctx value src_real
-  launcher_sandbox_init
-  log "## ホストの Codex plugin キャッシュ共有（CODEX_HOST_PLUGINS）"
-  mkdir -p "$home/.codex/plugins/cache/mk/p/1.0" "$home/.codex-container" "$proj/.c3c" "$root/outside"
-  chmod 700 "$home/.codex-container"
-  src_real=$(cd "$home/.codex/plugins/cache" && pwd -P)
-
-  run_launcher CODEX_DIR="$home/.codex-container" C3C_CODEX_PLUGINS_SOURCE=/tmp/injected
-  check "未設定なら override を選ばず、注入された内部変数も破棄する" \
-    bash -c '[ "$1" = 0 ] && ! grep -q "compose\.codex-plugins" "$2/compose-args" && ! grep -q "^C3C_CODEX_PLUGINS_SOURCE=" "$2/compose-env" && [ ! -e "$3/.codex-container/plugins" ]' _ "$rc" "$root" "$home"
-
-  printf 'CODEX_DIR=~/.codex-container\nCODEX_HOST_PLUGINS=1\n' > "$proj/.c3c/env"
-  local snapshot_ok=1
-  snapshot_check_targets > "$root/before" 2>> "$LOG_FILE" || snapshot_ok=0
-  run_launcher_check
-  snapshot_check_targets > "$root/after" 2>> "$LOG_FILE" || snapshot_ok=0
-  check "--check は共有を診断し、マウント先を作らない" \
-    bash -c '[ "$1" -eq 1 ] && [ "$2" = 0 ] && [[ "$3" == *"[OK]   Codex plugin 共有 (ro): $5 -> /home/node/.codex/plugins/cache"* ]] && cmp -s "$4/before" "$4/after"' _ "$snapshot_ok" "$rc" "$out" "$root" "$src_real"
-
-  run_launcher
-  check "env の opt-in で実体解決した source と override を渡し、マウント先を作る" \
-    bash -c '[ "$1" = 0 ] && grep -qxF "C3C_CODEX_PLUGINS_SOURCE=$3" "$2/compose-env" && grep -qxF "$4/compose.codex-plugins.yml" "$2/compose-args" && [ -d "$5/.codex-container/plugins/cache" ] && [ ! -L "$5/.codex-container/plugins/cache" ]' _ "$rc" "$root" "$src_real" "$SCRIPT_DIR" "$home"
-  printf '%s\n' "$out" >> "$LOG_FILE"
-
-  launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
-  check "build と run の両方に override が渡る" \
-    bash -c '[ "$1" = 0 ] && [ "$(cat "$2/compose-calls")" = 2 ] && grep -qxF "$3/compose.codex-plugins.yml" "$2/compose-args.1" && grep -qxF "$3/compose.codex-plugins.yml" "$2/compose-args.2" && grep -qF "https://api.github.com/meta" "$2/curl-calls"' _ "$rc" "$root" "$SCRIPT_DIR"
-  : > "$proj/.c3c/env"
-
-  touch "$home/.codex-container/plugins/cache/container-installed"
-  run_launcher CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1
-  check "マウント先に既存内容があれば隠れることを WARNING で示し、起動は続ける" \
-    bash -c '[ "$1" = 0 ] && [[ "$2" == *"WARNING:"*"plugins/cache"* ]]' _ "$rc" "$out"
-  rm -f "$home/.codex-container/plugins/cache/container-installed"
-
-  for value in 2 true '1 ' yes; do
-    run_launcher CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS="$value"
-    check "不正値 '$value' を起動時に拒否する" \
-      bash -c '[ "$1" != 0 ] && [[ "$2" == *"ERROR:"*"CODEX_HOST_PLUGINS"* ]] && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root"
-    run_launcher_check CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS="$value"
-    check "不正値 '$value' を --check も拒否する" [ "$rc" -ne 0 ]
-  done
-
-  run_launcher CODEX_HOST_PLUGINS=1
-  check "CODEX_DIR 未設定の opt-in を拒否する" \
-    bash -c '[ "$1" != 0 ] && [[ "$2" == *"ERROR:"*"CODEX_DIR"* ]] && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root"
-
-  rm -rf "$home/.codex-container/plugins"
-  mv "$home/.codex/plugins/cache" "$home/.codex/plugins/cache.off"
-  run_launcher CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1
-  check "ホストに plugin キャッシュが無ければ拒否する" \
-    bash -c '[ "$1" != 0 ] && [[ "$2" == *"ERROR:"*".codex/plugins/cache"* ]] && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root"
-  run_launcher_check CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1
-  check "--check もキャッシュ欠落を拒否する" [ "$rc" -ne 0 ]
-  check "キャッシュ欠落を拒否した起動/check は source とマウント先を作らない" \
-    bash -c '[ ! -e "$1/.codex/plugins/cache" ] && [ ! -e "$1/.codex-container/plugins" ]' _ "$home"
-  mv "$home/.codex/plugins/cache.off" "$home/.codex/plugins/cache"
-
-  rm -rf "$home/.codex-container/plugins"
-  ln -s "$root/outside" "$home/.codex-container/plugins"
-  run_launcher CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1
-  check "symlink のマウント先（plugins）を拒否する" \
-    bash -c '[ "$1" != 0 ] && [[ "$2" == *"ERROR:"*"symlink"* ]] && [ ! -e "$3/compose-env" ] && [ -z "$(ls -A "$3/outside")" ]' _ "$rc" "$out" "$root"
-  run_launcher_check CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1
-  check "--check も symlink の親マウント先（plugins）を拒否する" \
-    bash -c '[ "$1" != 0 ] && [[ "$2" == *"ERROR:"*"symlink"* ]] && [ -z "$(ls -A "$3/outside")" ]' _ "$rc" "$out" "$root"
-  rm -f "$home/.codex-container/plugins"
-  : > "$home/.codex-container/plugins"
-  run_launcher CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1
-  check "ファイルの親マウント先（plugins）を拒否する" \
-    bash -c '[ "$1" != 0 ] && [[ "$2" == *"ERROR:"* ]] && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root"
-  run_launcher_check CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1
-  check "--check もファイルの親マウント先（plugins）を拒否する" [ "$rc" -ne 0 ]
-  rm -f "$home/.codex-container/plugins"
-  mkdir -p "$home/.codex-container/plugins"
-  ln -s "$root/outside" "$home/.codex-container/plugins/cache"
-  run_launcher CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1
-  check "symlink のマウント先（plugins/cache）を拒否する" \
-    bash -c '[ "$1" != 0 ] && [[ "$2" == *"ERROR:"*"symlink"* ]] && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root"
-  run_launcher_check CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1
-  check "--check も symlink のマウント先を拒否する" [ "$rc" -ne 0 ]
-  rm -f "$home/.codex-container/plugins/cache"
-  : > "$home/.codex-container/plugins/cache"
-  run_launcher CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1
-  check "ファイルのマウント先を拒否する" \
-    bash -c '[ "$1" != 0 ] && [[ "$2" == *"ERROR:"* ]] && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root"
-  rm -f "$home/.codex-container/plugins/cache"
-
-  # /tmp/.. は guard_codex_dir() が / に正規化する（末尾 / の除去を落とすと見落とす）。
-  for value in "$home/.codex/plugins/cache" "$home/.codex/plugins" /tmp/..; do
-    run_launcher CODEX_DIR="$value" CODEX_HOST_PLUGINS=1
-    check "source と重なる CODEX_DIR を拒否する: $value" \
-      bash -c '[ "$1" != 0 ] && [[ "$2" == *"ERROR:"*"重なり"* ]] && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root"
-  done
-
-  run_launcher CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1 EXTRA_MOUNT="$home"
-  check "別の rw マウントと source の重なりを WARNING で示し、起動は続ける" \
-    bash -c '[ "$1" = 0 ] && [[ "$2" == *"WARNING:"*"CODEX_HOST_PLUGINS"*"rw"* ]]' _ "$rc" "$out"
-  run_launcher CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1
-  check "重ならなければ重なりの WARNING を出さない" \
-    bash -c '[ "$1" = 0 ] && [[ "$2" != *"CODEX_HOST_PLUGINS の source"*"rw"* ]]' _ "$rc" "$out"
-
-  # source が symlink なら、compose へは実体を渡す（未解決の綴りを渡す実装を赤にする）。
-  mkdir -p "$root/real-cache/mk"
-  mv "$home/.codex/plugins/cache" "$home/.codex/plugins/cache.orig"
-  ln -s "$root/real-cache" "$home/.codex/plugins/cache"
-  run_launcher CODEX_DIR="$home/.codex-container" CODEX_HOST_PLUGINS=1
-  check "symlink の source は実体へ解決して渡す" \
-    bash -c '[ "$1" = 0 ] && grep -qxF "C3C_CODEX_PLUGINS_SOURCE=$(cd "$2/real-cache" && pwd -P)" "$2/compose-env"' _ "$rc" "$root"
-  rm -f "$home/.codex/plugins/cache"
-  mv "$home/.codex/plugins/cache.orig" "$home/.codex/plugins/cache"
 
   launcher_sandbox_cleanup
 }
@@ -2098,7 +2033,7 @@ run_ipv6_launcher_tests() {
   run_launcher_check TEST_IPV6_SUPPORT=
   check "IPv6 未対応の旧イメージを --check も拒否" [ "$rc" -ne 0 ]
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" TEST_IPV6_SUPPORT= "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" TEST_IPV6_SUPPORT= "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
   check "IPv6=1 の build と run は同じ override を使う" \
     bash -c '[ "$1" -eq 0 ] && [ "$(grep -cxF "$2/compose.ipv6.yml" "$3/compose-args")" -eq 2 ] && grep -qF "https://api.github.com/meta" "$3/curl-calls"' _ "$rc" "$SCRIPT_DIR" "$root"
   printf '%s\n' "$out" >> "$LOG_FILE"
@@ -2123,7 +2058,7 @@ run_ipv6_launcher_tests() {
   check "LY-9: --check は配置 label が 2 の既存イメージを FAIL にし -b を案内する（rc=$rc）" \
     bash -c '[ "$1" -ne 0 ] && printf "%s" "$2" | grep -q "結果: FAIL" && printf "%s" "$2" | grep -F "今の c3c のコンテナ内の配置に対応していません" | grep -qF -- "-b で再ビルド"' _ "$rc" "$out"
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" TEST_IMAGE_LAYOUT=2 "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" TEST_IMAGE_LAYOUT=2 "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
   check "LY-10: -b なら配置 label が 2 でも止まらない（rc=$rc）" bash -c '[ "$1" -eq 0 ] && grep -qx build "$2/compose-args.1"' _ "$rc" "$root"
   # LY-5・6: image exists の不在（rc 1）以外の失敗（rc 125 等）は未ビルドと扱わず止める（PR #186 の Codex 指摘）。
   run_launcher TEST_IMAGE_EXISTS_RC=125
@@ -2176,7 +2111,7 @@ run_config_ro_launcher_tests() {
   launcher_sandbox_init
   # ホストの別プロジェクトの起動と競合せず、.build-context 全体を比較する。
   mkdir -p "$root/runner"
-  cp -- "${SCRIPT_DIR}/"{c3c,agent-preference.py,project-images.py,compose.yml,compose.ipv6.yml,compose.plugins-alias.yml,compose.shared-home.yml,compose.shared-host.yml,compose.agents.yml,compose.codex-plugins.yml,compose.codex-preflight.yml,compose.image-pin.yml,compose.home-mount.yml,compose.home-mount-ro.yml,Dockerfile.claude,entrypoint.sh,init-firewall.sh,ipv6-firewall.py,firewall-refresh.py,codex-mcp-audit.py,claude-project-audit.py,codex-launcher.sh,git-askpass.sh,validate-build-input.sh,install-apt-sources.sh,check-boundary-files.sh,packages.txt,requirements.txt,allowed-domains.txt,node-version.txt,codex-version.txt,empty.gitconfig} "$root/runner/" || {
+  cp -- "${SCRIPT_DIR}/"{c3c,project-images.py,compose.yml,compose.ipv6.yml,compose.plugins-alias.yml,compose.shared-home.yml,compose.shared-host.yml,compose.agents.yml,compose.preflight.yml,compose.image-pin.yml,compose.home-mount.yml,compose.home-mount-ro.yml,Dockerfile.claude,entrypoint.sh,init-firewall.sh,ipv6-firewall.py,firewall-refresh.py,claude-project-audit.py,codex-launcher.sh,git-askpass.sh,validate-build-input.sh,install-apt-sources.sh,check-boundary-files.sh,packages.txt,requirements.txt,allowed-domains.txt,node-version.txt,codex-version.txt,empty.gitconfig} "$root/runner/" || {
     check "ランチャーの隔離用コピーを作成する" false
     launcher_sandbox_cleanup
     return
@@ -2319,7 +2254,7 @@ run_config_ro_launcher_tests() {
   printf '%s\n' "$out" >> "$LOG_FILE"
 
   # F: 作業ディレクトリが基点の .claude を含む（= 別の rw 経路で書ける）→ WARNING
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude "$home" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" "$home" 2>&1) && rc=0 || rc=$?
   check "F: 作業ディレクトリが ~/.claude を含むと WARNING（rc=$rc）" \
     bash -c "[ $rc -eq 0 ] && printf '%s' \"\$0\" | grep -q 'WARNING' && printf '%s' \"\$0\" | grep -q '別の rw'" "$out"
   printf '%s\n' "$out" >> "$LOG_FILE"
@@ -2433,7 +2368,7 @@ CASES
 
   # P2: -b では build・run の各呼び出しに export と override が 1 回ずつ渡る
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
   check "P2: -b の build と run の各呼び出しに別名が渡る（rc=$rc）" \
     bash -c '[ "$1" -eq 0 ] && [ "$(cat "$3/compose-calls")" -eq 2 ] \
       && grep -qx build "$3/compose-args.1" && grep -qx run "$3/compose-args.2" \
@@ -2448,7 +2383,7 @@ CASES
   mkdir -p "$proj/.c3c"
   printf 'C3C_IPV6=1\n' > "$proj/.c3c/env"
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
   check "P3: IPv6 override と別名 override が build・run に共存する（rc=$rc）" \
     bash -c '[ "$1" -eq 0 ] && [ "$(cat "$2/compose-calls")" -eq 2 ] && for n in 1 2; do
       [ "$(grep -cxF "$3/compose.ipv6.yml" "$2/compose-args.$n")" -eq 1 ] || exit 1
@@ -2467,7 +2402,7 @@ CASES
   # P5: HOME がシンボリックリンク → launcher は綴り（リンク）を保つ（実体パスに解決しない）
   ln -s "$home" "$root/home-link"
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$root/home-link" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$root/home-link" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" "$proj" 2>&1) && rc=0 || rc=$?
   check "P5: symlink の HOME でも別名はリンクの綴り（rc=$rc）" \
     bash -c '[ "$1" -eq 0 ] && grep -qxF "CLAUDE_PLUGINS_HOST_PATH=$2/home-link/.claude/plugins" "$2/compose-env"' _ "$rc" "$root"
   printf '%s\n' "$out" >> "$LOG_FILE"
@@ -2547,7 +2482,7 @@ run_instruction_mount_launcher_tests() {
 
   launcher_sandbox_reset_records
   out=$(env -i HOME="$home" PATH="$bin:$PATH" C3C_IPV6=1 \
-    "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
+    "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
   check "build と run に共有・スキル・plugin・IPv6 の override が共存する" \
     bash -c '[ "$1" = 0 ] && [ "$(cat "$2/compose-calls")" = 2 ] && grep -qF "https://api.github.com/meta" "$2/curl-calls" || exit 1
       for n in 1 2; do for f in shared-home shared-host agents plugins-alias ipv6; do
@@ -2703,7 +2638,7 @@ run_home_mount_launcher_tests() {
   printf '%s\n' "$out" >> "$LOG_FILE"
 
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude -b "$proj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
   check "-b でも build と run の両方に渡す" \
     bash -c '[ "$1" = 0 ] && [ "$(cat "$2/compose-calls")" = 2 ] || exit 1
       for n in 1 2; do
@@ -2755,7 +2690,7 @@ run_home_mount_launcher_tests() {
   mkdir -p "$home/data/guard/wproj/.c3c"
   printf 'HOME_MOUNT_RO=~/data/guard\n' > "$home/data/guard/wproj/.c3c/env"
   launcher_sandbox_reset_records
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" claude "$home/data/guard/wproj" 2>&1) && rc=0 || rc=$?
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" "$home/data/guard/wproj" 2>&1) && rc=0 || rc=$?
   check "rw の別マウントと重なると警告して起動する: HOME_MOUNT_RO と作業ディレクトリ" \
     bash -c '[ "$1" = 0 ] && grep -F "WARNING:" <<< "$2" | grep -F "HOME_MOUNT_RO" | grep -qF "重な"' _ "$rc" "$out"
 
@@ -2914,7 +2849,7 @@ SHIM
   # RUN_DIR（c3c の checkout）が HOME 配下にある構成。隔離用コピーから起動する。
   hm_run_dir_case() {
     mkdir -p "$home/tools/c3c"
-    cp -- "${SCRIPT_DIR}/"{c3c,agent-preference.py,project-images.py,compose.yml,compose.ipv6.yml,compose.plugins-alias.yml,compose.shared-home.yml,compose.shared-host.yml,compose.agents.yml,compose.codex-plugins.yml,compose.codex-preflight.yml,compose.image-pin.yml,compose.home-mount.yml,compose.home-mount-ro.yml,Dockerfile.claude,entrypoint.sh,init-firewall.sh,ipv6-firewall.py,firewall-refresh.py,codex-mcp-audit.py,claude-project-audit.py,codex-launcher.sh,git-askpass.sh,validate-build-input.sh,install-apt-sources.sh,check-boundary-files.sh,packages.txt,requirements.txt,allowed-domains.txt,node-version.txt,codex-version.txt,empty.gitconfig} "$home/tools/c3c/" || {
+    cp -- "${SCRIPT_DIR}/"{c3c,project-images.py,compose.yml,compose.ipv6.yml,compose.plugins-alias.yml,compose.shared-home.yml,compose.shared-host.yml,compose.agents.yml,compose.preflight.yml,compose.image-pin.yml,compose.home-mount.yml,compose.home-mount-ro.yml,Dockerfile.claude,entrypoint.sh,init-firewall.sh,ipv6-firewall.py,firewall-refresh.py,claude-project-audit.py,codex-launcher.sh,git-askpass.sh,validate-build-input.sh,install-apt-sources.sh,check-boundary-files.sh,packages.txt,requirements.txt,allowed-domains.txt,node-version.txt,codex-version.txt,empty.gitconfig} "$home/tools/c3c/" || {
       check "HOME_MOUNT が守っている領域を含むと止まる: RUN_DIR のコピーを作る" false
       return
     }
@@ -2923,6 +2858,62 @@ SHIM
     hm_expect_reject HOME_MOUNT "HOME_MOUNT が守っている領域を含むと止まる: RUN_DIR と ~/tools"
   }
   hm_run_dir_case
+
+  # ホストの ~/.codex（Codex の認証 auth.json と、ホストの Codex が読む config.toml・skills など）は秘密と認証の置き場として
+  # 扱い、HOME の中の . で始まらない場所への symlink のときも、その実体を含むか、その中にある値は、どちらのキーでも
+  # 止まる（. で始まる項目の検査は綴りでなく実体を見るので、ここでは効かない）。
+  mkdir -p "$home/cxtop/codex/skills" "$home/cxtop/codex/plugins/cache"
+  ln -s "$home/cxtop/codex" "$home/.codex"
+  for key in HOME_MOUNT HOME_MOUNT_RO; do
+    for value in '~/cxtop' '~/cxtop/codex' '~/cxtop/codex/skills' '~/cxtop/codex/plugins'; do
+      printf '%s=%s\n' "$key" "$value" > "$proj/.c3c/env"
+      hm_expect_reject "$key" "ホストの ~/.codex が symlink のとき、その実体と重なると止まる: $key=$value"
+      check "ホストの ~/.codex が symlink のとき、止まる理由は ~/.codex の実体との重なり: $key=$value" \
+        bash -c 'grep -F "ERROR:" <<< "$1" | grep -F "秘密か認証の置き場" | grep -qF "$2/cxtop/codex）"' _ "$out" "$real_home"
+    done
+  done
+  rm -- "$home/.codex"
+
+  # ~/.codex が普通のディレクトリで、中の項目が HOME の中の別の場所への symlink のとき（dotfiles を stow などで置く形）も、
+  # 認証（auth.json）と設定（config.toml）は秘密と認証の置き場として、plugin のキャッシュ（plugins/cache）は rw だけを
+  # 止める守っている領域として、実体と重なる値を止める（v21 は plugins/cache だけを守っていた）。
+  mkdir -p "$home/.codex" "$home/cxp/cache" "$home/cxa" "$home/cxc"
+  printf '{}\n' > "$home/cxa/auth.json"; printf '\n' > "$home/cxc/config.toml"
+  ln -s "$home/cxp" "$home/.codex/plugins"
+  ln -s "$home/cxa/auth.json" "$home/.codex/auth.json"
+  ln -s "$home/cxc/config.toml" "$home/.codex/config.toml"
+  for pair in 'HOME_MOUNT|~/cxp' 'HOME_MOUNT|~/cxa' 'HOME_MOUNT_RO|~/cxa' 'HOME_MOUNT|~/cxc' 'HOME_MOUNT_RO|~/cxc'; do
+    printf '%s=%s\n' "${pair%%|*}" "${pair#*|}" > "$proj/.c3c/env"
+    hm_expect_reject "${pair%%|*}" "ホストの ~/.codex の中の項目が symlink のとき、その実体と重なると止まる: ${pair%%|*}=${pair#*|}"
+  done
+  # plugin のキャッシュは秘密ではないので、HOME_MOUNT_RO では止めない（v21 と同じ）。
+  printf 'HOME_MOUNT_RO=~/cxp\n' > "$proj/.c3c/env"
+  hm_expect_accept "ホストの ~/.codex の plugin のキャッシュの実体は HOME_MOUNT_RO なら止めない" "$real_home/cxp" /home/node/cxp HOME_MOUNT_RO
+  rm -rf -- "${home:?}/.codex" "${home:?}/cxp" "${home:?}/cxa" "${home:?}/cxc"
+
+  # ホストのシェル環境の CODEX_HOME（ホストの Codex の設定ディレクトリを別の場所にする）も、~/.codex と同じに守る。
+  mkdir -p "$home/chome/plugins/cache"
+  for key in HOME_MOUNT HOME_MOUNT_RO; do
+    for value in '~/chome' '~/chome/plugins'; do
+      printf '%s=%s\n' "$key" "$value" > "$proj/.c3c/env"
+      run_launcher CODEX_HOME="$real_home/chome"
+      check "ホストの CODEX_HOME と重なると止まる: $key=$value（起動）" \
+        bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（$4/chome）" && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root" "$real_home"
+      printf '%s\n' "$out" >> "$LOG_FILE"
+      run_launcher_check CODEX_HOME="$real_home/chome"
+      check "ホストの CODEX_HOME と重なると止まる: $key=$value（--check）" \
+        bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（$3/chome）"' _ "$rc" "$out" "$real_home"
+    done
+  done
+  printf 'HOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
+  run_launcher CODEX_HOME="$home/chome"
+  check "ホストの CODEX_HOME と重ならない HOME_MOUNT は通る" bash -c '[ "$1" = 0 ]' _ "$rc"
+  # 末尾の / は比べる側（home_mount_forms()）が正規化するので、ここで落とさない（CODEX_HOME=/ が空になって漏れる）。
+  run_launcher CODEX_HOME=/
+  check "ホストの CODEX_HOME が / なら、どの HOME_MOUNT とも重なって止まる" \
+    bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（/）"' _ "$rc" "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  rm -rf -- "${home:?}/chome"
 
   # HOME_MOUNT と HOME_MOUNT_RO の重なり
   for pair in '~/data/pair|~/data/pair' '~/d|~/d/g' '~/d/g|~/d' '~/f|~/f/l' '~/s1|~/s2'; do
@@ -3003,7 +2994,6 @@ stage_common_context() {
   cp "${SCRIPT_DIR}/init-firewall.sh" "$dest/init-firewall.sh"
   cp "${SCRIPT_DIR}/ipv6-firewall.py" "$dest/ipv6-firewall.py"
   cp "${SCRIPT_DIR}/firewall-refresh.py" "$dest/firewall-refresh.py"
-  cp "${SCRIPT_DIR}/codex-mcp-audit.py" "$dest/codex-mcp-audit.py"
   cp "${SCRIPT_DIR}/claude-project-audit.py" "$dest/claude-project-audit.py"
   cp "${SCRIPT_DIR}/codex-launcher.sh" "$dest/codex-launcher.sh"
   cp "${SCRIPT_DIR}/git-askpass.sh" "$dest/git-askpass.sh"
@@ -3084,7 +3074,6 @@ log ""
 log "## Claude Code ツール"
 check "定期更新 helper の依存モジュールと起動" podman run --rm --network=none "$IMAGE" /usr/local/bin/firewall-refresh.py --help
 check "IPv6 helper の依存モジュールと起動" podman run --rm --network=none "$IMAGE" /usr/local/bin/ipv6-firewall.py --help
-check "Codex 審査 helper の依存モジュールと起動" podman run --rm --network=none "$IMAGE" python3 -I /usr/local/bin/codex-mcp-audit.py --help
 check "Claude project 設定ゲート helper の起動" podman run --rm --network=none "$IMAGE" python3 -I /usr/local/bin/claude-project-audit.py --help
 # shellcheck disable=SC2016  # bash -c の検証式は親で展開せず、位置引数を子シェル内で評価する
 check "Claude project 設定ゲートの protocol label" bash -c '[ "$(podman image inspect --format "{{index .Labels \"io.c3c.claude-project-audit-protocol\"}}" "$1")" = 1 ]' _ "$IMAGE"
@@ -3111,7 +3100,6 @@ check "Claude managed settings の配置（root:root・node から書込不可�
   podman run --rm --network=none "$IMAGE" sh -c "$CLAUDE_MANAGED_SETTINGS_PROBE"
 check "/home/node/.config が root:root 1777 で、node が作れて c3c は動かせない（マウント無し）" \
   podman run --rm --network=none "$IMAGE" sh -c "$CONFIG_DIR_PROBE" _ image
-check "Codex 審査 helper が使う tomllib（Python 3.11 以上）" podman run --rm --network=none "$IMAGE" python3 -I -c 'import tomllib'
 check "claude --version" podman run --rm "$IMAGE" claude --version
 check "gh --version"     podman run --rm "$IMAGE" gh --version
 check "jq --version"     podman run --rm "$IMAGE" jq --version
@@ -3119,7 +3107,6 @@ log ""
 
 # 同梱 default の実検査。Node.js は固定値、Codex CLI はイメージ内の npm パッケージの版と照合する。
 # latest の解決結果はビルド時に確定するので、検査時にレジストリを再問い合わせしない。
-# 起動時 MCP 審査は #150 から Codex の版に依存しないので、審査側の版との整合は検査しない。
 log "## 同梱 default（node-version.txt / codex-version.txt）の実検査"
 DEFAULT_NODE_VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/node-version.txt")"
 DEFAULT_CODEX_VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/codex-version.txt")"
@@ -3146,7 +3133,7 @@ check_codex_package_version() {
 check "codex --version がインストール済み npm パッケージの版と一致" \
   check_codex_package_version "$IMAGE"
 # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェル内で評価する
-check "codex の起動口が entrypoint.sh の固定パス /usr/local/bin/codex にある" \
+check "codex の起動口が固定パス /usr/local/bin/codex にある" \
   bash -c 'podman run --rm --network=none "$1" sh -c "[ -x /usr/local/bin/codex ] && [ -x /usr/local/bin/node ] && [ -x /usr/local/bin/npm ]"' _ "$IMAGE"
 # Codex 同梱 bubblewrap の固定リンク（#145）。Dockerfile.claude のビルド時検査と同じ条件を、最終
 # イメージで node ユーザーとして確かめ直す（ビルド後の層で所有者・mode が変わっていないことの確認）。
@@ -3543,7 +3530,7 @@ echo "GITCONFIG_FILE=$ENV_TESTROOT/dummy-gitconfig" > "$ENV_PROJECT_DIR/.c3c/env
 BEFORE_BUILD_CONTEXTS="$(ls -1 "${SCRIPT_DIR}/.build-context/" 2>/dev/null || true)"
 # 他のランチャーテストと同じく env -i で隔離する。隔離しないと record_project_in_ledger() が
 # 実ユーザーの $HOME の起動台帳に一時パスを 1 行残す（#59）。
-env -i HOME="$ENV_TESTROOT" PATH="$ENV_TESTROOT/bin:$PATH" "${SCRIPT_DIR}/c3c" claude "$ENV_PROJECT_DIR" >/dev/null 2>&1
+env -i HOME="$ENV_TESTROOT" PATH="$ENV_TESTROOT/bin:$PATH" "${SCRIPT_DIR}/c3c" "$ENV_PROJECT_DIR" >/dev/null 2>&1
 AFTER_BUILD_CONTEXTS="$(ls -1 "${SCRIPT_DIR}/.build-context/" 2>/dev/null || true)"
 NEW_BUILD_CONTEXT="$(comm -13 <(echo "$BEFORE_BUILD_CONTEXTS" | sort) <(echo "$AFTER_BUILD_CONTEXTS" | sort) | head -1)"
 

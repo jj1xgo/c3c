@@ -226,7 +226,7 @@ RUN install -d -o node -g node -m 0755 /workspace /home/node/.claude
 RUN chown root:root /usr/local/bin /usr/local/lib /usr/local/share
 
 # >>> c3c codex-bwrap（tests/test_codex_bwrap.py が下の node -e の中身を抽出して試験する）
-# Codex 同梱の bubblewrap を専用ディレクトリの固定 symlink にする（#145）。entrypoint.sh の Codex 分岐が
+# Codex 同梱の bubblewrap を専用ディレクトリの固定 symlink にする（#145）。Codex の起動口 codex-launcher.sh（#152）が
 # このディレクトリを PATH の先頭へ加え、Codex の PATH 探索がシステム版（画像ライブラリの間接依存等）
 # より先に同梱版を選ぶ。実体は npm ラッパー（codex.js）と同じ順で解決する: optional package が
 # 解決できればその vendor、MODULE_NOT_FOUND のときだけ旧配置の vendor（上流は全例外で旧配置へ
@@ -414,14 +414,7 @@ RUN chmod 755 /usr/local/bin/entrypoint.sh
 COPY ipv6-firewall.py /usr/local/bin/ipv6-firewall.py
 RUN chmod 755 /usr/local/bin/ipv6-firewall.py
 
-# Codex の起動時 MCP 審査 helper（c3c 第1段階）。entrypoint.sh が preflight の snapshot と本起動の
-# verify で同じ固定パスを python3 -I で呼ぶ。他の境界アセットと同じ root 所有 755 で、node からは
-# 実行時に書き換えられない。対応する protocol 版は下の LABEL io.c3c.codex-audit-protocol。protocol 2（#150）から
-# Codex CLI を呼ばず、/workspace/.codex/config.toml を tomllib で読む（イメージの python3 は 3.11 以上が必要）。
-COPY codex-mcp-audit.py /usr/local/bin/codex-mcp-audit.py
-RUN chmod 755 /usr/local/bin/codex-mcp-audit.py
-
-# Claude 経路の project 設定ゲート helper（#163）。entrypoint.sh が検査用コンテナの snapshot と本起動の
+# Claude の project 設定ゲート helper（#163）。entrypoint.sh が検査用コンテナの snapshot と本起動の
 # verify で同じ固定パスを python3 -I で呼ぶ。他の境界アセットと同じ root 所有 755。対応する protocol 版は
 # 下の LABEL io.c3c.claude-project-audit-protocol。
 COPY claude-project-audit.py /usr/local/bin/claude-project-audit.py
@@ -526,11 +519,6 @@ ARG ASSET_HASH=unknown
 LABEL io.c3c.asset-hash="${ASSET_HASH}"
 # 旧 entrypoint が IPv6 モードを無視して起動するのを launcher で防ぐ。
 LABEL io.c3c.ipv6-support="1"
-# Codex の起動時 MCP 審査 protocol（c3c 第1段階）。launcher の guard_codex_image_support() は
-# この label が対応 protocol（2）と一致するイメージでだけ検査用コンテナと本起動を行う（旧イメージ・
-# label 欠落では preflight 自体を起動しない）。protocol の内容は codex-mcp-audit.py と entrypoint.sh。
-# 上と同じく CACHEBUST を消費する RUN より後に置く。
-LABEL io.c3c.codex-audit-protocol="2"
 # コンテナ内の配置の版。launcher の guard_image_layout() は、この label が対応値（3）のイメージでだけ
 # 本起動・検査用コンテナを起動する。2（改名 第 2 段、v16）: v15.1 以前のイメージは承認記録と秘密を旧パスで読むため、
 # v16 の compose（/etc/c3c/* と ~/.config/c3c/secrets だけにマウント）では承認や秘密が黙って欠ける。

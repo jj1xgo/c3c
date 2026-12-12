@@ -12,7 +12,7 @@ readonly CODEX_BWRAP_DIR=/usr/local/libexec/c3c/codex-bwrap
 readonly CODEX_JS=/usr/local/lib/node_modules/@openai/codex/bin/codex.js
 
 # 上流の PATH 探索は、存在しない・実行できない候補を飛ばして次の候補（システム版 /usr/bin/bwrap）を
-# 黙って選ぶ。それを止める fail-closed で、外さない（v21 までの entrypoint.sh の Codex 経路の検査と同じ文言）。
+# 黙って選ぶ。それを止める fail-closed で、外さない（v21 まで entrypoint.sh にもあった同じ検査と同じ文言）。
 if [ ! -f "$CODEX_BWRAP_DIR/bwrap" ] || [ ! -x "$CODEX_BWRAP_DIR/bwrap" ]; then
   echo "ERROR: Codex 同梱の bubblewrap がありません。-b で再ビルドしてください。" >&2
   exit 1

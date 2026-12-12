@@ -278,7 +278,7 @@ unset launcher_path
 readonly RUN_DIR
 # 起動台帳（内部運用issue参照）。通常起動のたびにホスト絶対パスを記録し、
 # --check（引数なし）で全ファミリープロジェクトを一括診断できるようにする。
-# state directory（起動台帳・MCP/Codex/project 設定の承認記録・起動の身元情報）は ~/.local/state/c3c。
+# state directory（起動台帳・MCP/project 設定の承認記録・起動の身元情報）は ~/.local/state/c3c。
 # 旧名 ~/.local/state/claude-container は v16 で自動移行と読み取りを廃止した（改名 第 2 段）。旧が残っていれば
 # 検出して案内するだけで、中身は読まない・移さない・消さない（移さずに進めると承認の確認がもう一度出る＝
 # 確認の側に倒れる）。案内の mv は -T 付き（新が既にあるとき旧を新の中へ入れ子にしない）で、パスは %q で
@@ -1077,8 +1077,8 @@ check_claude_permission_mode_support() {
 
 # 起動するイメージを、ビルドの後に読んだ ID に固定する（#278 で --bypass に入れ、#281 ですべての本起動に広げた）。
 # 名前は、検査や起動の身元情報の後に別のイメージを指しうる（同じプロジェクトを別の c3c -b で作り直すなど）。ビルドの後・
-# 最初の run の前に 1 回だけ inspect し、通れば compose.image-pin.yml で Claude の検査用コンテナと本起動（Claude・Codex）を
-# その ID で起動する（Codex の検査用コンテナは、これより前に名前で起動する）。ID のイメージが後で消えたときは、
+# 最初の run の前に 1 回だけ inspect し、通れば compose.image-pin.yml で Claude の検査用コンテナと本起動を
+# その ID で起動する。ID のイメージが後で消えたときは、
 # podman-compose が試みる build -t <ID> を podman が拒み（64 桁の 16 進はタグにできない）、run も image not known で
 # 止まる（2026-12-06 実測）。
 # --bypass でない起動は ID だけを読み、読めなければ WARNING を出して今までどおり名前で起動する（C3C_IMAGE_REF は空）。
@@ -1454,7 +1454,7 @@ guard_claude_json() {
   if [[ -L "$f" && ! -e "$f" ]]; then
     guard_fail "ERROR: $f は壊れた symlink です（リンク先 $(readlink -- "$f") を辿れません。存在しないかループしています）。リンク先を直すか、実ファイルに置き換えてください。起動を中止します。" || return 1
   elif [[ ! -e "$f" && ! -L "$f" ]]; then
-    guard_fail "ERROR: $f がありません。ホストで Claude Code に一度ログインすると作られます（Codex だけを使う場合は、中身が {} のファイルを置いてください）。起動を中止します。" || return 1
+    guard_fail "ERROR: $f がありません。ホストで Claude Code に一度ログインすると作られます。起動を中止します。" || return 1
   elif [[ -L "$f" && -d "$f" ]]; then
     guard_fail "ERROR: $f は symlink で、リンク先がディレクトリです。リンク先を Claude Code の設定ファイル（通常ファイル）に直してください。起動を中止します。" || return 1
   elif [[ -d "$f" ]]; then
@@ -1899,7 +1899,7 @@ home_mount_resolve() {
   if [[ "$real" == *:* || "$real" =~ [[:cntrl:]] ]]; then
     guard_fail "ERROR: $key=$spelled の実体の名前にコロンか制御文字が含まれます。実体の名前を変えてください。起動を中止します。" || return 1
   fi
-  # pwd -P は先頭 // を保持するので / に正規化する（guard_codex_host_plugins() と同じ）。末尾 / は / 自体だけ。
+  # pwd -P は先頭 // を保持するので / に正規化する（guard_codex_dir() と同じ）。末尾 / は / 自体だけ。
   while [[ "$real" == //* ]]; do real="${real#/}"; done
   while [[ "$real_home" == //* ]]; do real_home="${real_home#/}"; done
   real_home="${real_home%/}"

@@ -1,7 +1,7 @@
 # セキュリティ主張の詳細（試作）
 
 > **この文書は試作段階です**。README.md から移設した C-1・C-2 と、
-> Codex 起動対応の C-3・C-4、Claude 経路の project 設定ゲートの C-5 を記載しています。README の全ブロックの移設が決まったものではありません。
+> Codex 専用 home の C-4、Claude の project 設定ゲートの C-5 を記載しています（C-3 は v22 で欠番）。README の全ブロックの移設が決まったものではありません。
 
 ---
 
@@ -71,21 +71,23 @@ v22 で Codex の対話起動（`c3c codex`・`--agent codex`）と起動時 MCP
 
 ## C-4
 
-**対象**: Codex 専用 home と既存 Claude 状態の共有。
+**対象**: Codex 専用 home（`CODEX_DIR`）と既存 Claude 状態の共有。
 
-**保証する動作**: `--agent codex` は専用 `CODEX_DIR` を必須とし、ホストの実 `~/.codex` と同一の
-実体を指定した場合は拒否する。コンテナ側は `/home/node/.codex` に固定し、設定・認証・履歴等を rw
-で保存する。launcher は認証の本文を解析・表示・ホストから自動コピーしない。新規 ChatGPT 認証は
+**保証する動作**: `CODEX_DIR` を設定したときだけ、その専用ディレクトリを `/home/node/.codex` に rw で
+載せる（未設定なら `/home/node/.codex` には `/dev/null` が載り、専用 home は無い）。ホストの実 `~/.codex` と同一の実体を指定した場合は拒否する。コンテナの中の
+Codex CLI（Claude のセッションから呼ぶ `codex exec` など）は、設定・認証・履歴等をこの専用 home に保存する。
+launcher は認証の本文を解析・表示・ホストから自動コピーしない。新規 ChatGPT 認証は
 [第0B-4](docs/superpowers/plans/2026-09-20-c3c-phase0b4-results.md) の専用 fixture で成立した。
 
 **限界・非対象**: 専用 home は「ホストの実 Codex home を共有しない」という範囲の保護である。
-第1段階では共通 Compose の `.claude.json` と `.claude` の rw 共有を残すため、Codex セッションからも
+Claude のセッション（とその子プロセス）から `CODEX_DIR` を読み書きでき、Codex の認証も読める。
+逆に、共通 Compose の `.claude.json` と `.claude` の rw 共有があるので、コンテナの中の Codex からも
 Claude の認証・履歴等を読み書きできる。既存の Claude 設定 13 項目の内側 `:ro` 保護は維持するが、
-CLI 間の認証・状態の完全隔離は未達成である。Codex 専用 home 自体もコンテナ内から変更可能なので、
+CLI 間の認証・状態の隔離はしない。Codex 専用 home 自体もコンテナ内から変更可能なので、
 ホストの通常作業でその home を使えば、変更された設定をホストで読み込むことになる。
 第0B-4 の認証成功は現在の launcher 全体の受入や、期限切れ認証の refresh 成功を保証しない。
 
-**根拠**: `c3c` の `CODEX_DIR` guard、`compose.yml` のマウント、`entrypoint.sh` の固定 home。
+**根拠**: `c3c` の `guard_codex_dir()`、`compose.yml` のマウント。
 
 **再確認契機**: 認証・設定の全面分離、home の指定方法、CLI の認証保存方式、共有マウントの変更時。
 
@@ -121,8 +123,8 @@ c3c は対象 repo で git を実行せず、ホストの `~/.claude.json` に�
 ゲートが見るのは起動したディレクトリの設定だけなので、コンテナの中で Claude Code の `/cd` を使って別の
 ディレクトリ（別の branch の worktree など）へ移る経路は、イメージの managed settings
 （`/etc/claude-code/managed-settings.json`、root:root 0644、中身は `{"permissions": {"deny": ["Cd"]}}`）で
-`/cd` 全体を拒否して塞ぐ（#243）。launcher は Claude 経路で、既存イメージの label
-`io.c3c.claude-managed-settings` が対応値でなければ `-b` を案内して止める（Codex 経路・`-b`・
+`/cd` 全体を拒否して塞ぐ（#243）。launcher は、既存イメージの label
+`io.c3c.claude-managed-settings` が対応値でなければ `-b` を案内して止める（`-b`・
 未ビルドは見ない）。base image が managed settings（`managed-settings.json` か
 `managed-settings.d`、symlink を含む）を既に持つか、既存の `/etc/claude-code` が symlink でない root:root 0755 の
 ディレクトリでなければ、ビルドを止める。

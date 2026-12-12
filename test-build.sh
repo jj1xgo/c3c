@@ -2925,7 +2925,6 @@ log ""
 
 # 同梱 default の実検査。Node.js は固定値、Codex CLI はイメージ内の npm パッケージの版と照合する。
 # latest の解決結果はビルド時に確定するので、検査時にレジストリを再問い合わせしない。
-# 起動時 MCP 審査は #150 から Codex の版に依存しないので、審査側の版との整合は検査しない。
 log "## 同梱 default（node-version.txt / codex-version.txt）の実検査"
 DEFAULT_NODE_VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/node-version.txt")"
 DEFAULT_CODEX_VERSION="$(tr -d '[:space:]' < "${SCRIPT_DIR}/codex-version.txt")"

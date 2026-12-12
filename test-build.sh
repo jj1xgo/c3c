@@ -1679,9 +1679,13 @@ run_codex_dir_launcher_tests() {
   reject_case "H27: ~/.codex/plugins/cache が CODEX_DIR の中への symlink"     "$home/.codex-container"
   rm -rf "$home/.codex/plugins"
   # H28・H29 は、綴りと実体の重なりでは止まらない形にし、エラー文で途中の段（H28）と解決できない（H29）の検査を見分ける。
+  # 途中の段のパスは home_mount_forms() が辿った後の実体で出るので、期待も実体で作る（一時ディレクトリの途中に symlink が
+  # あっても合う）。H29 の文は渡した綴りのパスを出す。
+  local cc_real
+  cc_real="$(cd -P "$home/.codex-container" && pwd -P)"
   rm -rf "$home/.codex"; ln -s "$home/.codex-container/mid" "$home/.codex"; ln -s "$root/outside-codex2" "$home/.codex-container/mid"
   reject_case_expect "H28: ~/.codex へ向かう途中の symlink が CODEX_DIR の中にある" "$home/.codex-container" \
-    "へ向かう解決の途中の段（$home/.codex-container/mid。"
+    "へ向かう解決の途中の段（$cc_real/mid。"
   rm -f "$home/.codex" "$home/.codex-container/mid"
   ln -s "$home/.codex" "$home/.codex"
   reject_case_expect "H29: 解決できない（symlink のループの）~/.codex"             "$home/.codex-container" \
@@ -1695,7 +1699,7 @@ run_codex_dir_launcher_tests() {
   # 止めるのは途中の段の検査だけ（H28 の symlink と別の枝。エラー文の段で見分ける）。
   mkdir -p "$home/.codex-container/sub"
   reject_case_expect "H31: CODEX_HOME が CODEX_DIR の中を通って .. で出る" "$home/.codex-container" \
-    "へ向かう解決の途中の段（$home/.codex-container/sub。" CODEX_HOME="$home/.codex-container/sub/../../host-codex-home"
+    "へ向かう解決の途中の段（$cc_real/sub。" CODEX_HOME="$home/.codex-container/sub/../../host-codex-home"
   rmdir "$home/.codex-container/sub"
   # H23・H24: .. の前に symlink がある値は、カーネルと同じ物理解決（cd -P）の実体をつなぎ、検査もその実体にする。論理的な
   # cd で link/.. を文字で畳むと、-d・-ef が見た実体と別のディレクトリ（ここではホストの ~/.codex・CODEX_HOME）を rw で

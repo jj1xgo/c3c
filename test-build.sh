@@ -2733,6 +2733,19 @@ SHIM
   }
   hm_run_dir_case
 
+  # ホストの ~/.codex（Codex の認証 auth.json と、ホストの Codex が読む config.toml・skills など）は秘密と認証の置き場として
+  # 扱い、HOME の中の . で始まらない場所への symlink のときも、その実体を含むか、その中にある値は、どちらのキーでも
+  # 止まる（. で始まる項目の検査は綴りでなく実体を見るので、ここでは効かない）。
+  mkdir -p "$home/cxtop/codex/skills" "$home/cxtop/codex/plugins/cache"
+  ln -s "$home/cxtop/codex" "$home/.codex"
+  for key in HOME_MOUNT HOME_MOUNT_RO; do
+    for value in '~/cxtop' '~/cxtop/codex' '~/cxtop/codex/skills' '~/cxtop/codex/plugins'; do
+      printf '%s=%s\n' "$key" "$value" > "$proj/.c3c/env"
+      hm_expect_reject "$key" "ホストの ~/.codex が symlink のとき、その実体と重なると止まる: $key=$value"
+    done
+  done
+  rm -- "$home/.codex"
+
   # HOME_MOUNT と HOME_MOUNT_RO の重なり
   for pair in '~/data/pair|~/data/pair' '~/d|~/d/g' '~/d/g|~/d' '~/f|~/f/l' '~/s1|~/s2'; do
     printf 'HOME_MOUNT=%s\nHOME_MOUNT_RO=%s\n' "${pair%%|*}" "${pair#*|}" > "$proj/.c3c/env"

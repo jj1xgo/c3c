@@ -2039,7 +2039,12 @@ guard_home_mounts() {
       credentials_mids+=("${_hm_mids[@]}")
     done
   fi
-  for item in "SECRETS_DIR|${SECRETS_DIR:-}" "CODEX_DIR|${CODEX_DIR:-}" "CODEX_DIR|${CODEX_DIR_SPELLED:-}"; do
+  # ホストの ~/.codex も入れる（Codex の認証 auth.json。config.toml の notify などでホストでコマンドを走らせられ、
+  # skills・plugin も読む）。HOME 直下の . で始まる項目は home_mount_resolve() が止めるが、~/.codex が HOME の中の
+  # 別の場所への symlink のときは、その実体をつなぐ値がここで止まる（v21 までは、rw だけを止める下の一覧に
+  # ~/.codex/plugins/cache だけを入れていた）。
+  for item in "SECRETS_DIR|${SECRETS_DIR:-}" "CODEX_DIR|${CODEX_DIR:-}" "CODEX_DIR|${CODEX_DIR_SPELLED:-}" \
+              "HOME の .codex|$HOME/.codex"; do
     home_mount_collect "${item%%|*}" "${item#*|}" || return 1
     credentials+=("${_hm_forms[@]}")
     credentials_mids+=("${_hm_mids[@]}")
@@ -2047,11 +2052,8 @@ guard_home_mounts() {
   # HOME_MOUNT（rw）だけが止まる、:ro で守っているものとホストで実行・参照されるもの。既存の rw マウントは
   # 警告に留めている（README「ホストの Claude Code 設定の読み取り専用保護」の限界 (1)）が、新しいキーは最初から塞ぐ。
   # 相対パスの GITCONFIG_FILE も、HOME_MOUNT_RO だけのときを含めて止める（比べられないため）。
-  # HOME の .codex/plugins/cache は v22 で外したホストの Codex plugin の共有の置き場だが、残す: ホストの Codex が
-  # その skill・hook を読む。重なりは祖先も見るので、ホストの ~/.codex（config.toml の notify などで、ホストで
-  # コマンドを走らせられる）を HOME_MOUNT で rw につなぐ値も、この項が止めている。名残として消さない。
   for item in "GITCONFIG_FILE|${GITCONFIG_FILE:-}" "AGENTS_DIR|${AGENTS_DIR:-}" "AGENTS_DIR|${AGENTS_DIR_SPELLED:-}" \
-              "HOME の .codex/plugins/cache|$HOME/.codex/plugins/cache" "RUN_DIR|$RUN_DIR" "state directory|$CC_STATE_DIR" \
+              "RUN_DIR|$RUN_DIR" "state directory|$CC_STATE_DIR" \
               "HOME_MOUNT_RO|$ro_source" "HOME_MOUNT_RO|$ro_spelled"; do
     home_mount_collect "${item%%|*}" "${item#*|}" || return 1
     protected+=("${_hm_forms[@]}")

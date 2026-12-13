@@ -67,7 +67,8 @@ if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ
             record['identity']['content'] = handle.read().decode('utf-8', 'replace')
 if args[:1] == ['stop']:
     record['hup_ignored'] = signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
-    record['identity_exists'] = os.path.lexists(state['identity_path'])
+    # 本起動の run の前（名前の衝突の確かめ）に呼ばれても、記録を残してから続ける。
+    record['identity_exists'] = os.path.lexists(state.get('identity_path') or '')
 with open(os.path.join(root, 'calls'), 'a') as out:
     out.write(json.dumps(record) + '\\n')
 def save():
@@ -1587,6 +1588,8 @@ class MainRunNameTests(LaunchCase):
                 self.assertIn('ERROR: 本起動のコンテナ名' + message, result.stderr)
                 self.assertEqual(self.main_runs(), [])
                 self.assertFalse(any(c['args'][0] == 'stop' for c in self.calls))
+                # すでにあったコンテナは止めずに残す。
+                self.assertEqual(self.state.get('containers', {}), state.get('containers', {}))
 
 
 class LaunchFilesMixin:

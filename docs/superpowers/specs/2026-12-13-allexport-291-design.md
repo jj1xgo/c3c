@@ -12,10 +12,12 @@
 
 ## ゴール
 
-- 親が allexport を export していても、c3c の内部の変数（関数の `local` を含む）が子の環境に出ない。
-- 親が `SHELLOPTS` を export していても、c3c の子の環境に `SHELLOPTS` が出ない（子の環境が普段の起動と同じになる）。
+- 親が allexport を export していても、allexport が c3c の内部の変数（関数の `local` を含む）に新たに付ける export を止め、子の環境に出さない。
+- 親が `SHELLOPTS` を export していても、c3c の子の環境に `SHELLOPTS` が出ない（子の環境が、親が `SHELLOPTS` を export していない起動と同じになる）。
 
 ## ゴールでないもの
+
+- 親が内部の変数と同じ名前（例: `name`）を自分で export しているときに、その値が子に出ること。bash の `local` が export を受け継ぐので、allexport の有無によらず起き、`set +a` では防げない。計画レビューで Codex が指摘し、2026-12-13 に再現した。jj1xgo が同日、#291 から外して別の Issue（#292）にすると決めた。
 
 - `BASHOPTS`（`shopt` の設定）の受け継ぎ。
 - コンテナの中で動くスクリプト（`entrypoint.sh`・`init-firewall.sh` など）と、`lint.sh`・`test-build.sh` などの開発用スクリプト。

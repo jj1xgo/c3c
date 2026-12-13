@@ -685,7 +685,7 @@ IPv4 起動時の HTTPS 自己検証は、禁止先 `example.com` が接続5秒�
 - 置き場の途中（`launch-identity` かその下のプロジェクトのディレクトリ）が symlink のとき。
 - 置き場やファイルを作れないとき。
 
-ファイルは起動ごとに別のもの（`launch.<launcher の PID>.<乱数>`、mode 600。置き場は 700）で、置き場の `launch-identity` とその下のプロジェクトのディレクトリでは symlink を辿らない（作る・`chmod`・後始末・`c3c --clean <dir>` は、state ディレクトリから 1 段ずつ、symlink でない実体のディレクトリに入ったことを確かめてから行う。途中が symlink なら、作らずに渡さず、`--clean <dir>` はリンク先を消さない）。ファイルは本起動が終わると（終了コードによらず、launcher が INT・TERM・HUP で止まったときも）消える。端末のウィンドウを閉じると launcher に SIGHUP が続けて 2 回届くが、そのときも消える。本起動では（ファイルを渡すかどうかによらず）、launcher は INT・TERM・HUP を受けると、本起動のコマンドが終わるのを待ってから（ファイルを渡したときはファイルを消して）終わる（終了コードは HUP が 129、TERM が 143、INT が 1）。launcher にだけ届いた信号では本起動は止まらないので、そのときは本起動が終わるまで launcher も残る。消している間に届いた信号は無視する。同じプロジェクトを同時に起動しても、互いのファイルを上書きも削除もしない。`c3c --clean <dir>` はそのプロジェクトの置き場を、引数なしの `c3c --clean` は全プロジェクトの置き場を消す。`--check` は作らない。
+ファイルは起動ごとに別のもの（`launch.<launcher の PID>.<乱数>`、mode 600。置き場は 700）で、置き場の `launch-identity` とその下のプロジェクトのディレクトリでは symlink を辿らない（作る・`chmod`・後始末・`c3c --clean <dir>` は、state ディレクトリから 1 段ずつ、symlink でない実体のディレクトリに入ったことを確かめてから行う。途中が symlink なら、作らずに渡さず、`--clean <dir>` はリンク先を消さない）。ファイルは本起動が終わると（終了コードによらず、launcher が INT・TERM・HUP で止まったときも）消える。端末のウィンドウを閉じると launcher に SIGHUP が続けて 2 回届くが、そのときも消える。本起動では（ファイルを渡すかどうかによらず）、launcher は INT・TERM・HUP を受けると、本起動のコマンドが終わるのを待ち、残ったコンテナを止めてから（ファイルを渡したときはファイルを消して）終わる（終了コードは HUP が 129、TERM が 143、INT が 1）。launcher にだけ届いた信号では本起動は止まらないので、そのときは本起動が終わるまで launcher も残る。コンテナの確認と停止には、再確認と猶予を含めて最長およそ 2 分かかる。後始末の間は HUP・INT・TERM・PIPE を無視する。同じプロジェクトを同時に起動しても、互いのファイルを上書きも削除もしない。`c3c --clean <dir>` はそのプロジェクトの置き場を、引数なしの `c3c --clean` は全プロジェクトの置き場を消す。`--check` は作らない。
 
 限界:
 
@@ -841,6 +841,8 @@ Claude は既定で `--permission-mode auto`（Claude Code の auto mode）で�
 ## Podman 固有の注意
 
 - 本起動のコンテナには `<PROJECT_NAME>_claude-auth-workspace_<16 桁の小文字 16 進>` という名前を付ける（[#282](https://github.com/jj1xgo/c3c/issues/282)）。起動ごとに 64 ビットの乱数を使う。乱数が読めないとき、同名のコンテナがすでにあるとき、`podman ps` で名前を確認できないときは起動を中止する。
+  - 端末を閉じたとき、[Podman の信号転送の競合](https://github.com/podman-container-tools/podman/issues/30499)で `podman run` が先に終了し、コンテナが残ることがある。launcher は終了時に自分の本起動の名前を探し、残っていればその ID で `podman stop` を実行する。止めたときは INFO、確認や停止に失敗したときは WARNING を出す。端末を閉じた後は読めないので、気になるときは `podman ps` で確かめる。
+  - launcher が SIGKILL などで後始末をせずに終了した場合や、`c3c` を通さず `podman compose` を使った場合は、この処理は働かない。確認や停止に失敗した場合もコンテナが残りうる。同時に 2 つの起動が同じ乱数を引き（1 組あたり 2^-64）、両方が起動前の確認を通ると、起動に失敗した側が先に起動したコンテナを止める可能性がある。
 
 - Codex で `bwrap: Can't mount proc on /proc: Operation not permitted` が出る場合は、[#140 の調査・診断手順](docs/codex-proc-investigation.md)を参照する。報告環境（Podman 5.8.6）では Codex 0.155.1 とシステム版 bubblewrap 0.12.0 の組合せで失敗し、システム版を外して Codex 同梱版を使う比較では成功した。#145 以降の c3c は、システム版が残っていても同梱版を優先する（v22 では、名前で呼ぶ `codex` を起動口 `codex-launcher.sh` が同梱版へ向ける。前述「[Codex CLI をセカンドオピニオンとして使う](#codex-cli-をセカンドオピニオンとして使う)」節）。依存パッケージを削除する必要はなく、旧イメージは `-b` で再ビルドする。`unmask=/proc/*` の既定追加は行わない。
 
@@ -882,6 +884,8 @@ GitHub Actions（`.github/workflows/ci.yml`）が、PR と `main` への push �
 コンテナの中の `/cd` を止める managed settings（`Dockerfile.claude` の `claude-managed-settings` の RUN と label、`c3c` の `check_claude_managed_settings()`、#243）を変えた場合は、`./test-build.sh --build-only`（配置と内容）と `./test-build.sh --launcher-only`（MS 系と `tests/test_c3c_launch.py` の `ClaudeManagedSettingsGateTests`）を実行し、Codex の opt-out のイメージにも置かれることは引数なしの `./test-build.sh` で確かめる。効き目はビルドの検査では確かめられないので、`-b` で作ったイメージで Claude Code を起動し、`/cd <サブディレクトリ>` が拒否されること（作業ディレクトリが変わらない）と、`/status` に managed settings のファイルが出ることを実機で確かめる。
 
 `c3c` 入口（旧名 symlink の同一契約・parser・`resolve_launcher_path()`・`run_main_compose()` 以降の終了コード保持・`check_leftover_state()`）の変更も `--launcher-only` に含む。単独では `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_c3c_launch.py' -v` を使う（通常ファイルの `c3c` と外部 symlink を fake Podman・専用 PTY で起動し、起動が端末なしでも Claude になること、v21 までの CLI の選択の書き方（「[v21 からの移行（v22）](#v21-からの移行v22)」節の表）が何も書かずに終了コード 2 で止まること、v21 の記憶の置き場を読まないこと、`--check` の残った記録の案内と全消しの `--clean`、実行中の書き換えへの耐性、symlink 解決を検証する。ハングはタイムアウトで失敗になる）。`tests/test_launch_preflight.py`（検査用コンテナと起動の身元情報）も `c3c` を起動する。実 Podman と実認証での対話受入は fake Podman の成功で代替しない。
+
+本起動のコンテナ名と後始末（[#282](https://github.com/jj1xgo/c3c/issues/282)）を変えた場合は `./test-build.sh --launcher-only`（`tests/test_c3c_launch.py` の `MainRunNameTests` と `StopOwnContainerTests`）を実行する。実機でも同じプロジェクトを 2 つの端末で起動し、一方の端末を閉じる。`podman ps -a` で閉じた側だけが消えたことを確かめ、もう一方は `/exit` で終了コード 0 になることを確かめる。
 
 設定ディレクトリの選択（`select_project_conf_dir()`、`PROJECT_CONF_DIR` を使う resolver・staging・hash・案内文）の変更も `--launcher-only` に含む。単独では `... -p 'test_c3c_config.py' -v` を使う（新名・旧名・なし・二重配置・ファイル/dangling/symlink の各配置を `c3c` 直接・旧名 symlink 経由・`--check` で検証し、`--check` の継続と無書込、`--clean` の独立、入力のステージングと asset hash、固定アセットの上書き不可、案内先の一貫性を含む）。旧設定名 `.claude-container.d/` は、存在すると起動を止める検査の fixture としてだけ使う。旧コマンド名の検査は外部 symlink から `c3c` を呼び出す形にし、通常起動・コピー・関数抽出の参照先は `c3c` に移行している。実移行（backup → 改名 → `--check` → 起動 → 戻し）は fake Podman では代替せず、実 Podman で確認する。
 

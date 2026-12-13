@@ -2469,7 +2469,8 @@ launch_identity_check_dir() {
 # 本起動の直前に 1 回呼ぶ。起動の身元情報のファイルを作って C3C_LAUNCH_IDENTITY_FILE に入れ、readonly にする。
 # 渡さないときは空のまま readonly にする（コンテナには /dev/null が載る）。どの道でも rc 0（起動を止めない）。
 # 信号の trap と EXIT の trap は、渡すかどうかによらず最初に掛ける（本起動の間に launcher が INT・TERM・HUP を受けたときは、
-# どの道でも本起動のコマンドが終わるのを待ってから終わる）。ファイルは、作る段に入った起動だけが消す（mktemp がファイルを
+# どの道でも本起動のコマンドが終わるのを待ってから終わる）。EXIT で残った本起動のコンテナを止めてから、
+# ファイルは、作る段に入った起動だけが消す（mktemp がファイルを
 # 作ってから変数に入るまでの間に止まっても残さない）。
 # 1 行の書き込みは本体のシェルで行う（subshell で書くと、launcher が信号で止まって trap が消した後に作り直しうる）。
 prepare_launch_identity() {
@@ -2481,7 +2482,7 @@ prepare_launch_identity() {
   trap 'trap "" HUP INT TERM; exit 129' HUP
   trap 'trap "" HUP INT TERM; exit 1' INT
   trap 'trap "" HUP INT TERM; exit 143' TERM
-  trap 'cleanup_launch_identity' EXIT
+  trap 'cleanup_main_run' EXIT
   if ! launch_identity_check_dir; then
     echo "INFO: 起動の身元情報を渡しません（$_li_reason）。" >&2
     readonly C3C_LAUNCH_IDENTITY_FILE
@@ -2526,9 +2527,38 @@ prepare_launch_identity() {
   return 0
 }
 
-# この launcher の PID の名前のファイル（launch.<PID>.*）だけを消す（同じプロジェクトのほかの起動のファイルは消さない）。
-# EXIT の trap から呼ぶ。失敗は WARNING だけにし、常に rc 0（launcher の終了コード〈本 run のもの〉を変えない）。
+# #282: podman run が信号を転送できずに先に終わると、本起動のコンテナが残ることがある。
+# 名前で探し、見つけた ID だけを止める。timeout は別のプロセスグループで動かす（前面への 2 発目の HUP を避ける）。
+# shellcheck disable=SC2329  # EXIT の trap の cleanup_main_run からだけ呼ぶ
+stop_own_main_container() {
+  local name="$MAIN_RUN_CONTAINER_NAME" id
+  [[ -n "$name" ]] || return 0
+  if ! id=$(main_run_container_id "$name"); then
+    echo "WARNING: 本起動のコンテナが残っていないかを確かめられません（podman ps の失敗または出力の異常）。\`podman ps -a --filter name=$name\` で確かめてください。" >&2 || :
+    return 0
+  fi
+  [[ -n "$id" ]] || return 0
+  if timeout -k 5 40 podman stop --time 10 -- "$id" </dev/null >/dev/null 2>&1; then
+    echo "INFO: 本起動のコンテナが残っていたので止めました（$name）。" >&2 || :
+  elif ! id=$(main_run_container_id "$name") || [[ -n "$id" ]]; then
+    # ps と stop の間に消えたと確認できた場合は警告しない。
+    echo "WARNING: 本起動のコンテナを止められません。\`podman stop $name\` で止めてください。" >&2 || :
+  fi
+  return 0
+}
+
+# 端末を閉じた後の stderr は EIO や SIGPIPE になりうる。出力の失敗で後始末や終了コードを変えない。
 # shellcheck disable=SC2329  # prepare_launch_identity() が掛ける EXIT の trap からだけ呼ぶ
+cleanup_main_run() {
+  trap '' HUP INT TERM PIPE
+  stop_own_main_container
+  cleanup_launch_identity
+  return 0
+}
+
+# この launcher の PID の名前のファイル（launch.<PID>.*）だけを消す（同じプロジェクトのほかの起動のファイルは消さない）。
+# cleanup_main_run から呼ぶ。失敗は WARNING だけにし、常に rc 0。
+# shellcheck disable=SC2329  # EXIT の trap の cleanup_main_run からだけ呼ぶ
 cleanup_launch_identity() {
   trap '' HUP INT TERM  # 普通に終わる途中に信号が来ても、rm が死なない（rm は無視を受け継ぐ）。終了コードも変えない
   [[ "$LAUNCH_IDENTITY_CREATING" == 1 ]] || return 0
@@ -2538,7 +2568,7 @@ cleanup_launch_identity() {
   ( launch_identity_enter 0 launch-identity "$PROJECT_NAME" || exit $?
     rm -f -- ./launch."$$".* ) 2>/dev/null || rc=$?
   if [[ $rc -ne 0 && $rc -ne 2 ]]; then
-    echo "WARNING: 起動の身元情報のファイルを削除できません: $LAUNCH_IDENTITY_DIR/launch.$$.*（置き場の途中が symlink か、ディレクトリでないか、消せません）" >&2
+    echo "WARNING: 起動の身元情報のファイルを削除できません: $LAUNCH_IDENTITY_DIR/launch.$$.*（置き場の途中が symlink か、ディレクトリでないか、消せません）" >&2 || :
   fi
   return 0
 }

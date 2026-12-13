@@ -14,18 +14,23 @@
 
 - 親が allexport を export していても、allexport が c3c の内部の変数（関数の `local` を含む）に新たに付ける export を止め、子の環境に出さない。
 - 親が `SHELLOPTS` を export していても、c3c の子の環境に `SHELLOPTS` が出ない（子の環境が、親が `SHELLOPTS` を export していない起動と同じになる）。
+  - 例外: allexport を受け継いだ起動では、親が自分で export した `POSIXLY_CORRECT`・`HISTSIZE`・`HISTFILESIZE`・`IGNOREEOF`・`BASH_COMPAT` も子に渡らない（下の「PR 後の確認限定巡 1 で足したもの」。jj1xgo が 2026-12-13 に決めた）。
 
 ### PR 後のレビューで足したもの（2026-12-13）
 
 PR #293 の PR 後のレビューで、Codex（GPT-6.2 Sol）が、親が `SHELLOPTS=allexport:posix` を export していると、bash が起動時に作る `POSIXLY_CORRECT=y` に `set +a` より前に export が付き、子に残ると指摘した（Important）。直しのセッション（Claude Opus 5.5）が `set -o` の全項目で子の環境を比べ、bash 5.3.15 では `posix` の `POSIXLY_CORRECT`、`history` の `HISTSIZE`・`HISTFILESIZE`、`ignoreeof` の `IGNOREEOF` が同じく残ることを確かめた。jj1xgo が同日、ゴールの 2 項目目を狭めずに、コードでもこれらの export を外すと決めた。外すのは allexport を受け継いだ起動だけにする（普段の起動と、allexport なしで親が自分で export した値を変えないため。Claude Opus 5.5 が足した）。allexport を受け継いだ起動では、親が自分で export した同じ名前も外れる（見分ける手段が Linux の `/proc` に頼る独自の機構になるため採らない。Claude Opus 5.5 の判断）。
 
+### PR 後の確認限定巡 1 で足したもの（2026-12-13）
+
+PR 後の確認限定巡 1 で、2 つの Important が残った。Codex（GPT-6.2 Sol）は、allexport を受け継いだ起動だけ上の 4 つの名前の export を外すため、親が自分で export した `HISTSIZE` などが `SHELLOPTS=allexport` を足しただけで子から消え、ゴールの 2 項目目と食い違うと指摘した。Claude（Opus 5.5）は、親が `SHELLOPTS=allexport` と `BASHOPTS=compat31`〜`compat44` のどれかを export すると、bash が起動時に作る `BASH_COMPAT` に export が付いて子に出ると指摘した（直しは `set -o` だけを調べ、`shopt` を見ていなかった）。jj1xgo が同日、`BASH_COMPAT` も外す名前に足し、ゴールに例外を明記すると決めた（ゴールはこの分だけ狭まる。前の「ゴールの 2 項目目を狭めない」を、この例外に限って改めた）。親が渡した名前を `/proc/$$/environ` で見分けて残す案は、Linux に頼る独自の仕組みが増えるので採らなかった。直しのセッション（Claude Opus 5.5）が、bash 5.3.15 で `shopt` と `set -o` の全項目を比べ、外す 5 つの名前のほかに違いが無いことを確かめた。
+
 ## ゴールでないもの
 
 - 親が内部の変数と同じ名前（例: `name`）を自分で export しているときに、その値が子に出ること。bash の `local` が export を受け継ぐので、allexport の有無によらず起き、`set +a` では防げない。計画レビューで Codex が指摘し、2026-12-13 に再現した。jj1xgo が同日、#291 から外して別の Issue（#292）にすると決めた。
 
-- `BASHOPTS`（`shopt` の設定）の受け継ぎ。
+- `BASHOPTS`（`shopt` の設定）の受け継ぎそのもの（親が export した `BASHOPTS` は、allexport の有無によらず子に渡る）。受け継いだ `compat31`〜`compat44` から bash が作る `BASH_COMPAT` は、上の例外のとおり外す。
 - コンテナの中で動くスクリプト（`entrypoint.sh`・`init-firewall.sh` など）と、`lint.sh`・`test-build.sh` などの開発用スクリプト。
-- README の変更（README に allexport の記述は無い。計画者の判断）。
+- README の変更（README に allexport の記述は無い。計画者の判断）。PR 後の確認限定巡 1 で Codex が、README の「シェル環境から渡した変数は従来どおり有効」と食い違うと指摘した（Minor）ので、直しのセッション（Claude Opus 5.5）が「環境変数」節に allexport を受け継いだ起動の扱いと 5 つの名前の例外を足した。
 
 ## 避けること
 
@@ -42,6 +47,7 @@ PR #293 の PR 後のレビューで、Codex（GPT-6.2 Sol）が、親が `SHELL
 
 - **c3c**: `set -euo pipefail` の直後、最初の変数の代入より前に、`set +a` と `export -n SHELLOPTS` を置き、理由を注記に書く。bash 5.3.15 で、`SHELLOPTS` を受け継いだときと受け継がないときのどちらでも `export -n SHELLOPTS` が終了コード 0 で通り、その後 `local name` が子に出ないことを確かめた。
 - **c3c**（PR 後のレビューで足した）: `set +a` の前で `$-` に `a` があるとき、`export -n POSIXLY_CORRECT HISTSIZE HISTFILESIZE IGNOREEOF` を打つ。判定に変数を使わない（代入にも export が付く）。試験 `test_inherited_shell_options_add_no_exports` で、`SHELLOPTS=allexport:posix:history:ignoreeof` の起動と普段の起動の、偽の podman の呼び出しごとの環境の名前の一覧を比べる。先に試験を足して直す前の c3c で失敗することを確かめた。
+- **c3c**（PR 後の確認限定巡 1 で足した）: 外す名前に `BASH_COMPAT` を足す。`test_inherited_shell_options_add_no_exports` に、両方の起動へ `BASHOPTS=compat44` を渡す比較を足し、直す前の c3c で落ちることを確かめた。新しい試験 `test_parent_exports_of_startup_names_follow_allexport` で、親が自分で export した `HISTSIZE`・`HISTFILESIZE`・`IGNOREEOF` が、普段の起動では子に渡り、allexport を受け継いだ起動では渡らず、ほかの名前の親の export は渡ることを確かめる（`if` を外して無条件に外す変異と、`export -n` を消す変異で落ちる）。
 - **c3c**: `choose_main_run_name()` の末尾の `export -n MAIN_RUN_CONTAINER_NAME` とその注記（#282 の PR 後のレビューで足した、allexport の下で export が付き直るのを外すもの）は、冒頭で allexport を切ると要らなくなるので消す（計画者の判断）。冒頭の `MAIN_RUN_CONTAINER_NAME=""` と `export -n MAIN_RUN_CONTAINER_NAME` は、環境から同じ名前の変数を受け取ったときのために残す。
 - **docs/development-invariants.md**: #282 の項の「その直後にもう一度 export を外す（…）」を外し、冒頭で allexport を切って `SHELLOPTS` の export を外すことを不変条件として書く（置く節は計画で決める）。
 - **試験**: `tests/test_c3c_launch.py` の偽の podman が記録する変数に `name` と `SHELLOPTS` を足す。`MainRunNameTests.test_inherited_allexport_does_not_export_name` で、本起動の run と後始末（ps・stop）のどの呼び出しにも `MAIN_RUN_CONTAINER_NAME`・`name`・`SHELLOPTS` が無いことを確かめる。先に試験を直して、直す前の c3c で失敗することを確かめてから c3c を直す。

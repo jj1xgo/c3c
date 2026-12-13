@@ -1591,18 +1591,41 @@ class MainRunNameTests(LaunchCase):
                  for key in ('MAIN_RUN_CONTAINER_NAME', 'name', 'SHELLOPTS') if call['env'][key] is not None]
         self.assertEqual(leaks, [])
 
+    def exported_names(self, env_extra):
+        # 本起動と後始末まで走らせ、偽の podman の呼び出しごとに、子に渡った環境の名前の一覧を返す。
+        self.state = {'image_exists': True, 'left_by_run': True}
+        self.main_name(self.run_c3c(self.proj, env_extra=env_extra))
+        return [(call['args'][:2], call['env_keys']) for call in self.calls]
+
     def test_inherited_shell_options_add_no_exports(self):
         # 親が allexport と組んで export した設定のうち、bash が起動時に自分で変数を作るもの（bash 5.3.15 で posix の
         # POSIXLY_CORRECT、history の HISTSIZE・HISTFILESIZE、ignoreeof の IGNOREEOF）は、set +a より前に export が付く（#291）。
         # 子に渡る環境の名前が、親が SHELLOPTS を export していない起動と同じことを、呼び出しごとに比べる。
-        def exported_names(env_extra):
-            self.state = {'image_exists': True, 'left_by_run': True}
-            self.main_name(self.run_c3c(self.proj, env_extra=env_extra))
-            return [(call['args'][:2], call['env_keys']) for call in self.calls]
-
+        exported_names = self.exported_names
         plain = exported_names({})
         self.assertTrue(any(args[0] == 'stop' for args, _ in plain), [args for args, _ in plain])
         self.assertEqual(exported_names({'SHELLOPTS': 'allexport:posix:history:ignoreeof'}), plain)
+        # shopt の compat31〜compat44 は、bash が起動時に BASH_COMPAT を作る（bash 5.3.15）。両方の起動に同じ
+        # BASHOPTS を渡し（BASHOPTS は親が export した名前として両方に残る）、BASH_COMPAT だけの違いを見る。
+        plain_compat = exported_names({'BASHOPTS': 'compat44'})
+        self.assertEqual(exported_names({'SHELLOPTS': 'allexport', 'BASHOPTS': 'compat44'}), plain_compat)
+
+    def test_parent_exports_of_startup_names_follow_allexport(self):
+        # 親が自分で export した HISTSIZE・HISTFILESIZE・IGNOREEOF は、普段の起動では子に渡る（c3c が外すのは
+        # allexport を受け継いだ起動だけ）。allexport を受け継いだ起動では、bash が作った同じ名前と見分けないので
+        # 子に渡らない（2026-12-13 jj1xgo が決めた例外。#291）。ほかの名前の親の export は渡る。
+        # POSIXLY_CORRECT と BASH_COMPAT は、親の環境に置くと c3c 自身の動作（posix と互換の水準）が変わるので与えない。
+        startup = ('HISTSIZE', 'HISTFILESIZE', 'IGNOREEOF')
+        parent = {'HISTSIZE': '123', 'HISTFILESIZE': '234', 'IGNOREEOF': '34', 'C3C_TEST_PARENT_EXPORT': 'kept'}
+        plain = self.exported_names(parent)
+        self.assertTrue(any(args[0] == 'stop' for args, _ in plain), [args for args, _ in plain])
+        missing = [(args, key) for args, keys in plain for key in startup + ('C3C_TEST_PARENT_EXPORT',) if key not in keys]
+        self.assertEqual(missing, [])
+        inherited = self.exported_names({**parent, 'SHELLOPTS': 'allexport'})
+        self.assertEqual([args for args, _ in inherited], [args for args, _ in plain])
+        present = [(args, key) for args, keys in inherited for key in startup if key in keys]
+        self.assertEqual(present, [])
+        self.assertTrue(all('C3C_TEST_PARENT_EXPORT' in keys for _, keys in inherited))
 
     def test_existing_name_stops_before_run(self):
         self.fake_od()

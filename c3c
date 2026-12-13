@@ -8,11 +8,12 @@ set -euo pipefail
 # 親から allexport（SHELLOPTS）を受け継ぐと、関数の local を含む内部の変数が子に
 # export されるので、最初の代入より前に切る（#291）。親が同名の変数に付けた export は残る（#292）。
 # 子に渡す値は export かコマンドの前の代入で明示する。
-# 受け継いだ設定に応じて bash が起動時に作る変数（bash 5.3.15 で posix の POSIXLY_CORRECT、history の
-# HISTSIZE・HISTFILESIZE、ignoreeof の IGNOREEOF）も、ここより前に export が付くので、allexport を受け継いだ
-# ときだけ外す（親がこれらを自分で export していたときも外れる）。変数に代入せずに判定する（代入にも export が付く）。
+# 受け継いだ設定に応じて bash が起動時に作る変数（bash 5.3.15 で set -o の posix の POSIXLY_CORRECT、history の
+# HISTSIZE・HISTFILESIZE、ignoreeof の IGNOREEOF、BASHOPTS の compat31〜compat44 の BASH_COMPAT）も、ここより前に
+# export が付くので、allexport を受け継いだときだけ外す。このときは、親がこれらを自分で export していても子に渡らない
+# （2026-12-13 に jj1xgo が例外として決めた）。変数に代入せずに判定する（代入にも export が付く）。
 if [[ $- == *a* ]]; then
-  export -n POSIXLY_CORRECT HISTSIZE HISTFILESIZE IGNOREEOF
+  export -n POSIXLY_CORRECT HISTSIZE HISTFILESIZE IGNOREEOF BASH_COMPAT
 fi
 set +a
 # 普段の起動と同じく、子の bash に c3c の errexit:nounset:pipefail を渡さない。

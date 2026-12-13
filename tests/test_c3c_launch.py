@@ -56,7 +56,8 @@ record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
                                                   'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'MAIN_RUN_CONTAINER_NAME',
-                                                  'name', 'SHELLOPTS', 'TZ')},
+                                                  'name', 'SHELLOPTS', 'TZ', 'HISTSIZE', 'HISTFILESIZE', 'IGNOREEOF',
+                                                  'C3C_TEST_PARENT_EXPORT')},
           'env_keys': sorted(os.environ)}
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
 is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
@@ -1617,15 +1618,18 @@ class MainRunNameTests(LaunchCase):
         # POSIXLY_CORRECT と BASH_COMPAT は、親の環境に置くと c3c 自身の動作（posix と互換の水準）が変わるので与えない。
         startup = ('HISTSIZE', 'HISTFILESIZE', 'IGNOREEOF')
         parent = {'HISTSIZE': '123', 'HISTFILESIZE': '234', 'IGNOREEOF': '34', 'C3C_TEST_PARENT_EXPORT': 'kept'}
+        # 名前の有無だけでなく値も呼び出しごとに比べ、親の値が別の値に置き換わる誤りも見分ける（偽の podman の記録で、
+        # 無い名前は None になる）。
+        def values():
+            return [(call['args'][:2], {key: call['env'][key] for key in parent}) for call in self.calls]
+
         plain = self.exported_names(parent)
         self.assertTrue(any(args[0] == 'stop' for args, _ in plain), [args for args, _ in plain])
-        missing = [(args, key) for args, keys in plain for key in startup + ('C3C_TEST_PARENT_EXPORT',) if key not in keys]
-        self.assertEqual(missing, [])
+        self.assertEqual([found for found in values() if found[1] != parent], [])
         inherited = self.exported_names({**parent, 'SHELLOPTS': 'allexport'})
         self.assertEqual([args for args, _ in inherited], [args for args, _ in plain])
-        present = [(args, key) for args, keys in inherited for key in startup if key in keys]
-        self.assertEqual(present, [])
-        self.assertTrue(all('C3C_TEST_PARENT_EXPORT' in keys for _, keys in inherited))
+        expected = {**dict.fromkeys(startup), 'C3C_TEST_PARENT_EXPORT': 'kept'}
+        self.assertEqual([found for found in values() if found[1] != expected], [])
 
     def test_existing_name_stops_before_run(self):
         self.fake_od()

@@ -685,7 +685,7 @@ IPv4 起動時の HTTPS 自己検証は、禁止先 `example.com` が接続5秒�
 - 置き場の途中（`launch-identity` かその下のプロジェクトのディレクトリ）が symlink のとき。
 - 置き場やファイルを作れないとき。
 
-ファイルは起動ごとに別のもの（`launch.<launcher の PID>.<乱数>`、mode 600。置き場は 700）で、置き場の `launch-identity` とその下のプロジェクトのディレクトリでは symlink を辿らない（作る・`chmod`・後始末・`c3c --clean <dir>` は、state ディレクトリから 1 段ずつ、symlink でない実体のディレクトリに入ったことを確かめてから行う。途中が symlink なら、作らずに渡さず、`--clean <dir>` はリンク先を消さない）。ファイルは本起動が終わると（終了コードによらず、launcher が INT・TERM・HUP で止まったときも）消える。端末のウィンドウを閉じると launcher に SIGHUP が続けて 2 回届くが、そのときも消える。本起動では（ファイルを渡すかどうかによらず）、launcher は INT・TERM・HUP を受けると、本起動のコマンドが終わるのを待ち、残ったコンテナを止めてから（ファイルを渡したときはファイルを消して）終わる（終了コードは HUP が 129、TERM が 143、INT が 1）。launcher にだけ届いた信号では本起動は止まらないので、そのときは本起動が終わるまで launcher も残る。コンテナの確認と停止には、再確認と猶予を含めて最長およそ 2 分かかる。後始末の間は HUP・INT・TERM・PIPE を無視する。同じプロジェクトを同時に起動しても、互いのファイルを上書きも削除もしない。`c3c --clean <dir>` はそのプロジェクトの置き場を、引数なしの `c3c --clean` は全プロジェクトの置き場を消す。`--check` は作らない。
+ファイルは起動ごとに別のもの（`launch.<launcher の PID>.<乱数>`、mode 600。置き場は 700）で、置き場の `launch-identity` とその下のプロジェクトのディレクトリでは symlink を辿らない（作る・`chmod`・後始末・`c3c --clean <dir>` は、state ディレクトリから 1 段ずつ、symlink でない実体のディレクトリに入ったことを確かめてから行う。途中が symlink なら、作らずに渡さず、`--clean <dir>` はリンク先を消さない）。ファイルは本起動が終わると（終了コードによらず、launcher が INT・TERM・HUP で止まったときも）消える。端末のウィンドウを閉じると launcher に SIGHUP が続けて 2 回届くが、そのときも消える。本起動では（ファイルを渡すかどうかによらず）、launcher は INT・TERM・HUP を受けると、本起動のコマンドが終わるのを待ち、自分の本起動の名前で探して見つかったコンテナを止めてから（ファイルを渡したときはファイルを消して）終わる（探した後にできたコンテナは止めない。後述「Podman 固有の注意」）（終了コードは HUP が 129、TERM が 143、INT が 1）。launcher にだけ届いた信号では本起動は止まらないので、そのときは本起動が終わるまで launcher も残る。コンテナの確認と停止には、再確認と猶予を含めて最長およそ 2 分かかる。後始末の間は HUP・INT・TERM・PIPE を無視する。同じプロジェクトを同時に起動しても、互いのファイルを上書きも削除もしない。`c3c --clean <dir>` はそのプロジェクトの置き場を、引数なしの `c3c --clean` は全プロジェクトの置き場を消す。`--check` は作らない。
 
 限界:
 
@@ -841,8 +841,9 @@ Claude は既定で `--permission-mode auto`（Claude Code の auto mode）で�
 ## Podman 固有の注意
 
 - 本起動のコンテナには `<PROJECT_NAME>_claude-auth-workspace_<16 桁の小文字 16 進>` という名前を付ける（[#282](https://github.com/jj1xgo/c3c/issues/282)）。起動ごとに 64 ビットの乱数を使う。乱数が読めないとき、同名のコンテナがすでにあるとき、`podman ps` で名前を確認できないときは起動を中止する。
-  - 端末を閉じたとき、[Podman の信号転送の競合](https://github.com/podman-container-tools/podman/issues/30499)で `podman run` が先に終了し、コンテナが残ることがある。launcher は終了時に自分の本起動の名前を探し、残っていればその ID で `podman stop` を実行する。止めたときは INFO、確認や停止に失敗したときは WARNING を出す。端末を閉じた後は読めないので、気になるときは `podman ps` で確かめる。
+  - 端末を閉じたとき、[Podman の信号転送の競合](https://github.com/podman-container-tools/podman/issues/30499)で `podman run` が先に終了し、コンテナが残ることがある。launcher は終了時に自分の本起動の名前を探し、残っていればその ID で `podman stop` を実行する。止めたときは INFO、確認や停止に失敗したときは WARNING を出す。端末を閉じた後は読めないので、気になるときは `podman ps -a` で確かめる。
   - launcher が SIGKILL などで後始末をせずに終了した場合や、`c3c` を通さず `podman compose` を使った場合は、この処理は働かない。確認や停止に失敗した場合もコンテナが残りうる。同時に 2 つの起動が同じ乱数を引き（1 組あたり 2^-64）、両方が起動前の確認を通ると、起動に失敗した側が先に起動したコンテナを止める可能性がある。
+  - launcher が止めるのは、終了時に名前で探して見つかったコンテナだけ。起動の途中で端末を閉じ、`podman compose` が先に終わって launcher が探した後にコンテナができる順では、止めも警告もせず、後から現れたコンテナが残りうる（実 Podman でこの順が起きるかは確かめていない）。起動の途中で端末を閉じたときは `podman ps -a` で確かめる。
 
 - Codex で `bwrap: Can't mount proc on /proc: Operation not permitted` が出る場合は、[#140 の調査・診断手順](docs/codex-proc-investigation.md)を参照する。報告環境（Podman 5.8.6）では Codex 0.155.1 とシステム版 bubblewrap 0.12.0 の組合せで失敗し、システム版を外して Codex 同梱版を使う比較では成功した。#145 以降の c3c は、システム版が残っていても同梱版を優先する（v22 では、名前で呼ぶ `codex` を起動口 `codex-launcher.sh` が同梱版へ向ける。前述「[Codex CLI をセカンドオピニオンとして使う](#codex-cli-をセカンドオピニオンとして使う)」節）。依存パッケージを削除する必要はなく、旧イメージは `-b` で再ビルドする。`unmask=/proc/*` の既定追加は行わない。
 

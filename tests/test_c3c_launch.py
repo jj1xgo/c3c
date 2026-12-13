@@ -1576,6 +1576,15 @@ class MainRunNameTests(LaunchCase):
         for call in self.calls:
             self.assertIsNone(call['env']['MAIN_RUN_CONTAINER_NAME'])
 
+    def test_inherited_allexport_does_not_export_name(self):
+        # 親から SHELLOPTS=allexport を受け継ぐと、冒頭の export -n の後の代入で export が付き直る。
+        # 本起動の run と終了時の後始末（ps・stop）のどれにも名前が渡らないことを確かめる。
+        self.state = {'image_exists': True, 'left_by_run': True}
+        self.main_name(self.run_c3c(self.proj, env_extra={'SHELLOPTS': 'allexport'}))
+        self.assertTrue(any(c['args'][0] == 'stop' for c in self.calls), [c['args'] for c in self.calls])
+        for call in self.calls:
+            self.assertIsNone(call['env']['MAIN_RUN_CONTAINER_NAME'], call['args'])
+
     def test_existing_name_stops_before_run(self):
         self.fake_od()
         name = self.project_name() + '_claude-auth-workspace_0123456789abcdef'

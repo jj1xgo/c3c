@@ -626,6 +626,8 @@ choose_main_run_name() {
   fi
   MAIN_RUN_CONTAINER_NAME=$name
   readonly MAIN_RUN_CONTAINER_NAME
+  # 親から allexport（SHELLOPTS）を受け継ぐと、上の代入で export が付き直るので、ここでも外す。
+  export -n MAIN_RUN_CONTAINER_NAME
 }
 
 # 本起動。podman-compose 1.6.0 は run -l を受け付けてもラベルを付けないので、名前で起動を区別する（#282）。

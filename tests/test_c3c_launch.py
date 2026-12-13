@@ -55,7 +55,10 @@ except OSError:
 record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
-                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'MAIN_RUN_CONTAINER_NAME', 'TZ')}}
+                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'MAIN_RUN_CONTAINER_NAME',
+                                                  'name', 'SHELLOPTS', 'TZ', 'HISTSIZE', 'HISTFILESIZE', 'IGNOREEOF',
+                                                  'C3C_TEST_PARENT_EXPORT')},
+          'env_keys': sorted(os.environ)}
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
 is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
@@ -1577,13 +1580,56 @@ class MainRunNameTests(LaunchCase):
             self.assertIsNone(call['env']['MAIN_RUN_CONTAINER_NAME'])
 
     def test_inherited_allexport_does_not_export_name(self):
-        # 親から SHELLOPTS=allexport を受け継ぐと、冒頭の export -n の後の代入で export が付き直る。
-        # 本起動の run と終了時の後始末（ps・stop）のどれにも名前が渡らないことを確かめる。
-        self.state = {'image_exists': True, 'left_by_run': True}
+        # 親から SHELLOPTS=allexport を受け継いでも、c3c は冒頭で allexport を切り、SHELLOPTS の export も外す（#291）。
+        # 本起動の run と、名前の確かめ・終了時の後始末（ps・stop）のどれにも、名前・関数の local・SHELLOPTS が渡らないことを確かめる。
+        # 親（self.env）は name を export していない。親が同じ名前を export しているときは、この対策の外（#292）。
+        self.state = {'image_exists': True, 'left_by_run': True, 'image_id': '9c' * 32}
         self.main_name(self.run_c3c(self.proj, env_extra={'SHELLOPTS': 'allexport'}))
         self.assertTrue(any(c['args'][0] == 'stop' for c in self.calls), [c['args'] for c in self.calls])
-        for call in self.calls:
-            self.assertIsNone(call['env']['MAIN_RUN_CONTAINER_NAME'], call['args'])
+        # 明示した export（#278・#281 の固定）は allexport を切っても渡る。漏れの確認より先に見て、与え方の誤りと分ける。
+        self.assertEqual(self.main_runs()[0]['env']['C3C_IMAGE_REF'], '9c' * 32)
+        leaks = [(key, call['args'][:2]) for call in self.calls
+                 for key in ('MAIN_RUN_CONTAINER_NAME', 'name', 'SHELLOPTS') if call['env'][key] is not None]
+        self.assertEqual(leaks, [])
+
+    def exported_names(self, env_extra):
+        # 本起動と後始末まで走らせ、偽の podman の呼び出しごとに、子に渡った環境の名前の一覧を返す。
+        self.state = {'image_exists': True, 'left_by_run': True}
+        self.main_name(self.run_c3c(self.proj, env_extra=env_extra))
+        return [(call['args'][:2], call['env_keys']) for call in self.calls]
+
+    def test_inherited_shell_options_add_no_exports(self):
+        # 親が allexport と組んで export した設定のうち、bash が起動時に自分で変数を作るもの（bash 5.3.15 で posix の
+        # POSIXLY_CORRECT、history の HISTSIZE・HISTFILESIZE、ignoreeof の IGNOREEOF）は、set +a より前に export が付く（#291）。
+        # 子に渡る環境の名前が、親が SHELLOPTS を export していない起動と同じことを、呼び出しごとに比べる。
+        exported_names = self.exported_names
+        plain = exported_names({})
+        self.assertTrue(any(args[0] == 'stop' for args, _ in plain), [args for args, _ in plain])
+        self.assertEqual(exported_names({'SHELLOPTS': 'allexport:posix:history:ignoreeof'}), plain)
+        # shopt の compat31〜compat44 は、bash が起動時に BASH_COMPAT を作る（bash 5.3.15）。両方の起動に同じ
+        # BASHOPTS を渡し（BASHOPTS は親が export した名前として両方に残る）、BASH_COMPAT だけの違いを見る。
+        plain_compat = exported_names({'BASHOPTS': 'compat44'})
+        self.assertEqual(exported_names({'SHELLOPTS': 'allexport', 'BASHOPTS': 'compat44'}), plain_compat)
+
+    def test_parent_exports_of_startup_names_follow_allexport(self):
+        # 親が自分で export した HISTSIZE・HISTFILESIZE・IGNOREEOF は、普段の起動では子に渡る（c3c が外すのは
+        # allexport を受け継いだ起動だけ）。allexport を受け継いだ起動では、bash が作った同じ名前と見分けないので
+        # 子に渡らない（2026-12-13 jj1xgo が決めた例外。#291）。ほかの名前の親の export は渡る。
+        # POSIXLY_CORRECT と BASH_COMPAT は、親の環境に置くと c3c 自身の動作（posix と互換の水準）が変わるので与えない。
+        startup = ('HISTSIZE', 'HISTFILESIZE', 'IGNOREEOF')
+        parent = {'HISTSIZE': '123', 'HISTFILESIZE': '234', 'IGNOREEOF': '34', 'C3C_TEST_PARENT_EXPORT': 'kept'}
+        # 名前の有無だけでなく値も呼び出しごとに比べ、親の値が別の値に置き換わる誤りも見分ける（偽の podman の記録で、
+        # 無い名前は None になる）。
+        def values():
+            return [(call['args'][:2], {key: call['env'][key] for key in parent}) for call in self.calls]
+
+        plain = self.exported_names(parent)
+        self.assertTrue(any(args[0] == 'stop' for args, _ in plain), [args for args, _ in plain])
+        self.assertEqual([found for found in values() if found[1] != parent], [])
+        inherited = self.exported_names({**parent, 'SHELLOPTS': 'allexport'})
+        self.assertEqual([args for args, _ in inherited], [args for args, _ in plain])
+        expected = {**dict.fromkeys(startup), 'C3C_TEST_PARENT_EXPORT': 'kept'}
+        self.assertEqual([found for found in values() if found[1] != expected], [])
 
     def test_existing_name_stops_before_run(self):
         self.fake_od()

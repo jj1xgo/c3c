@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""c3c の本文から、代入される名前と export する名前を取り出す（#292）。
+
+親のシェルが c3c の内部の変数と同じ名前を export していると、c3c がその名前に代入した値が子に出る。
+c3c は冒頭で内部の変数の名前の export を外す（`export -n \\` で始まる一覧の文）。ここでは、その一覧が
+「c3c が代入していて export していない名前」と一致することを確かめるための、bash の字句の小さな読み取りを置く。
+"""
+
+import bisect
+import re
+import unittest
+
+NAME = r'[A-Za-z_][A-Za-z0-9_]*'
+# 単独の代入文の語（NAME=・NAME+=・NAME[…]=）。値は空でもよい。
+ASSIGNMENT_WORD = re.compile(r'(' + NAME + r')(?:\[[^\]]*\])?\+?=')
+# local などの引数の語（NAME、NAME=…、NAME+=…、NAME[…]=…）。
+DECLARED_WORD = re.compile(r'(' + NAME + r')(?:$|\+?=|\[)')
+# 単純コマンドの先頭で読み飛ばす予約語（その後ろが同じ単純コマンドとして続く）。
+RESERVED_AT_START = {'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', '{', '}', '!', 'time'}
+# 取り出しが扱わない、変数に代入しうるコマンドの語（wait は -p のときだけ）。
+UNSUPPORTED_COMMANDS = {'let', 'getopts', 'select', 'coproc', 'eval', 'source', '.'}
+DECLARE_COMMANDS = {'local', 'declare', 'typeset', 'readonly', 'export'}
+OPERATORS = (';;&', ';;', ';&', '&&', '||', '|&', ';', '&', '|', '(', ')')
+REDIRECTIONS = ('&>>', '&>', '<<<', '<<-', '<<', '>>', '>&', '<&', '<>', '>|', '<', '>')
+# 算術の中の代入（== は除く）と、++・-- の付いた名前。
+ARITH_ASSIGNMENT = re.compile(r'(?<![\w$])(' + NAME + r')\s*(?:\[[^\]]*\])?\s*(?:<<=|>>=|[-+*/%&|^]=|(?<![=!<>])=(?!=))')
+ARITH_INCREMENT = re.compile(r'(?:\+\+|--)\s*(' + NAME + r')|(?<![\w$])(' + NAME + r')\s*(?:\+\+|--)')
+PARAM_ASSIGNMENT = re.compile(r'(' + NAME + r'):?=')
+
+# 一覧に入れてはいけない名前（利用者の環境から podman・compose に渡る名前）。
+PARENT_NAMES = frozenset({'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'TMPDIR', 'LANG', 'LANGUAGE', 'TZ',
+                          'IFS', 'CDPATH', 'PWD', 'OLDPWD', 'SHELLOPTS', 'BASHOPTS'})
+PARENT_PREFIXES = ('LC_', 'XDG_', 'CONTAINER_', 'CONTAINERS_', 'DOCKER_', 'PODMAN_', 'COMPOSE_')
+PARENT_SUFFIXES = ('_proxy', '_PROXY')
+
+
+def is_parent_name(name):
+    return name in PARENT_NAMES or name.startswith(PARENT_PREFIXES) or name.endswith(PARENT_SUFFIXES)
+
+
+class _Word:
+    """単純コマンドの 1 語。clean は引用符の中身を消した字面（引用符だけの語は空文字）、raw は元の字面。"""
+
+    def __init__(self, clean, raw, pos):
+        self.clean, self.raw, self.pos = clean, raw, pos
+
+    def dynamic(self):
+        return self.raw.startswith(('$', '"$'))
+
+
+class _Parser:
+    """bash の字句を、単純コマンドの語の列に分ける小さな読み取り。
+
+    行をまたいで引用符・コメント・ヒアドキュメントの状態を追う。`$(…)`・`<(…)`・`` `…` `` の中は再帰して読み、
+    算術（`((…))`・`$((…))`）とパラメータ展開（`${NAME:=…}`）の代入と、リダイレクトの代入（`{NAME}>`）は
+    extra に入れる。ヒアドキュメントの本文と引用符の中の文字（`"…"` の中の `$(…)` などは除く）は読まない。
+    """
+
+    def __init__(self, text):
+        self.s = text
+        self.i = 0
+        self.heredocs = []
+        self.commands = []
+        self.extra = set()
+
+    # --- 字句 -------------------------------------------------------------
+
+    def skip_heredocs(self):
+        s = self.s
+        for delimiter, strip_tabs in self.heredocs:
+            while self.i < len(s):
+                end = s.find('\n', self.i)
+                end = len(s) if end < 0 else end
+                line = s[self.i:end]
+                self.i = end + 1
+                if (line.lstrip('\t') if strip_tabs else line) == delimiter:
+                    break
+        self.heredocs = []
+
+    def next_token(self):
+        """('word', _Word)・('op', 演算子)・None（終わり）を返す。リダイレクトは読み捨てる。"""
+        s = self.s
+        while True:
+            if self.i >= len(s):
+                return None
+            c = s[self.i]
+            if c in ' \t':
+                self.i += 1
+            elif s.startswith('\\\n', self.i):
+                self.i += 2
+            elif c == '#':
+                end = s.find('\n', self.i)
+                self.i = len(s) if end < 0 else end
+            elif c == '\n':
+                self.i += 1
+                self.skip_heredocs()
+                return ('op', '\n')
+            elif s.startswith(('<(', '>('), self.i):
+                return ('word', self.read_word())
+            elif s.startswith('((', self.i):
+                self.i += 2
+                self.arith()
+                return ('op', 'arith')
+            else:
+                op = next((r for r in REDIRECTIONS if s.startswith(r, self.i)), None)
+                if op:
+                    self.i += len(op)
+                    while self.i < len(s) and s[self.i] in ' \t':
+                        self.i += 1
+                    target = self.read_word()
+                    if op in ('<<', '<<-'):
+                        delimiter = re.sub(r'[\'"\\]', '', target.raw)
+                        self.heredocs.append((delimiter, op == '<<-'))
+                    continue
+                op = next((o for o in OPERATORS if s.startswith(o, self.i)), None)
+                if op:
+                    self.i += len(op)
+                    return ('op', op)
+                word = self.read_word()
+                if self.i < len(s) and s[self.i] in '<>':
+                    named = re.fullmatch(r'\{(' + NAME + r')\}', word.clean)
+                    if named:
+                        self.extra.add(named.group(1))
+                        continue
+                    if word.clean.isdigit():
+                        continue
+                return ('word', word)
+
+    def read_word(self):
+        s = self.s
+        start = self.i
+        clean = []
+        if s.startswith(('<(', '>('), self.i):
+            self.i += 2
+            self.parse_list(until_close=True)
+            clean.append('<()')
+        while self.i < len(s):
+            c = s[self.i]
+            if s.startswith('\\\n', self.i):
+                self.i += 2
+            elif c == '\\':
+                clean.append(s[self.i + 1:self.i + 2])
+                self.i += 2
+            elif c == "'":
+                self.single_quote()
+            elif s.startswith("$'", self.i):
+                self.ansi_quote()
+            elif c == '"':
+                self.double_quote()
+            elif c in '$`':
+                read = self.dollar(in_dquote=False)
+                if read is None:
+                    read = c
+                    self.i += 1
+                clean.append(read)
+            elif c == '(' and ''.join(clean).endswith('=') and ASSIGNMENT_WORD.fullmatch(''.join(clean)):
+                # 配列の代入（NAME=(…)・NAME+=(…)）。中の語は数えない（$(…) などは読む）。
+                self.i += 1
+                while (tok := self.next_token()) is not None and tok != ('op', ')'):
+                    pass
+                clean.append('()')
+            elif c in ' \t\n;&|()<>':
+                break
+            else:
+                clean.append(c)
+                self.i += 1
+        return _Word(''.join(clean), s[start:self.i], start)
+
+    def single_quote(self):
+        end = self.s.find("'", self.i + 1)
+        self.i = len(self.s) if end < 0 else end + 1
+
+    def ansi_quote(self):
+        s = self.s
+        self.i += 2
+        while self.i < len(s) and s[self.i] != "'":
+            self.i += 2 if s[self.i] == '\\' else 1
+        self.i += 1
+
+    def double_quote(self):
+        s = self.s
+        self.i += 1
+        while self.i < len(s):
+            c = s[self.i]
+            if c == '\\':
+                self.i += 2
+            elif c == '"':
+                self.i += 1
+                return
+            elif c in '$`':
+                if not self.dollar(in_dquote=True):
+                    self.i += 1
+            else:
+                self.i += 1
+
+    def dollar(self, in_dquote):
+        """self.i の `$…` か `` ` `` を読み、読んだら clean に入れる字面を返す（ただの $ なら None で、進めない）。"""
+        s = self.s
+        if s.startswith('$((', self.i):
+            self.i += 3
+            self.arith()
+            return '$(())'
+        if s.startswith('$(', self.i):
+            self.i += 2
+            self.parse_list(until_close=True)
+            return '$()'
+        if s.startswith('${', self.i):
+            self.i += 2
+            self.param(in_dquote)
+            return '${}'
+        if s[self.i] == '`':
+            start = self.i + 1
+            self.i = start
+            while self.i < len(s) and s[self.i] != '`':
+                self.i += 2 if s[self.i] == '\\' else 1
+            inner = _Parser(s[start:self.i])
+            inner.parse_list()
+            for pos, words in inner.commands:
+                for word in words:
+                    word.pos += start
+                self.commands.append((pos + start, words))
+            self.extra |= inner.extra
+            self.i += 1
+            return '``'
+        return None
+
+    def param(self, in_dquote):
+        s = self.s
+        start = self.i
+        while self.i < len(s):
+            c = s[self.i]
+            if c == '\\':
+                self.i += 2
+            elif c == '}':
+                break
+            elif c == '"':
+                self.double_quote()
+            elif s.startswith("$'", self.i):
+                self.ansi_quote()
+            elif c == "'" and not in_dquote:
+                self.single_quote()
+            elif c in '$`':
+                if not self.dollar(in_dquote):
+                    self.i += 1
+            else:
+                self.i += 1
+        match = PARAM_ASSIGNMENT.match(s, start)
+        if match and match.start() == start:
+            self.extra.add(match.group(1))
+        self.i += 1
+
+    def arith(self):
+        s = self.s
+        start = self.i
+        depth = 0
+        while self.i < len(s):
+            if s.startswith('${', self.i):
+                self.i += 2
+                self.param(in_dquote=True)
+                continue
+            c = s[self.i]
+            if c == '(':
+                depth += 1
+            elif c == ')':
+                if depth == 0 and s.startswith('))', self.i):
+                    break
+                depth -= 1
+            self.i += 1
+        body = s[start:self.i]
+        self.i += 2
+        self.extra.update(m.group(1) for m in ARITH_ASSIGNMENT.finditer(body))
+        self.extra.update(m.group(1) or m.group(2) for m in ARITH_INCREMENT.finditer(body))
+
+    # --- 単純コマンド -----------------------------------------------------
+
+    def parse_list(self, until_close=False):
+        words = []
+        depth = 0
+        cases = []  # case ごとに 'pattern' か 'body'
+
+        def flush():
+            if words:
+                self.commands.append((words[0].pos, list(words)))
+                words.clear()
+
+        while (tok := self.next_token()) is not None:
+            kind, value = tok
+            if cases and cases[-1] == 'pattern':
+                # case の腕のパターン（`)` まで）は読み捨てる。
+                if kind == 'word' and value.raw == 'esac':
+                    cases.pop()
+                elif tok == ('op', ')'):
+                    cases[-1] = 'body'
+                continue
+            if kind == 'word':
+                if not words and value.raw in RESERVED_AT_START:
+                    continue
+                if not words and value.raw == 'esac' and cases:
+                    cases.pop()
+                    continue
+                if len(words) == 2 and words[0].raw == 'case' and value.raw == 'in':
+                    words.clear()
+                    cases.append('pattern')
+                    continue
+                if len(words) == 2 and words[0].raw == 'for' and value.raw == 'do':
+                    flush()
+                    continue
+                words.append(value)
+            elif value in (';;', ';&', ';;&'):
+                flush()
+                if cases:
+                    cases[-1] = 'pattern'
+            elif value == '(':
+                flush()
+                depth += 1
+            elif value == ')':
+                flush()
+                if depth:
+                    depth -= 1
+                elif until_close:
+                    return
+            else:
+                flush()
+        flush()
+
+
+def _analyze(text):
+    """本文を読み、(代入される名前, export する名前, 動的な代入先の行, 扱わない形の行) を返す。"""
+    parser = _Parser(text)
+    parser.parse_list()
+    assigned = set(parser.extra)
+    exported = set()
+    dynamic, unsupported = [], []
+    line_starts = [0] + [m.end() for m in re.finditer('\n', text)]
+    lines = text.split('\n')
+
+    def line_of(pos):
+        return lines[bisect.bisect_right(line_starts, pos) - 1].strip()
+
+    for pos, words in sorted(parser.commands, key=lambda item: item[0]):
+        targets = []
+        i = 0
+        while i < len(words) and ASSIGNMENT_WORD.match(words[i].clean):
+            i += 1
+        if i == len(words):
+            assigned.update(ASSIGNMENT_WORD.match(w.clean).group(1) for w in words)
+            continue
+        # 後ろにコマンドの語がある代入は、コマンドの前の代入（子に渡す値）なので数えない。
+        words = words[i:]
+        while words and words[0].raw in ('builtin', 'command', 'exec'):
+            wrapper, words = words[0].raw, words[1:]
+            while words and words[0].raw.startswith('-'):
+                if wrapper == 'command' and words[0].raw in ('-v', '-V'):
+                    words = []
+                    break
+                words = words[2:] if wrapper == 'exec' and words[0].raw == '-a' else words[1:]
+        if not words:
+            continue
+        name, args = words[0].raw, words[1:]
+        if name in UNSUPPORTED_COMMANDS or (name == 'wait' and any(
+                a.raw.startswith('-') and 'p' in a.raw for a in args)):
+            unsupported.append(line_of(pos))
+            continue
+        if name in DECLARE_COMMANDS:
+            into = exported if name == 'export' else assigned
+            skip = False
+            options = True
+            for arg in args:
+                if options and arg.raw.startswith(('-', '+')) and len(arg.raw) > 1:
+                    if arg.raw == '--':
+                        options = False
+                    elif arg.raw.startswith('-'):
+                        letters = arg.raw[1:]
+                        skip |= any(ch in letters for ch in 'fFp') or (name == 'export' and 'n' in letters)
+                        if 'x' in letters:
+                            into = exported
+                    continue
+                options = False
+                targets.append(arg)
+            if skip:
+                continue
+            for arg in targets:
+                if arg.dynamic():
+                    dynamic.append(line_of(pos))
+                else:
+                    match = DECLARED_WORD.match(arg.clean)
+                    if match:
+                        into.add(match.group(1))
+            continue
+        if name == 'read':
+            targets = _option_targets(args, valued='adinNptu', target_option='a')
+            if not targets:
+                assigned.add('REPLY')
+        elif name in ('mapfile', 'readarray'):
+            rest = _option_targets(args, valued='dnOsuCc', target_option=None)
+            targets = rest[:1]
+            if not targets:
+                assigned.add('MAPFILE')
+        elif name == 'printf' and len(args) >= 2 and args[0].raw == '-v':
+            targets = [args[1]]
+        elif name == 'for' and args:
+            targets = [args[0]]
+        for arg in targets:
+            if arg.dynamic():
+                dynamic.append(line_of(pos))
+            elif re.fullmatch(NAME, arg.clean):
+                assigned.add(arg.clean)
+    return assigned, exported, dynamic, unsupported
+
+
+def _option_targets(args, valued, target_option):
+    """選択肢（値を取る文字は valued）を飛ばした残りの語と、target_option の値の語を返す。"""
+    targets = []
+    i = 0
+    while i < len(args):
+        raw = args[i].raw
+        if raw == '--':
+            i += 1
+            break
+        if not raw.startswith('-') or raw == '-':
+            break
+        for j, ch in enumerate(raw[1:], start=1):
+            if ch in valued:
+                if j + 1 < len(raw):
+                    value = _Word(raw[j + 1:], raw[j + 1:], args[i].pos)
+                else:
+                    i += 1
+                    value = args[i] if i < len(args) else None
+                if ch == target_option and value is not None:
+                    targets.append(value)
+                break
+        i += 1
+    return targets + list(args[i:])
+
+
+def assigned_names(text):
+    return _analyze(text)[0]
+
+
+def exported_names(text):
+    return _analyze(text)[1]
+
+
+def dynamic_targets(text):
+    return _analyze(text)[2]
+
+
+def unsupported_forms(text):
+    return _analyze(text)[3]
+
+
+def internal_names_list(text):
+    """c3c の一覧の文（1 行目がちょうど `export -n \\`）の名前を、書かれた順に返す。"""
+    lines = text.split('\n')
+    starts = [i for i, line in enumerate(lines) if line.strip() == 'export -n \\']
+    if len(starts) != 1:
+        raise ValueError(f'`export -n \\` で始まる一覧の文が {len(starts)} 個あります（1 つのはず）')
+    names = []
+    i = starts[0] + 1
+    while i < len(lines):
+        line = lines[i].rstrip()
+        continued = line.endswith('\\')
+        names.extend(line.rstrip('\\').split())
+        if not continued:
+            break
+        i += 1
+    return names
+
+
+class ShellNameExtractionTests(unittest.TestCase):
+    def test_assigned_names(self):
+        cases = [
+            ('FOO=1', {'FOO'}),
+            ('FOO=', {'FOO'}),
+            ('FOO=1 BAR=2', {'FOO', 'BAR'}),
+            ('LC_ALL=C sort file', set()),
+            ('IFS= read -r x', {'x'}),
+            ('CONTEXT="$x" C3C_DIR="$y" \\\n  podman compose up', set()),
+            ("x=$(CDPATH='' cd -P -- \"$d\" && pwd -P)", {'x'}),
+            ('y="$(z=1; echo "$z")"', {'y', 'z'}),
+            ('local a b=1 c', {'a', 'b', 'c'}),
+            ('local -a arr', {'arr'}),
+            ('local -a p=() q=()', {'p', 'q'}),
+            ('readonly R=1', {'R'}),
+            ('declare -g G', {'G'}),
+            ("IFS='|' read -r id v rest <<<\"$s\"", {'id', 'v', 'rest'}),
+            ("read -r -d '' item", {'item'}),
+            ('for f in a b; do :; done', {'f'}),
+            ('for g; do :; done', {'g'}),
+            ('for h do :; done', {'h'}),
+            ("printf -v q '%q' \"$s\"", {'q'}),
+            ('mapfile -t lines < f', {'lines'}),
+            ('exec {fd}> "$f"', {'fd'}),
+            ('exec {fd2}<"$f"', {'fd2'}),
+            ('if t; then A=1; fi', {'A'}),
+            ('[[ -n x ]] && B=1', {'B'}),
+            ('arr+=(x)', {'arr'}),
+            ('m[k]=v', {'m'}),
+            ('case $a in\n  -b) C=1 ;;\n  -c) D=1; E=2 ;;\nesac', {'C', 'D', 'E'}),
+            ("cat <<'EOF'\nZZ=1\nEOF", set()),
+            ('cat <<-EOF\n\tZY=1\n\tEOF', set()),
+            ("python3 -c '\nobj=1\n'", set()),
+            ('# Y=1', set()),
+            ('echo "W=1"', set()),
+            ('echo X=1', set()),
+            ('v=${w#*=}', {'v'}),
+            ("nl=$'\\n'", {'nl'}),
+            ('(( ++hops <= 40 ))', {'hops'}),
+            ('(( z += 2 ))', {'z'}),
+            ('x=$(( y + 1 ))', {'x'}),
+            ('(( a == b ))', set()),
+            ('echo $(( k = 3 ))', {'k'}),
+            ('echo "${v:=1}"', {'v'}),
+            (': ${w=2}', {'w'}),
+            ('echo "${u:-3}"', set()),
+            ('echo "${t#*=}"', set()),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(assigned_names(text), expected)
+
+    def test_exported_names(self):
+        self.assertEqual(exported_names('export A B=1'), {'A', 'B'})
+        self.assertEqual(exported_names('export -n C'), set())
+
+    def test_dynamic_targets(self):
+        line = 'printf -v "$p" \'%s\' "$v"'
+        self.assertEqual(dynamic_targets(line), [line])
+        self.assertEqual(dynamic_targets('FOO=1'), [])
+
+    def test_unsupported_forms(self):
+        for line in ('let n=1', 'getopts ab opt', 'eval "$x"', 'source f', '. f', 'wait -p pid'):
+            with self.subTest(line=line):
+                self.assertEqual(unsupported_forms(line), [line])
+        for line in ('echo let', '# eval x', "jq 'select(.a)'"):
+            with self.subTest(line=line):
+                self.assertEqual(unsupported_forms(line), [])
+
+    def test_internal_names_list(self):
+        self.assertEqual(internal_names_list('export -n \\\n  A B \\\n  C\n'), ['A', 'B', 'C'])
+        with self.assertRaises(ValueError):
+            internal_names_list('FOO=1\n')
+        with self.assertRaises(ValueError):
+            internal_names_list('export -n \\\n  A\nexport -n \\\n  B\n')
+
+    def test_is_parent_name(self):
+        for name in ('LC_ALL', 'http_proxy', 'XDG_RUNTIME_DIR', 'COMPOSE_FILE'):
+            with self.subTest(name=name):
+                self.assertTrue(is_parent_name(name))
+        for name in ('name', 'BUILD'):
+            with self.subTest(name=name):
+                self.assertFalse(is_parent_name(name))
+
+
+if __name__ == '__main__':
+    unittest.main()

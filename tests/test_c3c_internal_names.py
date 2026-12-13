@@ -90,8 +90,9 @@ class _Parser:
     """bash の字句を、単純コマンドの語の列に分ける小さな読み取り。
 
     行をまたいで引用符・コメント・ヒアドキュメントの状態を追う。`$(…)`・`<(…)`・`` `…` `` の中は再帰して読み、
-    算術（`((…))`・`$((…))`）とパラメータ展開（`${NAME:=…}`）の代入と、リダイレクトの代入（`{NAME}>`）は
-    extra に入れる。ヒアドキュメントの本文と引用符の中の文字（`"…"` の中の `$(…)` などは除く）は読まない。
+    算術（`((…))`・`$((…))`・`$[…]`）とパラメータ展開（`${NAME:=…}`）の代入と、リダイレクトの代入（`{NAME}>`）は
+    extra に入れる。引用符の中の文字（`"…"` の中の `$(…)` などは除く）は読まない。ヒアドキュメントの本文は、
+    区切りを引用していなければ `"…"` の中と同じく `$…` と `` `…` `` を読み、引用していれば読まない。
     """
 
     def __init__(self, text):
@@ -106,15 +107,45 @@ class _Parser:
 
     def skip_heredocs(self):
         s = self.s
-        for delimiter, strip_tabs in self.heredocs:
+        for delimiter, strip_tabs, quoted in self.heredocs:
+            body_start = body_end = self.i
+            joined = None  # 区切りを引用していない本文で、行末の \ でつないだ途中の行
             while self.i < len(s):
                 end = s.find('\n', self.i)
                 end = len(s) if end < 0 else end
                 line = s[self.i:end]
+                if strip_tabs:
+                    line = line.lstrip('\t')
+                if joined is None:
+                    body_end = self.i
+                    joined = ''
                 self.i = end + 1
-                if (line.lstrip('\t') if strip_tabs else line) == delimiter:
+                joined += line
+                trailing = len(line) - len(line.rstrip('\\'))
+                if not quoted and trailing % 2 == 1:
+                    # bash は行末の \<改行> を消して次の行とつないでから、区切りと比べる。
+                    joined = joined[:-1]
+                    continue
+                if joined == delimiter:
                     break
+                joined = None
+                body_end = min(self.i, len(s))
+            if not quoted:
+                # 区切りを引用していない本文は展開される。組み込みや関数に渡すと、本文の ${NAME:=…}・$((…))・
+                # ${ コマンド; } の代入が今のシェルに残るので、コマンドを区別せずに読む。
+                inner = _Parser(s[body_start:body_end])
+                inner.expansions()
+                self.merge(inner, body_start)
         self.heredocs = []
+
+    def merge(self, inner, offset):
+        """s[offset:] を読んだ別の _Parser の結果を、位置をずらして足す。"""
+        for pos, words in inner.commands:
+            for word in words:
+                word.pos += offset
+            self.commands.append((pos + offset, words))
+        self.extra |= inner.extra
+        self.funsubs += [pos + offset for pos in inner.funsubs]
 
     def next_token(self):
         """('word', _Word)・('op', 演算子)・None（終わり）を返す。リダイレクトは読み捨てる。"""
@@ -144,12 +175,16 @@ class _Parser:
                 op = next((r for r in REDIRECTIONS if s.startswith(r, self.i)), None)
                 if op:
                     self.i += len(op)
-                    while self.i < len(s) and s[self.i] in ' \t':
-                        self.i += 1
+                    # bash は \<改行> を消してから読むので、演算子と対象の間の空白・タブ・継続を飛ばす
+                    # （`cat << \<改行>  EOF` の区切りは EOF）。
+                    while self.i < len(s) and (s[self.i] in ' \t' or s.startswith('\\\n', self.i)):
+                        self.i += 2 if s[self.i] == '\\' else 1
                     target = self.read_word()
                     if op in ('<<', '<<-'):
-                        delimiter = re.sub(r'[\'"\\]', '', target.raw.replace('\\\n', ''))
-                        self.heredocs.append((delimiter, op == '<<-'))
+                        raw = target.raw.replace('\\\n', '')
+                        delimiter = re.sub(r'[\'"\\]', '', raw)
+                        # 区切りのどこかを引用（'…'・"…"・\）すると、本文は展開されない。
+                        self.heredocs.append((delimiter, op == '<<-', any(ch in raw for ch in '\'"\\')))
                     continue
                 op = next((o for o in OPERATORS if s.startswith(o, self.i)), None)
                 if op:
@@ -238,13 +273,18 @@ class _Parser:
         self.i += 1
 
     def double_quote(self):
-        s = self.s
         self.i += 1
+        self.expansions(close='"')
+
+    def expansions(self, close=None):
+        """"…" の中や、区切りを引用していないヒアドキュメントの本文を、close の字（None なら終わり）まで読む。
+        \\ は次の字を消し、$…・`…` だけを読む。"""
+        s = self.s
         while self.i < len(s):
             c = s[self.i]
             if c == '\\':
                 self.i += 2
-            elif c == '"':
+            elif c == close:
                 self.i += 1
                 return
             elif c in '$`':
@@ -260,6 +300,11 @@ class _Parser:
             self.i += 3
             self.arith()
             return '$(())'
+        if s.startswith('$[', self.i):
+            # 古い算術の書き方（$[X=1]）。$((…)) と同じく中の代入が今のシェルに残る。
+            self.i += 2
+            self.arith(close=']')
+            return '$[]'
         if s.startswith('$(', self.i):
             self.i += 2
             self.parse_list(until_close=True)
@@ -275,12 +320,7 @@ class _Parser:
                 self.i += 2 if s[self.i] == '\\' else 1
             inner = _Parser(s[start:self.i])
             inner.parse_list()
-            for pos, words in inner.commands:
-                for word in words:
-                    word.pos += start
-                self.commands.append((pos + start, words))
-            self.extra |= inner.extra
-            self.funsubs += [pos + start for pos in inner.funsubs]
+            self.merge(inner, start)
             self.i += 1
             return '``'
         return None
@@ -313,25 +353,27 @@ class _Parser:
             self.extra.add(match.group(1))
         self.i += 1
 
-    def arith(self):
+    def arith(self, close='))'):
+        """算術の本文を close（`))`、$[…] なら `]`）まで読む。"""
         s = self.s
         start = self.i
         depth = 0
+        opening = '(' if close == '))' else '['
         while self.i < len(s):
             if s.startswith('${', self.i):
                 self.i += 2
                 self.param(in_dquote=True)
                 continue
             c = s[self.i]
-            if c == '(':
+            if c == opening:
                 depth += 1
-            elif c == ')':
-                if depth == 0 and s.startswith('))', self.i):
+            elif c == close[0]:
+                if depth == 0 and s.startswith(close, self.i):
                     break
                 depth -= 1
             self.i += 1
         body = s[start:self.i].replace('\\\n', '')  # bash は行の継続を消してから読む（`(( X \<改行>= 1 ))`）。
-        self.i += 2
+        self.i += len(close)
         self.extra.update(m.group(1) for m in ARITH_ASSIGNMENT.finditer(body))
         self.extra.update(m.group(1) or m.group(2) for m in ARITH_INCREMENT.finditer(body))
 
@@ -658,6 +700,45 @@ class ShellNameExtractionTests(unittest.TestCase):
             ('(( ++ \\\nA4 ))', {'A4'}),
             ('cat << \\\nEOF\nH=1\nEOF\nE1=after', {'E1'}),
             ('cat <<"EO \\\nF"\nH=1\nEO F\nE2=after', {'E2'}),
+            # 区切りの前の継続の後を字下げした形。bash は \<改行> と空白・タブを飛ばして EOF を区切りに読む
+            # （確認限定巡 2 の I1 の残り 1）。
+            ('cat << \\\n  EOF\nH=1\nEOF\nE3=after', {'E3'}),
+            ('cat << \\\n\tEOF\nH=1\nEOF\nE4=after', {'E4'}),
+            ('cat <<- \\\n\tEOF\nH=1\n\tEOF\nE5=after', {'E5'}),
+            ('cat << \\\n \\\n EOF\nH=1\nEOF\nE6=after', {'E6'}),
+            # 引用していない区切りの本文は "…" の中と同じく展開され、組み込みや関数に渡すと今のシェルに代入が残る
+            # （確認限定巡 2 の I1 の残り 2）。取り出しはコマンドを区別せず、引用していない区切りの本文の $… を読む。
+            # 区切りのどこかを引用した本文（'EOF'・\EOF・E"O"F）と、\$ は展開されない。
+            (': <<EOF\n${B1:=v}\nEOF', {'B1'}),
+            (': <<EOF\n$((B2=1))\nEOF', {'B2'}),
+            ('f <<EOF\na ${B3=v} b\nEOF', {'B3'}),
+            (': <<EOF\nit\'s "${B4:=v}"\nEOF', {'B4'}),
+            (': << \\\nEOF\n${B5:=v}\nEOF', {'B5'}),
+            (': <<-EOF\n\t${B6:=v}\n\tEOF', {'B6'}),
+            (': <<A <<\'B\'\n${B7:=a}\nA\n${Q1:=b}\nB', {'B7'}),
+            # B8 は $(…) の中なので bash には残らないが、$(…) の中の代入は多めに数える（y="$(z=1; …)" と同じ）。
+            ('v=$(: <<EOF\n${B8:=a}\nEOF\n)', {'v', 'B8'}),
+            (": <<'EOF'\n${Q2:=v}\nEOF", set()),
+            (': <<\\EOF\n${Q3:=v}\nEOF', set()),
+            (': <<E"O"F\n${Q4:=v}\nEOF', set()),
+            (': <<EOF\n\\${Q5:=v} \\$((Q6=1))\nEOF', set()),
+            # 区切りを引用していない本文では、行末の \ が次の行とつながってから区切りと比べられる（`foo \` の次の EOF は
+            # 区切りでない。\ だけの行の次の EOF はつないでも EOF なので区切り）。引用した区切りと、\ の字そのもの（\\）は
+            # つながない（確認限定巡 2 の後に見つけた形。2026-12-13 jj1xgo が今回一緒に直すと決めた）。
+            (': <<EOF\nfoo \\\nEOF\nC9=1\nEOF\nC10=after', {'C10'}),
+            (': <<EOF\n\\\nEOF\nC11=1', {'C11'}),
+            (": <<'EOF'\nfoo \\\nEOF\nC12=1", {'C12'}),
+            (': <<EOF\nfoo \\\\\nEOF\nC13=1', {'C13'}),
+            (': <<-EOF\n\tfoo \\\n\tEOF\nC14=1\n\tEOF\nC15=after', {'C15'}),
+            (': <<EOF\na \\\nb \\\nEOF\nC16=1\nEOF\nC17=after', {'C17'}),
+            # 古い算術の書き方 $[…] も、中の代入が今のシェルに残る（確認限定巡 2 の後に見つけた形。2026-12-13 jj1xgo が
+            # 今回一緒に直すと決めた）。
+            ('echo $[D1=1]', {'D1'}),
+            ('x=$[ D2 += 2 ]', {'x', 'D2'}),
+            ('echo "$[D3++]"', {'D3'}),
+            ('echo $[ a1[D4=0] ]', {'D4'}),
+            (': <<EOF\n$[D5=1]\nEOF', {'D5'}),
+            ('echo $[ a == b ]', set()),
             ('# c \\\nC1=1', {'C1'}),
         ]
         for text, expected in cases:
@@ -704,6 +785,15 @@ class ShellNameExtractionTests(unittest.TestCase):
                      'x=$(( ${| F9=1; REPLY=1; } ))'):
             with self.subTest(text=text):
                 self.assertIn(text.split('\n')[0].strip(), unsupported_forms(text))
+        # 引用していない区切りの本文の ${ コマンド; }・${| コマンド; } も、組み込みや関数に渡すと今のシェルで走る
+        # （確認限定巡 2 の I1 の残り 2）。区切りを引用した本文は展開されないので挙げない。
+        for text, line in ((': <<EOF\n${ F10=1; }\nEOF', '${ F10=1; }'),
+                           ('while read -r l; do :; done <<EOF\nx ${| F11=1; }\nEOF', 'x ${| F11=1; }')):
+            with self.subTest(text=text):
+                self.assertIn(line, unsupported_forms(text))
+        for text in (": <<'EOF'\n${ F12=1; }\nEOF", ': <<EOF\n\\${ F13=1; }\nEOF'):
+            with self.subTest(text=text):
+                self.assertEqual(unsupported_forms(text), [])
         # \ の字そのもの（\ が 2 つ）の後ろの改行は継続でなく、前が空白の継続は語の間なので、どちらも挙げない。
         for text in ('echo a\\\\\nX7=1', 'echo \\\n  b'):
             with self.subTest(text=text):
@@ -783,7 +873,8 @@ class C3cInternalNamesTests(unittest.TestCase):
     def test_no_unsupported_forms(self):
         # let・getopts・select・coproc・eval・source・.・wait -p と、コマンド名・printf の最初の引数・read や mapfile の
         # 選択肢の位置が展開（"$cmd"・"$o" など）の形と、語の中の行の継続（`pr\<改行>intf` のように \ の前が空白でない
-        # もの。コメントや単一引用の中でも挙げる）は、取り出しが代入先を読まない。c3c に足したら、
+        # もの。コメントや単一引用の中でも挙げる）と、bash 5.3 の ${ コマンド; }・${| コマンド; }（区切りを引用していない
+        # ヒアドキュメントの本文の中も）は、取り出しが代入先を読まない。c3c に足したら、
         # 取り出しを広げるか、一覧に手で足すかを人が決める。
         self.assertEqual(unsupported_forms(self.text), [])
 

@@ -6,7 +6,7 @@
 {
 set -euo pipefail
 # 親から allexport（SHELLOPTS）を受け継ぐと、関数の local を含む内部の変数が子に
-# export されるので、最初の代入より前に切る（#291）。親が同名の変数に付けた export は残る（#292）。
+# export されるので、最初の代入より前に切る（#291）。親が同名の変数に付けた export は、下の一覧の文で外す（#292）。
 # 子に渡す値は export かコマンドの前の代入で明示する。
 # 受け継いだ設定に応じて bash が起動時に作る変数（bash 5.3.15 で set -o の posix の POSIXLY_CORRECT、history の
 # HISTSIZE・HISTFILESIZE、ignoreeof の IGNOREEOF、BASHOPTS の compat31〜compat44 の BASH_COMPAT）も、ここより前に
@@ -18,6 +18,43 @@ fi
 set +a
 # 普段の起動と同じく、子の bash に c3c の errexit:nounset:pipefail を渡さない。
 export -n SHELLOPTS
+# 親が c3c の内部の変数と同じ名前（例: name・BUILD）を export していると、bash はその export を残し、関数の
+# local も受け継ぐので、c3c が入れた値が子に出る（#292）。最初の代入より前に、内部の変数の名前の export を外す。
+# 一覧は「c3c が代入していて export していない名前」全部（上がグローバル〈大文字始まり〉、下がそれ以外。それぞれ
+# ABC 順）。変数を足したらここにも足す（tests/test_c3c_internal_names.py が一致を確かめ、足りない名前を挙げて落ちる）。
+# 子に渡す値は export かコマンドの前の代入で明示する。
+export -n \
+  AGENTS_DIR_SPELLED ASSET_HASH ASSET_HASH_TARGETS ASSET_ORIGIN ASSET_PATH BASE_IMAGE BUILD BYPASS BYPASS_SET \
+  CC_LEDGER_FILE CC_LEGACY_STATE_DIR CC_STATE_DIR CC_STATE_NOTICE CHECK CHECK_HAS_ERROR CHECK_HAS_WARN \
+  CHECK_MODE CLAUDE_CONFIG_BASE_HOST CLAUDE_CONFIG_BASE_REAL CLAUDE_CONFIG_HOST_BASE CLAUDE_CONFIG_RO_DIRS \
+  CLAUDE_CONFIG_RO_FILES CLAUDE_MANAGED_SETTINGS_LABEL CLAUDE_MANAGED_SETTINGS_VERSION \
+  CLAUDE_PERMISSION_MODE_LABEL CLAUDE_PERMISSION_MODE_VERSION CLAUDE_PROJECT_APPROVAL_DIR \
+  CLAUDE_PROJECT_APPROVAL_RECORD CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL CLAUDE_PROJECT_AUDIT_PROTOCOL_VERSION \
+  CLAUDE_PROJECT_COUNT CLAUDE_PROJECT_DISPLAY CLAUDE_PROJECT_GATE CLAUDE_PROJECT_HASH \
+  CLAUDE_PROJECT_PREFLIGHT_TMP CLEAN CLEAN_MISSING CODEX_DIR_SPELLED COMPOSE_OVERRIDE_ARGS ENV_FILE \
+  ENV_FILE_ALLOWED_KEYS IMAGE_LAYOUT_LABEL IMAGE_LAYOUT_VERSION IMAGE_MAX_AGE_DAYS IMAGE_NAME IMAGE_PRESENT \
+  LAUNCH_IDENTITY_CREATING LAUNCH_IDENTITY_DIR MAIN_RUN_CONTAINER_NAME MCP_APPROVAL_RECORD MCP_APPROVAL_STORE \
+  MCP_CURRENT_HASH MCP_STATE MCP_STDIO_JSON POSITIONAL_ARGS PROJECT_CONFIG_SNAPSHOT_AT_LOAD PROJECT_CONF_DIR \
+  PROJECT_CONF_LEGACY_NAME PROJECT_CONF_NEW_NAME PROJECT_NAME REMOVED_CODEX_HOST_PLUGINS_MESSAGE RUN_DIR \
+  RUN_IMAGE_PIN_ARGS RW_MOUNT_SOURCE_KEYS WORKING_DIR \
+  _chp_line _hm_forms _hm_mids _hm_source _hm_spelled _hm_target _lef_file _lef_ignored _lef_key _lef_line \
+  _legacy_vars_found _lek_new _lek_old _lek_pair _lek_rc _li_reason _li_sources _lv a age agents_path alias \
+  approval_store arg argc args auth_json_perm b bad base boundary_keys_found build_epoch c candidate candidates \
+  cfg cfg_real chain codex_cachebust codex_dir_logical codex_dir_perm codex_dir_real codex_homes codex_real_msg \
+  codex_value combined comp config_rc content_hash create created credentials credentials_mids cur current_hash \
+  current_ref d dir dir_forms dir_ids dir_mids exists_rc expected export_dir_perm extra f fail fail_names \
+  fallback fetch_rc file files fixed form forms_rc found fp fp_desc fp_json from_ledger from_ledger_flags \
+  gh_meta grep_rc grep_status hash home home_target hops host_codex_home host_home i id identity_rc \
+  identity_store image_args image_check_tmp image_desc image_exists_rc image_json image_rc img_desc info \
+  info_prefix inner input item key kind label launcher_path layout ledger_fd ledger_tmp leftover leftover_bytes \
+  legacy_path line link links mcp_config mcp_confirm mid mine n name new new_path next nf_key node_value \
+  normalized now old origin_text other other_real out outer override own p pair part pass path phase pin_file \
+  preference_store project project_confirm project_count project_err project_hash project_out project_rc \
+  protected protected_mids q_new q_old rand rc real real_home real_relative recorded recorded_base_image \
+  recorded_hash recorded_ref ref relative removed_setting_rc repo resolve_rc resolved rest ro_source ro_spelled \
+  ro_target run_rc rw_source rw_spelled rw_target secret_file secret_file_perm secrets_dir_perm sibling snapshot \
+  source source_path spelled stamp stdio_json summary_lines support tail target targets tmp unresolved usage v \
+  v_layout v_managed v_mode value vbi_kind vbi_path vbi_rc vbi_target want warn warn_prefix wd what word y
 trap 'exit 1' INT
 
 # 入口は通常ファイル `c3c` だけ（旧 `claude-container` は削除済み）。呼出名では分岐せず、

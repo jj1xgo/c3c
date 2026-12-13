@@ -7,8 +7,11 @@ c3c は冒頭で内部の変数の名前の export を外す（`export -n \\` �
 """
 
 import bisect
+from pathlib import Path
 import re
 import unittest
+
+REPO = Path(__file__).resolve().parents[1]
 
 NAME = r'[A-Za-z_][A-Za-z0-9_]*'
 # 単独の代入文の語（NAME=・NAME+=・NAME[…]=）。値は空でもよい。
@@ -32,9 +35,14 @@ PARENT_NAMES = frozenset({'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'T
                           'IFS', 'CDPATH', 'PWD', 'OLDPWD', 'SHELLOPTS', 'BASHOPTS'})
 PARENT_PREFIXES = ('LC_', 'XDG_', 'CONTAINER_', 'CONTAINERS_', 'DOCKER_', 'PODMAN_', 'COMPOSE_')
 PARENT_SUFFIXES = ('_proxy', '_PROXY')
+# 接頭辞・接尾辞が上に当たるが、c3c の内部の名前（podman・compose は読まない）。一覧に入れる。
+# COMPOSE_OVERRIDE_ARGS は compose に渡す -f の引数の配列（2026-12-13 jj1xgo が例外にすると決めた）。
+INTERNAL_EXCEPTIONS = frozenset({'COMPOSE_OVERRIDE_ARGS'})
 
 
 def is_parent_name(name):
+    if name in INTERNAL_EXCEPTIONS:
+        return False
     return name in PARENT_NAMES or name.startswith(PARENT_PREFIXES) or name.endswith(PARENT_SUFFIXES)
 
 
@@ -325,12 +333,13 @@ class _Parser:
 
 
 def _analyze(text):
-    """本文を読み、(代入される名前, export する名前, 動的な代入先の行, 扱わない形の行) を返す。"""
+    """本文を読み、(代入される名前, export する名前, 動的な代入先の行, 扱わない形の行, コマンドの前の代入の名前) を返す。"""
     parser = _Parser(text)
     parser.parse_list()
     assigned = set(parser.extra)
     exported = set()
     dynamic, unsupported = [], []
+    prefixed = set()
     line_starts = [0] + [m.end() for m in re.finditer('\n', text)]
     lines = text.split('\n')
 
@@ -346,6 +355,7 @@ def _analyze(text):
             assigned.update(ASSIGNMENT_WORD.match(w.clean).group(1) for w in words)
             continue
         # 後ろにコマンドの語がある代入は、コマンドの前の代入（子に渡す値）なので数えない。
+        prefixed.update(ASSIGNMENT_WORD.match(w.clean).group(1) for w in words[:i])
         words = words[i:]
         while words and words[0].raw in ('builtin', 'command', 'exec'):
             wrapper, words = words[0].raw, words[1:]
@@ -405,7 +415,7 @@ def _analyze(text):
                 dynamic.append(line_of(pos))
             elif re.fullmatch(NAME, arg.clean):
                 assigned.add(arg.clean)
-    return assigned, exported, dynamic, unsupported
+    return assigned, exported, dynamic, unsupported, prefixed
 
 
 def _option_targets(args, valued, target_option):
@@ -447,6 +457,11 @@ def dynamic_targets(text):
 
 def unsupported_forms(text):
     return _analyze(text)[3]
+
+
+def prefix_assignment_names(text):
+    """コマンドの前の代入（`NAME=値 コマンド`）で子に渡す名前。"""
+    return _analyze(text)[4]
 
 
 def internal_names_list(text):
@@ -547,9 +562,64 @@ class ShellNameExtractionTests(unittest.TestCase):
         for name in ('LC_ALL', 'http_proxy', 'XDG_RUNTIME_DIR', 'COMPOSE_FILE'):
             with self.subTest(name=name):
                 self.assertTrue(is_parent_name(name))
-        for name in ('name', 'BUILD'):
+        # COMPOSE_OVERRIDE_ARGS は接頭辞が COMPOSE_ だが c3c の内部の配列（compose はこの名前を読まない）。
+        for name in ('name', 'BUILD', 'COMPOSE_OVERRIDE_ARGS'):
             with self.subTest(name=name):
                 self.assertFalse(is_parent_name(name))
+
+
+class C3cInternalNamesTests(unittest.TestCase):
+    """c3c の冒頭の一覧（export -n \\ の文）が、c3c が代入していて export していない名前と一致する（#292）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (REPO / 'c3c').read_text()
+        cls.assigned = assigned_names(cls.text)
+        cls.exported = exported_names(cls.text)
+
+    def test_internal_names_list_matches_assignments(self):
+        expected = {n for n in self.assigned - self.exported if not is_parent_name(n)}
+        listed = set(internal_names_list(self.text))
+        self.assertEqual((sorted(expected - listed), sorted(listed - expected)), ([], []),
+                         '(一覧に足りない名前, 一覧の余分な名前)。c3c に変数を足したら冒頭の export -n の一覧にも足す')
+
+    def test_no_parent_name_is_assigned_unexported(self):
+        # PATH・IFS・LC_ALL などを c3c が単独で代入して export しないなら、一覧に入れるか（子に渡らなくなる）を決め直す。
+        self.assertEqual({n for n in self.assigned - self.exported if is_parent_name(n)}, set())
+
+    def test_internal_names_list_has_no_duplicates(self):
+        listed = internal_names_list(self.text)
+        self.assertEqual(sorted({n for n in listed if listed.count(n) > 1}), [])
+
+    def test_list_excludes_parent_names(self):
+        # 利用者の環境（PATH・LC_ALL・proxy など）と .c3c/env の許可リストの名前は、一覧に入れると子に渡らなくなる。
+        block = re.search(r'^ENV_FILE_ALLOWED_KEYS=\(\n(.*?)^\)', self.text, re.M | re.S)
+        self.assertIsNotNone(block)
+        allowed = set(block.group(1).split())
+        self.assertIn('TZ', allowed)
+        listed = internal_names_list(self.text)
+        self.assertEqual([n for n in listed if is_parent_name(n) or n in allowed], [])
+
+    def test_compose_names_in_list_are_passed_by_prefix(self):
+        # compose が読む名前のうち一覧にあるもの（ASSET_HASH・BASE_IMAGE）は、export を外しても、コマンドの前の代入で
+        # compose に届く。
+        compose_names = set()
+        for path in REPO.glob('compose*.yml'):
+            compose_names |= set(re.findall(r'\$\{(' + NAME + r')', path.read_text()))
+        listed = compose_names & set(internal_names_list(self.text))
+        self.assertEqual(sorted(listed - prefix_assignment_names(self.text)), [])
+
+    def test_dynamic_targets_are_known(self):
+        # 代入先が $ で始まる形は、取り出しが名前を読めない。今あるのは次の 2 つだけ（本文に出てくる順）。
+        # - export "$_lef_line": .c3c/env の許可リストのキーを export する（子に渡す名前なので一覧に入れない）。
+        # - printf -v "$p": p は local の base・home（一覧に入る）。
+        # 新しい動的な代入先を足したら、ここで落ちる。一覧に入れるかを人が決めて、ここを直す。
+        self.assertEqual(dynamic_targets(self.text), ['export "$_lef_line"', 'printf -v "$p" \'%s\' "$v"'])
+
+    def test_no_unsupported_forms(self):
+        # let・getopts・select・coproc・eval・source・.・wait -p は、取り出しが代入先を読まない。c3c に足したら、
+        # 取り出しを広げるか、一覧に手で足すかを人が決める。
+        self.assertEqual(unsupported_forms(self.text), [])
 
 
 if __name__ == '__main__':

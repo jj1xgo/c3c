@@ -27,6 +27,7 @@ import termios
 import time
 import unittest
 
+import test_c3c_internal_names as names
 from test_launch_preflight import EMPTY_C3C_FINGERPRINT, IDENTITY_KEYS, reference_fingerprint
 
 REPO = Path(__file__).resolve().parents[1]
@@ -1582,7 +1583,8 @@ class MainRunNameTests(LaunchCase):
     def test_inherited_allexport_does_not_export_name(self):
         # 親から SHELLOPTS=allexport を受け継いでも、c3c は冒頭で allexport を切り、SHELLOPTS の export も外す（#291）。
         # 本起動の run と、名前の確かめ・終了時の後始末（ps・stop）のどれにも、名前・関数の local・SHELLOPTS が渡らないことを確かめる。
-        # 親（self.env）は name を export していない。親が同じ名前を export しているときは、この対策の外（#292）。
+        # 親（self.env）は name を export していない。親が同じ名前を export する起動は
+        # test_parent_exports_of_internal_names_do_not_reach_children（#292）。
         self.state = {'image_exists': True, 'left_by_run': True, 'image_id': '9c' * 32}
         self.main_name(self.run_c3c(self.proj, env_extra={'SHELLOPTS': 'allexport'}))
         self.assertTrue(any(c['args'][0] == 'stop' for c in self.calls), [c['args'] for c in self.calls])
@@ -1610,6 +1612,59 @@ class MainRunNameTests(LaunchCase):
         # BASHOPTS を渡し（BASHOPTS は親が export した名前として両方に残る）、BASH_COMPAT だけの違いを見る。
         plain_compat = exported_names({'BASHOPTS': 'compat44'})
         self.assertEqual(exported_names({'SHELLOPTS': 'allexport', 'BASHOPTS': 'compat44'}), plain_compat)
+
+    def test_parent_exports_of_internal_names_do_not_reach_children(self):
+        # 親が c3c の内部の変数と同じ名前を自分で export していても、c3c がその名前に入れた値も親の値も子に出ない（#292）。
+        # #291 の test_inherited_allexport_does_not_export_name は親が allexport を渡す起動で、こちらは親が同じ名前を
+        # export する起動。親に渡す名前は冒頭の一覧からは作らず、c3c の本文から取り出した名前と固定の見張りで作る
+        # （一覧の入れ忘れもここで落とすため）。普段の起動と、呼び出しごとに引数・環境の名前・値を比べる。
+        text = (REPO / 'c3c').read_text()
+        internal = {n for n in names.assigned_names(text) - names.exported_names(text) if not names.is_parent_name(n)}
+        parent = dict.fromkeys(internal | {'name', 'BUILD', 'ledger_fd', 'item'}, 'parent-292')
+
+        def launch(args, state, gate, env_extra):
+            self.fake_od()
+            self.state = dict(state)
+            if gate:
+                self.use_claude_gate()
+            result = self.run_c3c(*args, env_extra=env_extra)
+            return result, self.calls
+
+        def values(call):
+            env = dict(call['env'])
+            env['C3C_LAUNCH_IDENTITY_FILE'] = env['C3C_LAUNCH_IDENTITY_FILE'] is None
+            return env
+
+        # -b は build・本起動を通る。.claude を置く本起動の組より先に走らせる（検査用コンテナの応答を与えないため）。
+        for label, args, state, gate in (('-b', ('-b', str(self.proj)), {'image_exists': True}, False),
+                                         ('launch', (str(self.proj),), {'image_exists': True, 'left_by_run': True}, True)):
+            with self.subTest(label):
+                result, plain = launch(args, state, gate, {})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                if gate:
+                    # 本起動は、終了時の後始末（stop）と検査用コンテナの呼び出しまで通る。
+                    self.assertTrue(any(c['args'][0] == 'stop' for c in plain), [c['args'] for c in plain])
+                    self.assertEqual(len(self.preflight_calls()), 1, [c['args'] for c in plain])
+                _, exported = launch(args, state, gate, parent)
+                # 引数の列が違えば、c3c が内部の名前を親の環境から読んでいる（#292 の範囲の外）。
+                self.assertEqual([c['args'] for c in exported], [c['args'] for c in plain])
+                leaks = [(call['args'][:2], key) for call, base in zip(exported, plain)
+                         for key in sorted(parent) if key in call['env_keys'] and key not in base['env_keys']]
+                self.assertEqual(leaks, [])
+                self.assertEqual([c['env_keys'] for c in exported], [c['env_keys'] for c in plain])
+                self.assertEqual([values(c) for c in exported], [values(c) for c in plain])
+                # compose に明示して渡す値は、export を外しても届く（両方で欠けて等しくなる誤りと分ける）。
+                for call in plain:
+                    passed = call['args'][0] == 'compose' and ('build' in call['args'] or 'run' in call['args'])
+                    for key in ('ASSET_HASH', 'BASE_IMAGE'):
+                        if passed:
+                            self.assertIsNotNone(call['env'][key], (key, call['args']))
+                        elif call['args'][0] != 'compose':
+                            self.assertIsNone(call['env'][key], (key, call['args']))
+                for call in exported:
+                    if call['args'][0] != 'compose':
+                        for key in ('ASSET_HASH', 'BASE_IMAGE'):
+                            self.assertIsNone(call['env'][key], (key, call['args']))
 
     def test_parent_exports_of_startup_names_follow_allexport(self):
         # 親が自分で export した HISTSIZE・HISTFILESIZE・IGNOREEOF は、普段の起動では子に渡る（c3c が外すのは

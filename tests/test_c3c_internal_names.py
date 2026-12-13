@@ -100,6 +100,7 @@ class _Parser:
         self.heredocs = []
         self.commands = []
         self.extra = set()
+        self.funsubs = []  # ${ コマンド; }・${| コマンド; } の位置（中の代入は読まない）
 
     # --- 字句 -------------------------------------------------------------
 
@@ -147,7 +148,7 @@ class _Parser:
                         self.i += 1
                     target = self.read_word()
                     if op in ('<<', '<<-'):
-                        delimiter = re.sub(r'[\'"\\]', '', target.raw)
+                        delimiter = re.sub(r'[\'"\\]', '', target.raw.replace('\\\n', ''))
                         self.heredocs.append((delimiter, op == '<<-'))
                     continue
                 op = next((o for o in OPERATORS if s.startswith(o, self.i)), None)
@@ -279,13 +280,17 @@ class _Parser:
                     word.pos += start
                 self.commands.append((pos + start, words))
             self.extra |= inner.extra
+            self.funsubs += [pos + start for pos in inner.funsubs]
             self.i += 1
             return '``'
         return None
 
     def param(self, in_dquote):
+        """`${` の後ろ（self.i）から `}` までを読む。"""
         s = self.s
         start = self.i
+        if s[start:start + 1] in (' ', '\t', '\n', '|'):
+            self.funsubs.append(start - 2)
         while self.i < len(s):
             c = s[self.i]
             if c == '\\':
@@ -325,7 +330,7 @@ class _Parser:
                     break
                 depth -= 1
             self.i += 1
-        body = s[start:self.i]
+        body = s[start:self.i].replace('\\\n', '')  # bash は行の継続を消してから読む（`(( X \<改行>= 1 ))`）。
         self.i += 2
         self.extra.update(m.group(1) for m in ARITH_ASSIGNMENT.finditer(body))
         self.extra.update(m.group(1) or m.group(2) for m in ARITH_INCREMENT.finditer(body))
@@ -489,7 +494,25 @@ def _analyze(text):
                 assigned.add(arg.literal())
             else:
                 unsupported.append(line_of(pos))
+    unsupported.extend(line_of(pos) for pos in _in_word_continuations(text))
+    # bash 5.3 の ${ コマンド; }・${| コマンド; } は今のシェルで走るので、中の代入が残る。取り出しは中を読まない。
+    unsupported.extend(line_of(pos) for pos in parser.funsubs)
     return assigned, exported, dynamic, unsupported, prefixed
+
+
+def _in_word_continuations(text):
+    """語の中の行の継続（\\ の前が空白でない `\\<改行>`）の位置を返す。
+
+    bash は単一引用・$'…'・コメントの外の `\\<改行>` を語に分ける前に消すので、`pr\\<改行>intf`・`"-\\<改行>v"`・
+    `(( A\\<改行>=1 ))` は printf・-v・A= として読まれる。取り出しは語の中の継続を読まないので、扱わない形として挙げる
+    （単一引用などの中かは区別しない。c3c の継続はどれも語の間）。\\ の連なりが偶数なら、\\ の字そのものの後ろの改行。"""
+    for match in re.finditer(r'\\+\n', text):
+        run = len(match.group()) - 1
+        if run % 2 == 0:
+            continue
+        start = match.start()
+        if run > 1 or (start > 0 and text[start - 1] not in ' \t\n'):
+            yield start
 
 
 def _option_targets(args, valued, target_option):
@@ -629,6 +652,13 @@ class ShellNameExtractionTests(unittest.TestCase):
             # -v に値を付けた形（printf -vNAME）と、-- の後ろの -v（オプションでない）。
             ('printf -vPV %s x', {'PV'}),
             ('printf -- -v NV', set()),
+            # 前が空白の行の継続（語の間）。bash は \<改行> を消して読むので、算術の中やヒアドキュメントの区切りでも
+            # 同じ文として読む（確認限定巡 1 の I1 の残り）。コメントの中の \ は継続にならない。
+            ('(( A2 \\\n= 2 ))', {'A2'}),
+            ('(( ++ \\\nA4 ))', {'A4'}),
+            ('cat << \\\nEOF\nH=1\nEOF\nE1=after', {'E1'}),
+            ('cat <<"EO \\\nF"\nH=1\nEO F\nE2=after', {'E2'}),
+            ('# c \\\nC1=1', {'C1'}),
         ]
         for text, expected in cases:
             with self.subTest(text=text):
@@ -659,6 +689,25 @@ class ShellNameExtractionTests(unittest.TestCase):
                      "command \"$c\" printf -v x %s y"):
             with self.subTest(line=line):
                 self.assertEqual(unsupported_forms(line), [line])
+        # 語の中の行の継続（\ の前が空白でない）。bash は \<改行> を消してから語に分けるので、どれも代入される
+        # （単一引用・$'…'・コメントの中は継続にならないが、区別せずに挙げる）。取り出しは語の中の継続を読まず、
+        # 扱わない形として挙げる（確認限定巡 1 の I1 の残り。c3c の継続はどれも語の間）。
+        for text in ('printf "-\\\nv" X1 %s child', 'printf -\\\nv X2 %s child', 'pr\\\nintf -v X3 %s child',
+                     'printf -v X\\\n4 %s child', 'f\\\nor V in a; do :; done', ': "${P\\\n1:=v}"', '(( A1\\\n=1 ))',
+                     '(( ++\\\nA3 ))', '$\\\n{P2:=v}', 'X5\\\n=1', "printf '-\\\nv' X6 %s y", 'echo a\\\\\\\nb'):
+            with self.subTest(text=text):
+                self.assertIn(text.split('\n')[0].strip(), unsupported_forms(text))
+        # bash 5.3 の ${ コマンド; }・${| コマンド; }（今のシェルで走らせる置換）は、中の代入が今のシェルに残る。
+        # 取り出しは中を読まないので、扱わない形として挙げる（${ の次が空白・タブ・改行・|）。
+        for text in ('v=${ F1=1; echo x; }', 'echo "${ F2=1; }"', 'echo ${| F3=1; REPLY=y; }', 'w="${| F4=1; }"',
+                     'v=${\tF5=1; }', 'w="${\nF6=1; }"', 'read -r "${ F7=1; echo x; }"', '(( z = ${ F8=1; echo 2; } ))',
+                     'x=$(( ${| F9=1; REPLY=1; } ))'):
+            with self.subTest(text=text):
+                self.assertIn(text.split('\n')[0].strip(), unsupported_forms(text))
+        # \ の字そのもの（\ が 2 つ）の後ろの改行は継続でなく、前が空白の継続は語の間なので、どちらも挙げない。
+        for text in ('echo a\\\\\nX7=1', 'echo \\\n  b'):
+            with self.subTest(text=text):
+                self.assertEqual(unsupported_forms(text), [])
         for line in ('echo let', '# eval x', "jq 'select(.a)'", 'printf "%s" "$x"', 'echo "$x" -v y', 'exec'):
             with self.subTest(line=line):
                 self.assertEqual(unsupported_forms(line), [])
@@ -733,7 +782,8 @@ class C3cInternalNamesTests(unittest.TestCase):
 
     def test_no_unsupported_forms(self):
         # let・getopts・select・coproc・eval・source・.・wait -p と、コマンド名・printf の最初の引数・read や mapfile の
-        # 選択肢の位置が展開（"$cmd"・"$o" など）の形は、取り出しが代入先を読まない。c3c に足したら、
+        # 選択肢の位置が展開（"$cmd"・"$o" など）の形と、語の中の行の継続（`pr\<改行>intf` のように \ の前が空白でない
+        # もの。コメントや単一引用の中でも挙げる）は、取り出しが代入先を読まない。c3c に足したら、
         # 取り出しを広げるか、一覧に手で足すかを人が決める。
         self.assertEqual(unsupported_forms(self.text), [])
 

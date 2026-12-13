@@ -5,6 +5,12 @@
 # コンテナの中から c3c を直す場面）、続きを新しい版の古いバイト位置から読んで壊れる。exit は囲みの中に置く。
 {
 set -euo pipefail
+# 親から allexport（SHELLOPTS）を受け継ぐと、関数の local を含む内部の変数が子に
+# export されるので、最初の代入より前に切る（#291）。親が同名の変数に付けた export は残る（#292）。
+# 子に渡す値は export かコマンドの前の代入で明示する。
+set +a
+# 普段の起動と同じく、子の bash に c3c の errexit:nounset:pipefail を渡さない。
+export -n SHELLOPTS
 trap 'exit 1' INT
 
 # 入口は通常ファイル `c3c` だけ（旧 `claude-container` は削除済み）。呼出名では分岐せず、
@@ -626,8 +632,6 @@ choose_main_run_name() {
   fi
   MAIN_RUN_CONTAINER_NAME=$name
   readonly MAIN_RUN_CONTAINER_NAME
-  # 親から allexport（SHELLOPTS）を受け継ぐと、上の代入で export が付き直るので、ここでも外す。
-  export -n MAIN_RUN_CONTAINER_NAME
 }
 
 # 本起動。podman-compose 1.6.0 は run -l を受け付けてもラベルを付けないので、名前で起動を区別する（#282）。

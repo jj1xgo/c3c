@@ -55,7 +55,8 @@ except OSError:
 record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
-                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'MAIN_RUN_CONTAINER_NAME', 'TZ')}}
+                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'MAIN_RUN_CONTAINER_NAME',
+                                                  'name', 'SHELLOPTS', 'TZ')}}
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
 is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
@@ -1577,13 +1578,17 @@ class MainRunNameTests(LaunchCase):
             self.assertIsNone(call['env']['MAIN_RUN_CONTAINER_NAME'])
 
     def test_inherited_allexport_does_not_export_name(self):
-        # 親から SHELLOPTS=allexport を受け継ぐと、冒頭の export -n の後の代入で export が付き直る。
-        # 本起動の run と終了時の後始末（ps・stop）のどれにも名前が渡らないことを確かめる。
-        self.state = {'image_exists': True, 'left_by_run': True}
+        # 親から SHELLOPTS=allexport を受け継いでも、c3c は冒頭で allexport を切り、SHELLOPTS の export も外す（#291）。
+        # 本起動の run と、名前の確かめ・終了時の後始末（ps・stop）のどれにも、名前・関数の local・SHELLOPTS が渡らないことを確かめる。
+        # 親（self.env）は name を export していない。親が同じ名前を export しているときは、この対策の外（#292）。
+        self.state = {'image_exists': True, 'left_by_run': True, 'image_id': '9c' * 32}
         self.main_name(self.run_c3c(self.proj, env_extra={'SHELLOPTS': 'allexport'}))
         self.assertTrue(any(c['args'][0] == 'stop' for c in self.calls), [c['args'] for c in self.calls])
-        for call in self.calls:
-            self.assertIsNone(call['env']['MAIN_RUN_CONTAINER_NAME'], call['args'])
+        # 明示した export（#278・#281 の固定）は allexport を切っても渡る。漏れの確認より先に見て、与え方の誤りと分ける。
+        self.assertEqual(self.main_runs()[0]['env']['C3C_IMAGE_REF'], '9c' * 32)
+        leaks = [(key, call['args'][:2]) for call in self.calls
+                 for key in ('MAIN_RUN_CONTAINER_NAME', 'name', 'SHELLOPTS') if call['env'][key] is not None]
+        self.assertEqual(leaks, [])
 
     def test_existing_name_stops_before_run(self):
         self.fake_od()

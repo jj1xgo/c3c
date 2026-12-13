@@ -53,6 +53,9 @@ elif args[:2] == ['image', 'inspect']:
     item['History'] = [{'created': '2026-09-16T00:00:00Z', 'created_by': 'LABEL', 'empty_layer': True}]
     item.update(state.get('inspect_override', {}))
     print(json.dumps([item]))
+elif args[:4] == ['ps', '-a', '--no-trunc', '--filter'] and args[5:] == ['--format', '{{.ID}}']:
+    # #282: 本起動のコンテナ名は未使用。清掃用の JSON の一覧とは別の問い合わせ。
+    pass
 elif args == ['ps', '--all', '--external', '--no-trunc', '--format', 'json']:
     count = sum(json.loads(line)[:1] == ['ps'] for line in (root / 'calls').read_text().splitlines())
     containers = state.get('containers', [])

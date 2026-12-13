@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -54,7 +55,7 @@ except OSError:
 record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
-                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'TZ')}}
+                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'MAIN_RUN_CONTAINER_NAME', 'TZ')}}
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
 is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
@@ -64,6 +65,10 @@ if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ
         record['identity']['mode'] = oct(os.stat(identity_path).st_mode & 0o777)
         with open(identity_path, 'rb') as handle:
             record['identity']['content'] = handle.read().decode('utf-8', 'replace')
+if args[:1] == ['stop']:
+    record['hup_ignored'] = signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    # 本起動の run の前（名前の衝突の確かめ）に呼ばれても、記録を残してから続ける。
+    record['identity_exists'] = os.path.lexists(state.get('identity_path') or '')
 with open(os.path.join(root, 'calls'), 'a') as out:
     out.write(json.dumps(record) + '\\n')
 def save():
@@ -130,7 +135,28 @@ elif head == 'image inspect':
     else:
         print('')
 elif head.startswith('ps '):
-    print('[]')
+    if '{{.ID}}' not in args:
+        print('[]')
+    else:
+        if not state.get('ps_fault_after_run') or state.get('run_started'):
+            if 'ps_rc' in state:
+                sys.exit(state['ps_rc'])
+            if 'ps_output' in state:
+                sys.stdout.buffer.write(state['ps_output'].encode('latin-1'))
+                sys.exit(0)
+        pattern = args[args.index('--filter') + 1].removeprefix('name=')
+        for name, cid in state.get('containers', {}).items():
+            if re.search(pattern, name):
+                print(cid)
+elif args[:1] == ['stop']:
+    if state.get('stop_sends_hup'):
+        # 端末を閉じたときと同じく、launcher の前面のグループへ送る。
+        os.killpg(state['launcher_pgid'], signal.SIGHUP)
+        state['stop_survived'] = True
+    if state.get('stop_removes') or not state.get('stop_rc'):
+        state['containers'] = {k: v for k, v in state['containers'].items() if v != args[-1]}
+    save()
+    sys.exit(state.get('stop_rc', 0))
 elif args[:1] == ['pull']:
     sys.exit(state.get('pull_rc', 0))
 elif args[:1] == ['compose']:
@@ -155,6 +181,21 @@ elif args[:1] == ['compose']:
         sys.stderr.flush()
         sys.exit(spec.get('rc', 0))
     elif verb == 'run':
+        state['run_started'] = True
+        state['launcher_pgid'] = os.getpgrp()
+        state['identity_path'] = os.environ.get('C3C_LAUNCH_IDENTITY_FILE', '')
+        if state.get('left_by_run'):
+            state.setdefault('containers', {})[args[args.index('--name') + 1]] = 'cd' * 32
+        save()
+        if state.get('run_wait_release'):
+            from pathlib import Path
+            release = Path(state['run_wait_release'])
+            release.with_suffix('.started').touch()
+            deadline = time.monotonic() + 10
+            while not release.exists():
+                if time.monotonic() >= deadline:
+                    sys.exit(124)
+                time.sleep(0.01)
         rewrite_launcher()
         if state.get('swap_store_on_run'):
             # #281: 本起動の間に置き場の launch-identity を symlink に差し替える（実体は名前を変えて残す）。リンク先には
@@ -300,6 +341,11 @@ class LaunchCase(unittest.TestCase):
                                  'compute_project_name\nprintf %s "$PROJECT_NAME"', '_', str(path or self.proj)],
                                 capture_output=True, check=True)
         return os.fsdecode(result.stdout)
+
+    def fake_od(self, command="echo ' 01 23 45 67 89 ab cd ef'"):
+        od = self.bin / 'od'
+        od.write_text('#!/bin/sh\n' + command + '\n')
+        od.chmod(0o755)
 
     def use_claude_gate(self):
         """プロジェクトに .claude を置き、Claude の project 設定ゲートの検査用コンテナ（対象 0 件）を通す。"""
@@ -1494,16 +1540,247 @@ def compose_rw_bind_sources(text):
     return found
 
 
-class LaunchIdentityTests(LaunchCase):
-    """#281: 本起動のたびに起動の身元情報（イメージ ID・プロジェクト名・.c3c の指紋）を作り、本起動にだけ渡して後で消す。
-    置き場がその起動の rw のマウントから届くときは渡さない。渡すかどうかで起動は止めない。"""
+class MainRunNameTests(LaunchCase):
+    def main_name(self, result):
+        args = self.assert_single_run(result)['args']
+        self.assertEqual(args.count('--name'), 1)
+        i = args.index('--name')
+        self.assertLess(args.index('run'), args.index('--rm'))
+        self.assertLess(args.index('--rm'), i)
+        self.assertLess(i + 1, args.index('claude-auth-workspace'))
+        pattern = re.escape(self.project_name()) + r'_claude-auth-workspace_[0-9a-f]{16}'
+        self.assertIsNotNone(re.fullmatch(pattern, args[i + 1]), args[i + 1])
+        return args[i + 1]
 
+    def test_main_run_gets_unique_name(self):
+        first = self.main_name(self.run_c3c(self.proj))
+        self.assertNotEqual(first, self.main_name(self.run_c3c(self.proj)))
+
+    def test_preflight_gets_no_name(self):
+        self.use_claude_gate()
+        self.assert_single_run(self.run_c3c(self.proj))
+        (preflight,) = self.preflight_calls()
+        self.assertNotIn('--name', preflight['args'])
+
+    def test_name_generation_failure_stops_before_run(self):
+        self.fake_od('exit 1')
+        result = self.run_c3c(self.proj)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('ERROR: 本起動のコンテナ名を作れません', result.stderr)
+        self.assertEqual(self.main_runs(), [])
+
+    def test_env_cannot_set_name(self):
+        with (self.conf / 'env').open('a') as out:
+            out.write('MAIN_RUN_CONTAINER_NAME=evil\n')
+        self.main_name(self.run_c3c(self.proj, env_extra={'MAIN_RUN_CONTAINER_NAME': 'evil'}))
+        for call in self.calls:
+            self.assertIsNone(call['env']['MAIN_RUN_CONTAINER_NAME'])
+
+    def test_inherited_allexport_does_not_export_name(self):
+        # 親から SHELLOPTS=allexport を受け継ぐと、冒頭の export -n の後の代入で export が付き直る。
+        # 本起動の run と終了時の後始末（ps・stop）のどれにも名前が渡らないことを確かめる。
+        self.state = {'image_exists': True, 'left_by_run': True}
+        self.main_name(self.run_c3c(self.proj, env_extra={'SHELLOPTS': 'allexport'}))
+        self.assertTrue(any(c['args'][0] == 'stop' for c in self.calls), [c['args'] for c in self.calls])
+        for call in self.calls:
+            self.assertIsNone(call['env']['MAIN_RUN_CONTAINER_NAME'], call['args'])
+
+    def test_existing_name_stops_before_run(self):
+        self.fake_od()
+        name = self.project_name() + '_claude-auth-workspace_0123456789abcdef'
+        for state, message in [({'containers': {name: 'ab' * 32}}, 'がすでに使われています'),
+                               ({'ps_rc': 125}, 'を確かめられません')]:
+            with self.subTest(state=state):
+                self.state = {'image_exists': True, **state}
+                result = self.run_c3c(self.proj)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('ERROR: 本起動のコンテナ名' + message, result.stderr)
+                self.assertEqual(self.main_runs(), [])
+                self.assertFalse(any(c['args'][0] == 'stop' for c in self.calls))
+                # すでにあったコンテナは止めずに残す。
+                self.assertEqual(self.state.get('containers', {}), state.get('containers', {}))
+
+
+class LaunchFilesMixin:
     def identity_dir(self, path=None):
         return self.state_dir / 'launch-identity' / self.project_name(path)
 
     def launch_files(self, path=None):
         directory = self.identity_dir(path)
         return sorted(p.name for p in directory.glob('launch.*')) if directory.is_dir() else []
+
+
+class StopOwnContainerTests(LaunchCase, LaunchFilesMixin):
+    """#282: 本起動のコマンドが先に終わっても、この起動だけを片付ける。"""
+
+    def launch(self, **state):
+        self.state = {'image_exists': True, **state}
+        return self.run_c3c(self.proj)
+
+    def run_name(self):
+        (run,) = self.main_runs()
+        args = run['args']
+        return args[args.index('--name') + 1]
+
+    def stops(self):
+        return [c for c in self.calls if c['args'][0] == 'stop']
+
+    def searches(self):
+        return [c['args'] for c in self.calls if c['args'][0] == 'ps' and '{{.ID}}' in c['args']]
+
+    def assert_warning(self, result, message, hint):
+        warnings = [line for line in result.stderr.splitlines() if line.startswith('WARNING: 本起動のコンテナ')]
+        self.assertEqual(len(warnings), 1, result.stderr)
+        self.assertTrue(warnings[0].startswith('WARNING: 本起動のコンテナ' + message), warnings)
+        self.assertIn(hint, warnings[0])
+
+    def test_left_container_is_stopped_once(self):
+        for state, expected in [({'run_rc': 0}, 0), ({'run_rc': 3}, 3),
+                                *[({'signal_parent': s}, rc) for s, rc in SIGNAL_EXIT.items()]]:
+            with self.subTest(state=state):
+                result = self.launch(left_by_run=True, **state)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual([c['args'] for c in self.stops()], [['stop', '--time', '10', '--', 'cd' * 32]])
+                info = f'INFO: 本起動のコンテナが残っていたので止めました（{self.run_name()}）。'
+                self.assertEqual(result.stderr.splitlines().count(info), 1)
+                self.assertEqual(self.launch_files(), [])
+
+    def test_ps_filter_is_exact_name(self):
+        self.assert_single_run(self.launch())
+        self.assertEqual(self.searches(), [['ps', '-a', '--no-trunc', '--filter',
+                                            f'name=^{self.run_name()}$', '--format', '{{.ID}}']] * 2)
+
+    def test_normal_exit_does_not_stop(self):
+        result = self.launch()
+        self.assert_single_run(result)
+        self.assertEqual(self.stops(), [])
+        self.assertNotIn('本起動のコンテナ', result.stderr)
+
+    def test_other_launch_container_is_not_stopped(self):
+        self.fake_od()
+        prefix = self.project_name() + '_claude-auth-workspace_'
+        name = prefix + '0123456789abcdef'
+        result = self.launch(containers={prefix + '1' * 16: 'ab' * 32, name + 'x': 'ef' * 32})
+        self.assert_single_run(result)
+        self.assertEqual(self.run_name(), name)
+        self.assertEqual(self.stops(), [])
+        self.assertNotIn('本起動のコンテナ', result.stderr)
+
+    def test_ps_failure_or_bad_output_warns_without_stop(self):
+        cid = 'cd' * 32
+        bad = ['xyz\n', cid + '\n' + 'ef' * 32 + '\n', cid, cid + '\n\n', cid + '\n\0']
+        for fault in [{'ps_rc': 125}, *[{'ps_output': s} for s in bad]]:
+            with self.subTest(fault=fault):
+                result = self.launch(run_rc=3, ps_fault_after_run=True, **fault)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertEqual(self.stops(), [])
+                self.assert_warning(result, 'が残っていないかを確かめられません', 'podman ps')
+                self.assertEqual(self.launch_files(), [])
+
+    def test_stop_failure_warns_and_keeps_exit_code(self):
+        result = self.launch(run_rc=3, left_by_run=True, stop_rc=125)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(len(self.stops()), 1)
+        self.assert_warning(result, 'を止められません', 'podman stop ' + self.run_name())
+        self.assertEqual(self.launch_files(), [])
+
+    def test_vanished_before_stop_is_silent(self):
+        result = self.launch(run_rc=3, left_by_run=True, stop_rc=125, stop_removes=True)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(len(self.stops()), 1)
+        self.assertEqual(len(self.searches()), 3)
+        self.assertNotIn('本起動のコンテナ', result.stderr)
+
+    def test_podman_calls_are_time_limited(self):
+        timeout = self.bin / 'timeout'
+        timeout.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(__file__).parent.parent
+args = sys.argv[1:]
+if args[3:4] != ['podman']:
+    os.execv(%r, sys.argv)
+with (root / 'timeouts').open('a') as out:
+    print(json.dumps(args), file=out)
+state = json.loads((root / 'state.json').read_text())
+if state.get('run_started') and state['timeout_rc_for'] == args[4]:
+    sys.exit(state['timeout_rc'])
+os.execvp(args[3], args[3:])
+''' % shutil.which('timeout'))
+        timeout.chmod(0o755)
+        log = self.root / 'timeouts'
+        ps = ['-k', '5', '30', 'podman', 'ps']
+        stop = ['-k', '5', '40', 'podman', 'stop']
+        for command, calls in [('ps', [ps, ps]), ('stop', [ps, ps, stop, ps])]:
+            with self.subTest(command=command):
+                log.write_text('')
+                result = self.launch(run_rc=3, left_by_run=True, timeout_rc_for=command, timeout_rc=124)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertEqual([json.loads(line)[:5] for line in log.read_text().splitlines()], calls)
+                if command == 'ps':
+                    self.assert_warning(result, 'が残っていないかを確かめられません', 'podman ps')
+                else:
+                    self.assert_warning(result, 'を止められません', 'podman stop ' + self.run_name())
+                self.assertEqual(self.launch_files(), [])
+
+    def test_stop_survives_group_hup(self):
+        for sig, rc in [('HUP', 129), (None, 0)]:
+            with self.subTest(sig=sig):
+                result = self.launch(left_by_run=True, stop_sends_hup=True, signal_parent=sig)
+                self.assertEqual(result.returncode, rc, result.stderr)
+                self.assertTrue(self.state.get('stop_survived'))
+                self.assertEqual(self.launch_files(), [])
+
+    def test_stop_runs_before_identity_removal(self):
+        self.assert_single_run(self.launch(left_by_run=True))
+        self.assertEqual([c['identity_exists'] for c in self.stops()], [True])
+        self.assertEqual(self.launch_files(), [])
+        with (self.conf / 'env').open('a') as out:
+            out.write(f'EXTRA_MOUNT={self.home}/.local/state\n')
+        run = self.assert_single_run(self.launch(left_by_run=True))
+        self.assertEqual(run['env']['C3C_LAUNCH_IDENTITY_FILE'], '')
+        self.assertEqual([c['identity_exists'] for c in self.stops()], [False])
+
+    def test_cleanup_survives_closed_stderr(self):
+        for kind in ('pty', 'pipe'):
+            with self.subTest(kind=kind):
+                release = self.root / ('release-' + kind)
+                self.state_path.write_text(json.dumps({'image_exists': True, 'left_by_run': True,
+                                                       'run_wait_release': str(release)}))
+                calls = self.root / 'calls'
+                calls.write_text('')
+                reader, writer = pty.openpty() if kind == 'pty' else os.pipe()
+                # 制御端末にはしない。切断時の EIO と SIGPIPE を SIGHUP と分けて見る。
+                try:
+                    proc = subprocess.Popen(['bash', self.c3c, self.proj], env=self.env, cwd=self.root,
+                                            stdin=subprocess.DEVNULL, stderr=writer, start_new_session=True,
+                                            stdout=writer if kind == 'pty' else subprocess.DEVNULL)
+                finally:
+                    os.close(writer)
+                try:
+                    try:
+                        deadline = time.monotonic() + 30
+                        while not release.with_suffix('.started').exists():
+                            self.assertIsNone(proc.poll())
+                            self.assertLess(time.monotonic(), deadline)
+                            if select.select([reader], [], [], .05)[0]:
+                                os.read(reader, 65536)
+                    finally:
+                        os.close(reader)
+                        release.touch()
+                    self.assertEqual(proc.wait(timeout=30), 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                self.calls = [json.loads(line) for line in calls.read_text().splitlines()]
+                self.assertEqual(len(self.stops()), 1)
+                self.assertEqual(self.launch_files(), [])
+
+
+class LaunchIdentityTests(LaunchCase, LaunchFilesMixin):
+    """#281: 本起動のたびに起動の身元情報（イメージ ID・プロジェクト名・.c3c の指紋）を作り、本起動にだけ渡して後で消す。
+    置き場がその起動の rw のマウントから届くときは渡さない。渡すかどうかで起動は止めない。"""
 
     def reset_conf(self):
         shutil.rmtree(self.conf, ignore_errors=True)

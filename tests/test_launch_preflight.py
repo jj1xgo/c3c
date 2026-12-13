@@ -139,7 +139,8 @@ elif head == 'image inspect':
     else:
         print('')
 elif head.startswith('ps '):
-    print('[]')
+    if '{{.ID}}' not in args:
+        print('[]')
 elif args[:1] == ['pull']:
     sys.exit(state.get('pull_rc', 0))
 elif args[:1] == ['compose']:

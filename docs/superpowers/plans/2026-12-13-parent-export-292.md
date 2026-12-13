@@ -255,8 +255,16 @@ Expected: findsummits の本起動のコンテナが 1 つ Up（その名前を�
 Run: `pgrep -af '<Step 2 で控えた名前>'`（一覧を見るだけで、止めない）
 Expected: その名前を引数に持つ podman・podman-compose のプロセスが 1 つ以上ある。
 
-それぞれの PID について、Run: `tr '\0' '\n' < /proc/<PID>/environ | grep -E '^(name|BUILD|path|ledger_fd)=' || echo none`
-Expected: どの PID でも `none`。
+それぞれの PID について、環境を root の外のファイルに写してから探す（読み取りの失敗・検索のエラー・名前が無い、を分ける。`… | grep … || echo none` の形は読み取りに失敗しても `none` を出すので使わない。PR 前レビューの I2 で実機の確認はこの分け方でやり直し、計画の文は PR 後レビューの I2 で合わせた）。
+
+Run: `tr '\0' '\n' < /proc/<PID>/environ > <ファイル>; echo read_rc=$?; wc -l < <ファイル>; grep -c '^PATH=' <ファイル>`
+Expected: `read_rc=0`、件数が 1 以上、`PATH=` が 1 件（読めたことの確かめ。0 でない rc・0 件・`PATH=` が 0 件なら、読めていないので次へ進まず報告する）。
+
+Run: `grep -E '^(name|BUILD|path|ledger_fd)=' <ファイル>; echo grep_rc=$?`
+Expected: 何も出ず `grep_rc=1`（名前が無い）。`grep_rc=0` は名前が子に出ている、2 以上は検索のエラーで、どちらも Expected と違う。
+
+対照として、c3c 自身のプロセス（`pgrep -af '<worktree>/c3c'` の PID）にも同じ 2 つを打つ。
+Expected: 読み取りは上と同じく成功し、`grep_rc=0` で 4 つの名前が親の値（`parent-292`・`1`・`/nonexistent`）で出る（c3c は export を外すだけで、自分の環境は親から受け継いだまま）。
 
 - [ ] **Step 4: /exit で終える**（承認者が打つ）
 

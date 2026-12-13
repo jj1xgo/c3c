@@ -1647,8 +1647,11 @@ class MainRunNameTests(LaunchCase):
             return result, self.calls
 
         def values(call):
+            # 起動の身元情報のファイルの名前は起動ごとに変わる（launch.<PID>.XXXXXX）ので、非空のパスだけを印に置き換える。
+            # 未設定（None）と空文字はそのまま比べる（compose は空なら /dev/null、非空ならそのファイルを載せる）。
             env = dict(call['env'])
-            env['C3C_LAUNCH_IDENTITY_FILE'] = env['C3C_LAUNCH_IDENTITY_FILE'] is None
+            if env['C3C_LAUNCH_IDENTITY_FILE']:
+                env['C3C_LAUNCH_IDENTITY_FILE'] = '<起動ごとのファイル>'
             return env
 
         # -b は build・本起動を通る。.claude を置く本起動の組より先に走らせる（検査用コンテナの応答を与えないため）。

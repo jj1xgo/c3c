@@ -59,8 +59,31 @@ class _Word:
         return self.raw.startswith(('$', '"$'))
 
     def literal(self):
-        """引用符と \\ を外した字面（'Q1'・"L2" のように引用した代入先の名前を読むため）。"""
+        """引用符と \\ を外した字面（'Q1'・"L2"・'-v'・"read" のように引用した名前・オプション・コマンド名を読むため）。"""
         return re.sub(r'[\'"\\]', '', self.raw)
+
+    def expands(self):
+        """引用の外か "…" の中に $・` がある（$'…' も含む）か、<(…)・>(…) の語。字面が実行時に決まるので、
+        コマンド名やオプションとしては読めない。"""
+        s = self.raw
+        if s.startswith(('<(', '>(')):
+            return True
+        i, in_dquote = 0, False
+        while i < len(s):
+            c = s[i]
+            if c == '\\':
+                i += 2
+                continue
+            if c == "'" and not in_dquote:
+                end = s.find("'", i + 1)
+                i = len(s) if end < 0 else end + 1
+                continue
+            if c == '"':
+                in_dquote = not in_dquote
+            elif c in '$`':
+                return True
+            i += 1
+        return False
 
 
 class _Parser:
@@ -388,18 +411,23 @@ def _analyze(text):
         # 後ろにコマンドの語がある代入は、コマンドの前の代入（子に渡す値）なので数えない。
         prefixed.update(ASSIGNMENT_WORD.match(w.clean).group(1) for w in words[:i])
         words = words[i:]
-        while words and words[0].raw in ('builtin', 'command', 'exec'):
-            wrapper, words = words[0].raw, words[1:]
-            while words and words[0].raw.startswith('-'):
-                if wrapper == 'command' and words[0].raw in ('-v', '-V'):
+        # コマンド名とオプションは、bash と同じく引用と \\ を外した字面（literal）で比べる（'-v'・"read" も読む）。
+        while words and words[0].literal() in ('builtin', 'command', 'exec'):
+            wrapper, words = words[0].literal(), words[1:]
+            while words and words[0].literal().startswith('-'):
+                if wrapper == 'command' and words[0].literal() in ('-v', '-V'):
                     words = []
                     break
-                words = words[2:] if wrapper == 'exec' and words[0].raw == '-a' else words[1:]
+                words = words[2:] if wrapper == 'exec' and words[0].literal() == '-a' else words[1:]
         if not words:
             continue
-        name, args = words[0].raw, words[1:]
+        if words[0].expands():
+            # コマンド名が実行時に決まる（"$cmd"・$'printf'・$(…)）と、代入するコマンドかを読めない。
+            unsupported.append(line_of(pos))
+            continue
+        name, args = words[0].literal(), words[1:]
         if name in UNSUPPORTED_COMMANDS or (name == 'wait' and any(
-                a.raw.startswith('-') and 'p' in a.raw for a in args)):
+                a.literal().startswith('-') and 'p' in a.literal() for a in args)):
             unsupported.append(line_of(pos))
             continue
         if name in DECLARE_COMMANDS:
@@ -407,11 +435,12 @@ def _analyze(text):
             skip = False
             options = True
             for arg in args:
-                if options and arg.raw.startswith(('-', '+')) and len(arg.raw) > 1:
-                    if arg.raw == '--':
+                lit = arg.literal()
+                if options and not arg.expands() and lit.startswith(('-', '+')) and len(lit) > 1:
+                    if lit == '--':
                         options = False
-                    elif arg.raw.startswith('-'):
-                        letters = arg.raw[1:]
+                    elif lit.startswith('-'):
+                        letters = lit[1:]
                         skip |= any(ch in letters for ch in 'fFp') or (name == 'export' and 'n' in letters)
                         if 'x' in letters:
                             into = exported
@@ -433,17 +462,26 @@ def _analyze(text):
             continue
         if name == 'read':
             targets = _option_targets(args, valued='adinNptu', target_option='a')
-            if not targets:
+            if targets == []:
                 assigned.add('REPLY')
         elif name in ('mapfile', 'readarray'):
             rest = _option_targets(args, valued='dnOsuCc', target_option=None)
-            targets = rest[:1]
-            if not targets:
+            targets = None if rest is None else rest[:1]
+            if targets == []:
                 assigned.add('MAPFILE')
-        elif name == 'printf' and len(args) >= 2 and args[0].raw == '-v':
-            targets = [args[1]]
-        elif name == 'for' and args:
+        elif name == 'printf' and args:
+            first = args[0].literal()
+            if args[0].expands():
+                targets = None  # 最初の引数が "$o" だと、-v かどうかを読めない。
+            elif first.startswith('-v') and len(first) > 2:
+                targets = [_Word(first[2:], first[2:], args[0].pos)]  # printf -vNAME
+            elif first == '-v' and len(args) >= 2:
+                targets = [args[1]]
+        elif words[0].raw == 'for' and args:
             targets = [args[0]]
+        if targets is None:
+            unsupported.append(line_of(pos))
+            continue
         for arg in targets:
             if arg.dynamic():
                 dynamic.append(line_of(pos))
@@ -455,11 +493,14 @@ def _analyze(text):
 
 
 def _option_targets(args, valued, target_option):
-    """選択肢（値を取る文字は valued）を飛ばした残りの語と、target_option の値の語を返す。"""
+    """選択肢（値を取る文字は valued）を飛ばした残りの語と、target_option の値の語を返す。
+    選択肢の位置の語が展開を含む（"$opts"・-r"$x"）と、どれが選択肢かを読めないので None を返す。"""
     targets = []
     i = 0
     while i < len(args):
-        raw = args[i].raw
+        if args[i].expands():
+            return None
+        raw = args[i].literal()
         if raw == '--':
             i += 1
             break
@@ -575,14 +616,30 @@ class ShellNameExtractionTests(unittest.TestCase):
             ('[[ review= =~ (review=) ]]', set()),
             ('[[ $a == b && $c ]] && Z=1', {'Z'}),
             ('if [[ ! "$x" =~ ^(a|b)$ || -n y ]]; then W2=1; fi', {'W2'}),
+            # 引用したコマンド名・オプション（PR 後のレビューで Codex が挙げた形）。bash は引用を外して読む。
+            ("printf '-v' RV %s x", {'RV'}),
+            ('printf "-v" RV2 %s x', {'RV2'}),
+            ("'local' LQ=1", {'LQ'}),
+            ('"read" -r RQ', {'RQ'}),
+            ("read '-a' RA", {'RA'}),
+            ("read -r '-d' '' RD", {'RD'}),
+            ('\\printf \\-v BQ %s z', {'BQ'}),
+            ("'command' '-p' printf -v CP %s x", {'CP'}),
+            ("declare '-g' DG=1", {'DG'}),
+            # -v に値を付けた形（printf -vNAME）と、-- の後ろの -v（オプションでない）。
+            ('printf -vPV %s x', {'PV'}),
+            ('printf -- -v NV', set()),
         ]
         for text, expected in cases:
             with self.subTest(text=text):
                 self.assertEqual(assigned_names(text), expected)
+                self.assertEqual(unsupported_forms(text), [])
 
     def test_exported_names(self):
         self.assertEqual(exported_names('export A B=1'), {'A', 'B'})
         self.assertEqual(exported_names('export -n C'), set())
+        self.assertEqual(exported_names("'export' D=1; \"declare\" '-x' E=1"), {'D', 'E'})
+        self.assertEqual(exported_names("export '-n' F"), set())
 
     def test_dynamic_targets(self):
         line = 'printf -v "$p" \'%s\' "$v"'
@@ -597,7 +654,12 @@ class ShellNameExtractionTests(unittest.TestCase):
         for line in ('printf -v "p_$k" %s v', "read -r 'a b'"):
             with self.subTest(line=line):
                 self.assertEqual(unsupported_forms(line), [line])
-        for line in ('echo let', '# eval x', "jq 'select(.a)'"):
+        # コマンド名や printf の最初の引数が展開だと、代入するかどうかを読めない（"$o" が -v のことがある）。
+        for line in ('"$cmd" -v x', "$'printf' -v x %s y", 'printf "$o" RV %s x', '$(echo printf) -v x %s y',
+                     "command \"$c\" printf -v x %s y"):
+            with self.subTest(line=line):
+                self.assertEqual(unsupported_forms(line), [line])
+        for line in ('echo let', '# eval x', "jq 'select(.a)'", 'printf "%s" "$x"', 'echo "$x" -v y', 'exec'):
             with self.subTest(line=line):
                 self.assertEqual(unsupported_forms(line), [])
 
@@ -670,7 +732,8 @@ class C3cInternalNamesTests(unittest.TestCase):
         self.assertEqual(dynamic_targets(self.text), ['export "$_lef_line"', 'printf -v "$p" \'%s\' "$v"'])
 
     def test_no_unsupported_forms(self):
-        # let・getopts・select・coproc・eval・source・.・wait -p は、取り出しが代入先を読まない。c3c に足したら、
+        # let・getopts・select・coproc・eval・source・.・wait -p と、コマンド名・printf の最初の引数・read や mapfile の
+        # 選択肢の位置が展開（"$cmd"・"$o" など）の形は、取り出しが代入先を読まない。c3c に足したら、
         # 取り出しを広げるか、一覧に手で足すかを人が決める。
         self.assertEqual(unsupported_forms(self.text), [])
 

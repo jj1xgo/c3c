@@ -15,6 +15,10 @@
 - 親が allexport を export していても、allexport が c3c の内部の変数（関数の `local` を含む）に新たに付ける export を止め、子の環境に出さない。
 - 親が `SHELLOPTS` を export していても、c3c の子の環境に `SHELLOPTS` が出ない（子の環境が、親が `SHELLOPTS` を export していない起動と同じになる）。
 
+### PR 後のレビューで足したもの（2026-12-13）
+
+PR #293 の PR 後のレビューで、Codex（GPT-6.2 Sol）が、親が `SHELLOPTS=allexport:posix` を export していると、bash が起動時に作る `POSIXLY_CORRECT=y` に `set +a` より前に export が付き、子に残ると指摘した（Important）。直しのセッション（Claude Opus 5.5）が `set -o` の全項目で子の環境を比べ、bash 5.3.15 では `posix` の `POSIXLY_CORRECT`、`history` の `HISTSIZE`・`HISTFILESIZE`、`ignoreeof` の `IGNOREEOF` が同じく残ることを確かめた。jj1xgo が同日、ゴールの 2 項目目を狭めずに、コードでもこれらの export を外すと決めた。外すのは allexport を受け継いだ起動だけにする（普段の起動と、allexport なしで親が自分で export した値を変えないため。Claude Opus 5.5 が足した）。allexport を受け継いだ起動では、親が自分で export した同じ名前も外れる（見分ける手段が Linux の `/proc` に頼る独自の機構になるため採らない。Claude Opus 5.5 の判断）。
+
 ## ゴールでないもの
 
 - 親が内部の変数と同じ名前（例: `name`）を自分で export しているときに、その値が子に出ること。bash の `local` が export を受け継ぐので、allexport の有無によらず起き、`set +a` では防げない。計画レビューで Codex が指摘し、2026-12-13 に再現した。jj1xgo が同日、#291 から外して別の Issue（#292）にすると決めた。
@@ -37,6 +41,7 @@
 ## 作り方
 
 - **c3c**: `set -euo pipefail` の直後、最初の変数の代入より前に、`set +a` と `export -n SHELLOPTS` を置き、理由を注記に書く。bash 5.3.15 で、`SHELLOPTS` を受け継いだときと受け継がないときのどちらでも `export -n SHELLOPTS` が終了コード 0 で通り、その後 `local name` が子に出ないことを確かめた。
+- **c3c**（PR 後のレビューで足した）: `set +a` の前で `$-` に `a` があるとき、`export -n POSIXLY_CORRECT HISTSIZE HISTFILESIZE IGNOREEOF` を打つ。判定に変数を使わない（代入にも export が付く）。試験 `test_inherited_shell_options_add_no_exports` で、`SHELLOPTS=allexport:posix:history:ignoreeof` の起動と普段の起動の、偽の podman の呼び出しごとの環境の名前の一覧を比べる。先に試験を足して直す前の c3c で失敗することを確かめた。
 - **c3c**: `choose_main_run_name()` の末尾の `export -n MAIN_RUN_CONTAINER_NAME` とその注記（#282 の PR 後のレビューで足した、allexport の下で export が付き直るのを外すもの）は、冒頭で allexport を切ると要らなくなるので消す（計画者の判断）。冒頭の `MAIN_RUN_CONTAINER_NAME=""` と `export -n MAIN_RUN_CONTAINER_NAME` は、環境から同じ名前の変数を受け取ったときのために残す。
 - **docs/development-invariants.md**: #282 の項の「その直後にもう一度 export を外す（…）」を外し、冒頭で allexport を切って `SHELLOPTS` の export を外すことを不変条件として書く（置く節は計画で決める）。
 - **試験**: `tests/test_c3c_launch.py` の偽の podman が記録する変数に `name` と `SHELLOPTS` を足す。`MainRunNameTests.test_inherited_allexport_does_not_export_name` で、本起動の run と後始末（ps・stop）のどの呼び出しにも `MAIN_RUN_CONTAINER_NAME`・`name`・`SHELLOPTS` が無いことを確かめる。先に試験を直して、直す前の c3c で失敗することを確かめてから c3c を直す。

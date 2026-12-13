@@ -56,7 +56,8 @@ record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
                                                   'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'MAIN_RUN_CONTAINER_NAME',
-                                                  'name', 'SHELLOPTS', 'TZ')}}
+                                                  'name', 'SHELLOPTS', 'TZ')},
+          'env_keys': sorted(os.environ)}
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
 is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
@@ -1589,6 +1590,19 @@ class MainRunNameTests(LaunchCase):
         leaks = [(key, call['args'][:2]) for call in self.calls
                  for key in ('MAIN_RUN_CONTAINER_NAME', 'name', 'SHELLOPTS') if call['env'][key] is not None]
         self.assertEqual(leaks, [])
+
+    def test_inherited_shell_options_add_no_exports(self):
+        # 親が allexport と組んで export した設定のうち、bash が起動時に自分で変数を作るもの（bash 5.3.15 で posix の
+        # POSIXLY_CORRECT、history の HISTSIZE・HISTFILESIZE、ignoreeof の IGNOREEOF）は、set +a より前に export が付く（#291）。
+        # 子に渡る環境の名前が、親が SHELLOPTS を export していない起動と同じことを、呼び出しごとに比べる。
+        def exported_names(env_extra):
+            self.state = {'image_exists': True, 'left_by_run': True}
+            self.main_name(self.run_c3c(self.proj, env_extra=env_extra))
+            return [(call['args'][:2], call['env_keys']) for call in self.calls]
+
+        plain = exported_names({})
+        self.assertTrue(any(args[0] == 'stop' for args, _ in plain), [args for args, _ in plain])
+        self.assertEqual(exported_names({'SHELLOPTS': 'allexport:posix:history:ignoreeof'}), plain)
 
     def test_existing_name_stops_before_run(self):
         self.fake_od()

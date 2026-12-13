@@ -840,6 +840,8 @@ Claude は既定で `--permission-mode auto`（Claude Code の auto mode）で�
 
 ## Podman 固有の注意
 
+- 本起動のコンテナには `<PROJECT_NAME>_claude-auth-workspace_<16 桁の小文字 16 進>` という名前を付ける（[#282](https://github.com/jj1xgo/c3c/issues/282)）。起動ごとに 64 ビットの乱数を使う。乱数が読めないとき、同名のコンテナがすでにあるとき、`podman ps` で名前を確認できないときは起動を中止する。
+
 - Codex で `bwrap: Can't mount proc on /proc: Operation not permitted` が出る場合は、[#140 の調査・診断手順](docs/codex-proc-investigation.md)を参照する。報告環境（Podman 5.8.6）では Codex 0.155.1 とシステム版 bubblewrap 0.12.0 の組合せで失敗し、システム版を外して Codex 同梱版を使う比較では成功した。#145 以降の c3c は、システム版が残っていても同梱版を優先する（v22 では、名前で呼ぶ `codex` を起動口 `codex-launcher.sh` が同梱版へ向ける。前述「[Codex CLI をセカンドオピニオンとして使う](#codex-cli-をセカンドオピニオンとして使う)」節）。依存パッケージを削除する必要はなく、旧イメージは `-b` で再ビルドする。`unmask=/proc/*` の既定追加は行わない。
 
 - ホストから `podman exec` で動いているコンテナに入るプロセスは、`Dockerfile.claude` の `ENTRYPOINT` の `setpriv` を通らない（[SECURITY-CLAIMS.md の C-1](SECURITY-CLAIMS.md#c-1) の限界 2）。そのため、rootless Podman と `userns_mode: keep-id` の下では、`compose.yml` の `cap_add`（`NET_ADMIN`・`NET_RAW`）が、そのプロセスの inheritable・permitted・effective・ambient に残る（ambient にあるので、そのプロセスが起動する子にも受け継がれる）。このままだと、そのプロセスとその子は `sudo` を通さずに iptables を操作できる。また、Codex の sandbox（bubblewrap）が起動を断ることがある（下の確かめた記録）。`podman exec` で入るときは、`ENTRYPOINT` と同じ落とし方を付ける。

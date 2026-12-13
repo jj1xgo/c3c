@@ -54,7 +54,7 @@ except OSError:
 record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF', 'MCP_APPROVAL_FILE', 'CODEX_DIR',
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
-                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'TZ')}}
+                                                  'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'MAIN_RUN_CONTAINER_NAME', 'TZ')}}
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
 is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
@@ -130,7 +130,18 @@ elif head == 'image inspect':
     else:
         print('')
 elif head.startswith('ps '):
-    print('[]')
+    if '{{.ID}}' not in args:
+        print('[]')
+    else:
+        if 'ps_rc' in state:
+            sys.exit(state['ps_rc'])
+        if 'ps_output' in state:
+            sys.stdout.buffer.write(state['ps_output'].encode('latin-1'))
+            sys.exit(0)
+        pattern = args[args.index('--filter') + 1].removeprefix('name=')
+        for name, cid in state.get('containers', {}).items():
+            if re.search(pattern, name):
+                print(cid)
 elif args[:1] == ['pull']:
     sys.exit(state.get('pull_rc', 0))
 elif args[:1] == ['compose']:
@@ -300,6 +311,11 @@ class LaunchCase(unittest.TestCase):
                                  'compute_project_name\nprintf %s "$PROJECT_NAME"', '_', str(path or self.proj)],
                                 capture_output=True, check=True)
         return os.fsdecode(result.stdout)
+
+    def fake_od(self, command="echo ' 01 23 45 67 89 ab cd ef'"):
+        od = self.bin / 'od'
+        od.write_text('#!/bin/sh\n' + command + '\n')
+        od.chmod(0o755)
 
     def use_claude_gate(self):
         """プロジェクトに .claude を置き、Claude の project 設定ゲートの検査用コンテナ（対象 0 件）を通す。"""
@@ -1492,6 +1508,56 @@ def compose_rw_bind_sources(text):
             found.add(name.group(1) if name else match.group(1))
         i += 1
     return found
+
+
+class MainRunNameTests(LaunchCase):
+    def main_name(self, result):
+        args = self.assert_single_run(result)['args']
+        self.assertEqual(args.count('--name'), 1)
+        i = args.index('--name')
+        self.assertLess(args.index('run'), args.index('--rm'))
+        self.assertLess(args.index('--rm'), i)
+        self.assertLess(i + 1, args.index('claude-auth-workspace'))
+        pattern = re.escape(self.project_name()) + r'_claude-auth-workspace_[0-9a-f]{16}'
+        self.assertIsNotNone(re.fullmatch(pattern, args[i + 1]), args[i + 1])
+        return args[i + 1]
+
+    def test_main_run_gets_unique_name(self):
+        first = self.main_name(self.run_c3c(self.proj))
+        self.assertNotEqual(first, self.main_name(self.run_c3c(self.proj)))
+
+    def test_preflight_gets_no_name(self):
+        self.use_claude_gate()
+        self.assert_single_run(self.run_c3c(self.proj))
+        (preflight,) = self.preflight_calls()
+        self.assertNotIn('--name', preflight['args'])
+
+    def test_name_generation_failure_stops_before_run(self):
+        self.fake_od('exit 1')
+        result = self.run_c3c(self.proj)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('ERROR: 本起動のコンテナ名を作れません', result.stderr)
+        self.assertEqual(self.main_runs(), [])
+
+    def test_env_cannot_set_name(self):
+        with (self.conf / 'env').open('a') as out:
+            out.write('MAIN_RUN_CONTAINER_NAME=evil\n')
+        self.main_name(self.run_c3c(self.proj, env_extra={'MAIN_RUN_CONTAINER_NAME': 'evil'}))
+        for call in self.calls:
+            self.assertIsNone(call['env']['MAIN_RUN_CONTAINER_NAME'])
+
+    def test_existing_name_stops_before_run(self):
+        self.fake_od()
+        name = self.project_name() + '_claude-auth-workspace_0123456789abcdef'
+        for state, message in [({'containers': {name: 'ab' * 32}}, 'がすでに使われています'),
+                               ({'ps_rc': 125}, 'を確かめられません')]:
+            with self.subTest(state=state):
+                self.state = {'image_exists': True, **state}
+                result = self.run_c3c(self.proj)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('ERROR: 本起動のコンテナ名' + message, result.stderr)
+                self.assertEqual(self.main_runs(), [])
+                self.assertFalse(any(c['args'][0] == 'stop' for c in self.calls))
 
 
 class LaunchIdentityTests(LaunchCase):

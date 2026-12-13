@@ -18,6 +18,9 @@ BUILD=0 CLEAN=0 CHECK=0 CLEAN_MISSING=0
 # CC_CLAUDE_PERMISSION_MODE では選べない（ここで無条件に 0 にし、finalize_permission_mode() で readonly にする）。
 BYPASS=0
 BYPASS_SET=0
+# 本起動だけに付ける名前（#282）。シェル環境から受け取らず、子にも export しない。
+MAIN_RUN_CONTAINER_NAME=""
+export -n MAIN_RUN_CONTAINER_NAME
 # 本起動を固定するイメージの ID と、その -f 引数列（#278・#281。pin_run_image() だけが入れる）。
 # シェル環境の同名の値を使わないよう、ここで無条件に空にする（.c3c/env の許可リストにも入れない）。
 C3C_IMAGE_REF=""
@@ -590,7 +593,42 @@ record_project_in_ledger() {
   chmod 600 "$CC_LEDGER_FILE" 2>/dev/null || true
 }
 
-# 本起動（従来の最終 compose run をそのまま包む）。環境代入と Compose 引数列は変えない。
+# #282: 名前が完全一致するコンテナの ID を返す。該当なしは空、検索失敗・不正な出力は非 0。
+# 名前は PROJECT_NAME と小文字の 16 進なので正規表現の特殊文字を含まない。
+main_run_container_id() {
+  local out id
+  # NUL などを置換し、番兵 x で末尾の改行を残す（コマンド置換で消えてしまう前に検査する）。
+  out=$(timeout -k 5 30 podman ps -a --no-trunc --filter "name=^$1\$" --format '{{.ID}}' </dev/null 2>/dev/null |
+    LC_ALL=C tr -c '0-9a-f\n' '?' && printf x) || return 1
+  out=${out%x}
+  [[ -n "$out" ]] || return 0
+  [[ "$out" == *$'\n' ]] || return 1
+  id=${out%$'\n'}
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$id"
+}
+
+choose_main_run_name() {
+  local rand name id
+  if ! rand=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n') || [[ ! "$rand" =~ ^[0-9a-f]{16}$ ]]; then
+    echo "ERROR: 本起動のコンテナ名を作れません（乱数を読めません）。起動を中止します。" >&2
+    exit 1
+  fi
+  name="${PROJECT_NAME}_claude-auth-workspace_${rand}"
+  # 既存のコンテナと衝突したときは、後始末の trap を掛ける前に止める。
+  if ! id=$(main_run_container_id "$name"); then
+    echo "ERROR: 本起動のコンテナ名を確かめられません。起動を中止します。" >&2
+    exit 1
+  fi
+  if [[ -n "$id" ]]; then
+    echo "ERROR: 本起動のコンテナ名がすでに使われています（$name）。起動を中止します。" >&2
+    exit 1
+  fi
+  MAIN_RUN_CONTAINER_NAME=$name
+  readonly MAIN_RUN_CONTAINER_NAME
+}
+
+# 本起動。podman-compose 1.6.0 は run -l を受け付けてもラベルを付けないので、名前で起動を区別する（#282）。
 # BASE_IMAGE・ASSET_HASH は build 側だけでなくここ（run 側）にも渡す。イメージが無いときのビルドは
 # どの経路でも run_explicit_build() が先に済ませる（#248）ので、run が暗黙にビルドすることは無いが、
 # compose.yml の補間（build 節の args）の既定値に効くので、build と同じ値（BASE_IMAGE は完全名）をそろえて渡す。
@@ -605,7 +643,7 @@ run_main_compose() {
   local ref
   ref=$(base_image_pull_ref) || exit 1
   CONTEXT="$WORKING_DIR" C3C_DIR="$RUN_DIR" ASSET_HASH="$ASSET_HASH" BASE_IMAGE="$ref" \
-    podman compose -f "$RUN_DIR/compose.yml" "${COMPOSE_OVERRIDE_ARGS[@]}" "${RUN_IMAGE_PIN_ARGS[@]}" -p "$PROJECT_NAME" --in-pod false --env-file /dev/null run --rm claude-auth-workspace
+    podman compose -f "$RUN_DIR/compose.yml" "${COMPOSE_OVERRIDE_ARGS[@]}" "${RUN_IMAGE_PIN_ARGS[@]}" -p "$PROJECT_NAME" --in-pod false --env-file /dev/null run --rm --name "$MAIN_RUN_CONTAINER_NAME" claude-auth-workspace
 }
 
 # プロジェクトのランタイム設定ファイル（KEY=VALUE）があれば、許可リストのキーだけを環境変数として
@@ -3564,6 +3602,7 @@ fi
 # 本起動（run_main_compose() の説明を参照）。終了コードは常に本 run のものを保持する。
 # 起動の身元情報（#281）は本起動の直前に作り、本起動にだけ渡す（検査用コンテナには渡さない）。EXIT の trap が後で消す。
 # この後に EXIT の trap を掛け外しする処理を足さない（消す trap が外れる）。
+choose_main_run_name
 prepare_launch_identity
 run_rc=0
 run_main_compose || run_rc=$?

@@ -1622,6 +1622,22 @@ class MainRunNameTests(LaunchCase):
         internal = {n for n in names.assigned_names(text) - names.exported_names(text) if not names.is_parent_name(n)}
         parent = dict.fromkeys(internal | {'name', 'BUILD', 'ledger_fd', 'item'}, 'parent-292')
 
+        # 2 回の起動を同じ状態から走らせる（1 回目が書く起動台帳・承認記録・ビルドの文脈を、2 回目の前に戻す）。
+        kept = [self.home, self.proj, self.tmpdir, self.runner / '.build-context']
+        saved = self.root / 'saved-292'
+
+        def save():
+            shutil.rmtree(saved, ignore_errors=True)
+            for i, path in enumerate(kept):
+                if path.exists():
+                    shutil.copytree(path, saved / str(i), symlinks=True)
+
+        def restore():
+            for i, path in enumerate(kept):
+                shutil.rmtree(path, ignore_errors=True)
+                if (saved / str(i)).exists():
+                    shutil.copytree(saved / str(i), path, symlinks=True)
+
         def launch(args, state, gate, env_extra):
             self.fake_od()
             self.state = dict(state)
@@ -1639,13 +1655,16 @@ class MainRunNameTests(LaunchCase):
         for label, args, state, gate in (('-b', ('-b', str(self.proj)), {'image_exists': True}, False),
                                          ('launch', (str(self.proj),), {'image_exists': True, 'left_by_run': True}, True)):
             with self.subTest(label):
+                save()
                 result, plain = launch(args, state, gate, {})
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 if gate:
                     # 本起動は、終了時の後始末（stop）と検査用コンテナの呼び出しまで通る。
                     self.assertTrue(any(c['args'][0] == 'stop' for c in plain), [c['args'] for c in plain])
                     self.assertEqual(len(self.preflight_calls()), 1, [c['args'] for c in plain])
-                _, exported = launch(args, state, gate, parent)
+                restore()
+                exported_result, exported = launch(args, state, gate, parent)
+                self.assertEqual(exported_result.returncode, 0, exported_result.stdout + exported_result.stderr)
                 # 引数の列が違えば、c3c が内部の名前を親の環境から読んでいる（#292 の範囲の外）。
                 self.assertEqual([c['args'] for c in exported], [c['args'] for c in plain])
                 leaks = [(call['args'][:2], key) for call, base in zip(exported, plain)

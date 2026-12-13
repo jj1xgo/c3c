@@ -27,13 +27,16 @@ OPERATORS = (';;&', ';;', ';&', '&&', '||', '|&', ';', '&', '|', '(', ')')
 REDIRECTIONS = ('&>>', '&>', '<<<', '<<-', '<<', '>>', '>&', '<&', '<>', '>|', '<', '>')
 # 算術の中の代入（== は除く）と、++・-- の付いた名前。
 ARITH_ASSIGNMENT = re.compile(r'(?<![\w$])(' + NAME + r')\s*(?:\[[^\]]*\])?\s*(?:<<=|>>=|[-+*/%&|^]=|(?<![=!<>])=(?!=))')
-ARITH_INCREMENT = re.compile(r'(?:\+\+|--)\s*(' + NAME + r')|(?<![\w$])(' + NAME + r')\s*(?:\+\+|--)')
-PARAM_ASSIGNMENT = re.compile(r'(' + NAME + r'):?=')
+ARITH_INCREMENT = re.compile(r'(?:\+\+|--)\s*(' + NAME + r')|(?<![\w$])(' + NAME + r')\s*(?:\[[^\]]*\])?\s*(?:\+\+|--)')
+PARAM_ASSIGNMENT = re.compile(r'(' + NAME + r')(?:\[[^\]]*\])?:?=')
 
 # 一覧に入れてはいけない名前（利用者の環境から podman・compose に渡る名前）。
+# podman・compose のほか、git・gh・ssh・Codex・Claude Code が読む名前も含める。
 PARENT_NAMES = frozenset({'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'TMPDIR', 'LANG', 'LANGUAGE', 'TZ',
-                          'IFS', 'CDPATH', 'PWD', 'OLDPWD', 'SHELLOPTS', 'BASHOPTS'})
-PARENT_PREFIXES = ('LC_', 'XDG_', 'CONTAINER_', 'CONTAINERS_', 'DOCKER_', 'PODMAN_', 'COMPOSE_')
+                          'IFS', 'CDPATH', 'PWD', 'OLDPWD', 'SHELLOPTS', 'BASHOPTS', 'REGISTRY_AUTH_FILE',
+                          'CODEX_HOME', 'CLAUDE_CODE_VERSION'})
+PARENT_PREFIXES = ('LC_', 'XDG_', 'CONTAINER_', 'CONTAINERS_', 'DOCKER_', 'PODMAN_', 'COMPOSE_', 'BUILDAH_', 'STORAGE_',
+                   'GIT_', 'GH_', 'SSH_')
 PARENT_SUFFIXES = ('_proxy', '_PROXY')
 # 接頭辞・接尾辞が上に当たるが、c3c の内部の名前（podman・compose は読まない）。一覧に入れる。
 # COMPOSE_OVERRIDE_ARGS は compose に渡す -f の引数の配列（2026-12-13 jj1xgo が例外にすると決めた）。
@@ -54,6 +57,10 @@ class _Word:
 
     def dynamic(self):
         return self.raw.startswith(('$', '"$'))
+
+    def literal(self):
+        """引用符と \\ を外した字面（'Q1'・"L2" のように引用した代入先の名前を読むため）。"""
+        return re.sub(r'[\'"\\]', '', self.raw)
 
 
 class _Parser:
@@ -173,6 +180,27 @@ class _Parser:
                 clean.append(c)
                 self.i += 1
         return _Word(''.join(clean), s[start:self.i], start)
+
+    def skip_conditional(self):
+        """`[[` の後ろを `]]` まで読み捨てる。中の (・)・<・>・&&・|| は演算子でなく、=~ の正規表現は代入でない。
+        語の中の $(…)・${…}・算術は read_word が読む。"""
+        s = self.s
+        while self.i < len(s):
+            c = s[self.i]
+            if c in ' \t\n':
+                self.i += 1
+            elif s.startswith('\\\n', self.i):
+                self.i += 2
+            elif s.startswith(']]', self.i) and (self.i + 2 == len(s) or s[self.i + 2] in ' \t\n;&|)'):
+                self.i += 2
+                return
+            elif c in '()<>&|;':
+                self.i += 1
+            else:
+                start = self.i
+                self.read_word()
+                if self.i == start:
+                    self.i += 1
 
     def single_quote(self):
         end = self.s.find("'", self.i + 1)
@@ -303,6 +331,9 @@ class _Parser:
             if kind == 'word':
                 if not words and value.raw in RESERVED_AT_START:
                     continue
+                if not words and value.raw == '[[':
+                    self.skip_conditional()
+                    continue
                 if not words and value.raw == 'esac' and cases:
                     cases.pop()
                     continue
@@ -393,9 +424,12 @@ def _analyze(text):
                 if arg.dynamic():
                     dynamic.append(line_of(pos))
                 else:
-                    match = DECLARED_WORD.match(arg.clean)
+                    match = DECLARED_WORD.match(arg.literal())
                     if match:
                         into.add(match.group(1))
+                    else:
+                        # 名前として読めない代入先は、取り出しが扱わない形として挙げる（黙って落とさない）。
+                        unsupported.append(line_of(pos))
             continue
         if name == 'read':
             targets = _option_targets(args, valued='adinNptu', target_option='a')
@@ -413,8 +447,10 @@ def _analyze(text):
         for arg in targets:
             if arg.dynamic():
                 dynamic.append(line_of(pos))
-            elif re.fullmatch(NAME, arg.clean):
-                assigned.add(arg.clean)
+            elif re.fullmatch(NAME, arg.literal()):
+                assigned.add(arg.literal())
+            else:
+                unsupported.append(line_of(pos))
     return assigned, exported, dynamic, unsupported, prefixed
 
 
@@ -529,6 +565,16 @@ class ShellNameExtractionTests(unittest.TestCase):
             (': ${w=2}', {'w'}),
             ('echo "${u:-3}"', set()),
             ('echo "${t#*=}"', set()),
+            # 引用した代入先、配列の要素の算術とパラメータ展開（PR 前のレビューで Codex が挙げた形）。
+            ("printf -v 'Q1' %s x", {'Q1'}),
+            ('read -r "R1"', {'R1'}),
+            ("local 'L1=1' \"L2\"", {'L1', 'L2'}),
+            ('(( a1[0]++ ))', {'a1'}),
+            ('(( ++a2[i] ))', {'a2'}),
+            (': "${a3[0]:=x}"', {'a3'}),
+            ('[[ review= =~ (review=) ]]', set()),
+            ('[[ $a == b && $c ]] && Z=1', {'Z'}),
+            ('if [[ ! "$x" =~ ^(a|b)$ || -n y ]]; then W2=1; fi', {'W2'}),
         ]
         for text, expected in cases:
             with self.subTest(text=text):
@@ -547,6 +593,10 @@ class ShellNameExtractionTests(unittest.TestCase):
         for line in ('let n=1', 'getopts ab opt', 'eval "$x"', 'source f', '. f', 'wait -p pid'):
             with self.subTest(line=line):
                 self.assertEqual(unsupported_forms(line), [line])
+        # 名前として読めない代入先（引用の中に $ を含むなど）も、取り出しが扱わない形として挙げる。
+        for line in ('printf -v "p_$k" %s v', "read -r 'a b'"):
+            with self.subTest(line=line):
+                self.assertEqual(unsupported_forms(line), [line])
         for line in ('echo let', '# eval x', "jq 'select(.a)'"):
             with self.subTest(line=line):
                 self.assertEqual(unsupported_forms(line), [])
@@ -559,7 +609,8 @@ class ShellNameExtractionTests(unittest.TestCase):
             internal_names_list('export -n \\\n  A\nexport -n \\\n  B\n')
 
     def test_is_parent_name(self):
-        for name in ('LC_ALL', 'http_proxy', 'XDG_RUNTIME_DIR', 'COMPOSE_FILE'):
+        for name in ('LC_ALL', 'http_proxy', 'XDG_RUNTIME_DIR', 'COMPOSE_FILE', 'REGISTRY_AUTH_FILE', 'BUILDAH_FORMAT',
+                     'STORAGE_DRIVER', 'GIT_DIR', 'GH_TOKEN', 'SSH_AUTH_SOCK', 'CODEX_HOME', 'CLAUDE_CODE_VERSION'):
             with self.subTest(name=name):
                 self.assertTrue(is_parent_name(name))
         # COMPOSE_OVERRIDE_ARGS は接頭辞が COMPOSE_ だが c3c の内部の配列（compose はこの名前を読まない）。
@@ -602,7 +653,9 @@ class C3cInternalNamesTests(unittest.TestCase):
 
     def test_compose_names_in_list_are_passed_by_prefix(self):
         # compose が読む名前のうち一覧にあるもの（ASSET_HASH・BASE_IMAGE）は、export を外しても、コマンドの前の代入で
-        # compose に届く。
+        # compose に届く。ここで見るのは、c3c のどこかにその名前の前の代入があることだけで、compose のどの呼び出しに
+        # 付いているかは見ない（build・検査用・本起動の呼び出しに届くことは、test_c3c_launch.py の
+        # test_parent_exports_of_internal_names_do_not_reach_children が偽の podman で確かめる）。
         compose_names = set()
         for path in REPO.glob('compose*.yml'):
             compose_names |= set(re.findall(r'\$\{(' + NAME + r')', path.read_text()))

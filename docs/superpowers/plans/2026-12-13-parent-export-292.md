@@ -346,3 +346,5 @@ plan-review の手順 7 に加えて行う。
 区分: 境界（`c3c` 本体が子のプロセスに渡す環境を変え、`docs/development-invariants.md` の不変条件を変えるため。計画・実装完了時・PR 後の 3 段の二重レビュー）
 
 推奨実装: Opus（ホストの Claude の新しいセッション）。判定順 3（取り出しの規則に境界事例が多く、Task 2 Step 3 で c3c が親の環境を読む件が見つかるなど、実装中に判断が残る見込み）で Claude。Sonnet でなく Opus にするのは、c3c の launcher が子に渡す環境という、セキュリティ境界にかかわる変更で、グローバル指示の「Opus を推す条件」に当たるため。Task 3 はホストの podman と承認者の端末が要るが、ホストの Claude のセッションで進められるので、判定順 4（Codex）には当たらない。実行方法は executing-plans（Task は 4 つで順に依存し、1 セッションに収まる）。
+
+実装: Opus（ホストの Claude の新しいセッション。jj1xgo 指定、2026-12-13。推奨と同じ。実行方法は executing-plans）

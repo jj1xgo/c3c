@@ -1332,7 +1332,8 @@ claude_project_record_content() {
 }
 
 # 置き場（mcp-approvals/claude-project）には state_dir_enter() で symlink を辿らずに入り、記録は入った先の一時ファイルから
-# mv -fT で置き換える（#284。-T を外さない: 記録の位置がディレクトリへの symlink でも、その中へ移さない）。
+# mv -fT で置き換える（#284。-T を外さない: 記録の位置がディレクトリへの symlink でも、その中へ移さない）。書き込みの間は
+# 信号を無視する（#301）。
 write_claude_project_record() {
   local hash="$1" tmp
   (
@@ -1342,6 +1343,9 @@ write_claude_project_record() {
       echo "ERROR: Claude project 設定の承認記録の置き場の途中（mcp-approvals か claude-project）が symlink かディレクトリでないか、入れません: $CLAUDE_PROJECT_APPROVAL_DIR" >&2
       exit 1
     }
+    # 一時ファイルを作ってから置き換えるまでは HUP・INT・TERM を無視する（#301。途中で止まって一時ファイルを置き場に残さない）。
+    # 無視はこの subshell の中だけ。INT は本体の trap が書き終えた後に起動を止める。
+    trap '' HUP INT TERM
     tmp=$(mktemp ./.tmp.XXXXXX) || exit 1
     trap 'rm -f -- "$tmp"' EXIT
     chmod 600 "$tmp" || exit 1
@@ -2789,7 +2793,7 @@ compute_mcp_state() {
 
 # MCP の承認記録を書く（#284）。置き場（mcp-approvals）には state_dir_enter() で symlink を辿らずに入り、記録は入った先の
 # 一時ファイルから mv -fT で置き換える（記録のファイルが symlink でも printf > で辿って書かない。-T を外さない: 記録の位置が
-# ディレクトリへの symlink でも、その中へ移さない）。書けなければ起動を止める。
+# ディレクトリへの symlink でも、その中へ移さない）。書き込みの間は信号を無視する（#301）。書けなければ起動を止める。
 write_mcp_approval_record() {
   local hash="$1" tmp
   (
@@ -2799,6 +2803,9 @@ write_mcp_approval_record() {
       echo "ERROR: MCP の承認記録の置き場の途中（mcp-approvals）が symlink かディレクトリでないか、入れません: $MCP_APPROVAL_STORE" >&2
       exit 1
     }
+    # 一時ファイルを作ってから置き換えるまでは HUP・INT・TERM を無視する（#301。途中で止まって一時ファイルを置き場に残さない）。
+    # 無視はこの subshell の中だけ。INT は本体の trap が書き終えた後に起動を止める。
+    trap '' HUP INT TERM
     tmp=$(mktemp ./.tmp.XXXXXX) || exit 1
     trap 'rm -f -- "$tmp"' EXIT
     chmod 600 "$tmp" || exit 1

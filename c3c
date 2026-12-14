@@ -2787,20 +2787,6 @@ compute_mcp_state() {
   fi
 }
 
-# MCP監査ゲートのTOFU（Trust On First Use）＋変更検知（#28）。
-# .mcp.json のstdio型サーバー定義（entrypoint.sh側のTTY確認対象）が前回承認時から
-# 変化していなければ、承認記録のハッシュをコンテナへ渡して entrypoint.sh 側の
-# TTY確認をスキップさせる。不一致・記録なしの場合はここで（-b のビルドより前に）
-# TTY確認を行い、拒否時の無駄なビルドを避ける。
-#
-# 迂回防止の設計:
-#   - 承認記録の格納パス（MCP_APPROVAL_STORE/RECORD）は load_env_file() より前に
-#     $HOME から直接算出し readonly にしてある。プロジェクト側 env が同名キーを
-#     書いても無視され警告が出る（#39）。
-#   - MCP_APPROVAL_FILE は本関数の全分岐の末尾で必ず export する。呼び出し元
-#     （compose.yml の ${MCP_APPROVAL_FILE:-/dev/null}）は env 経由の値を一切
-#     参照しないため、プロジェクト側が env に MCP_APPROVAL_FILE を書いても無視される。
-#   - 記録ファイルは compose.yml 側で :ro マウントする。コンテナ内から改変不可。
 # MCP の承認記録を書く（#284）。置き場（mcp-approvals）には state_dir_enter() で symlink を辿らずに入り、記録は入った先の
 # 一時ファイルから mv -fT で置き換える（記録のファイルが symlink でも printf > で辿って書かない。-T を外さない: 記録の位置が
 # ディレクトリへの symlink でも、その中へ移さない）。書けなければ起動を止める。
@@ -2825,6 +2811,20 @@ write_mcp_approval_record() {
   }
 }
 
+# MCP監査ゲートのTOFU（Trust On First Use）＋変更検知（#28）。
+# .mcp.json のstdio型サーバー定義（entrypoint.sh側のTTY確認対象）が前回承認時から
+# 変化していなければ、承認記録のハッシュをコンテナへ渡して entrypoint.sh 側の
+# TTY確認をスキップさせる。不一致・記録なしの場合はここで（-b のビルドより前に）
+# TTY確認を行い、拒否時の無駄なビルドを避ける。
+#
+# 迂回防止の設計:
+#   - 承認記録の格納パス（MCP_APPROVAL_STORE/RECORD）は load_env_file() より前に
+#     $HOME から直接算出し readonly にしてある。プロジェクト側 env が同名キーを
+#     書いても無視され警告が出る（#39）。
+#   - MCP_APPROVAL_FILE は本関数の全分岐の末尾で必ず export する。呼び出し元
+#     （compose.yml の ${MCP_APPROVAL_FILE:-/dev/null}）は env 経由の値を一切
+#     参照しないため、プロジェクト側が env に MCP_APPROVAL_FILE を書いても無視される。
+#   - 記録ファイルは compose.yml 側で :ro マウントする。コンテナ内から改変不可。
 check_mcp_approval() {
   MCP_APPROVAL_FILE=""
   compute_mcp_state

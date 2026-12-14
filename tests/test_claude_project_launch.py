@@ -18,6 +18,12 @@ from test_launch_preflight import LaunchCase
 
 HASH_A = 'a' * 64
 HASH_B = 'b' * 64
+SIG_MASK = (1 << 0) | (1 << 1) | (1 << 14)  # HUP・INT・TERM（SigIgn のビットは信号番号 - 1）
+# --clean <dir> のスキップの表示（#302）。rc 1 は入れない、rc 2 は見つからないか確かめられない。
+SKIP_UNSAFE_MCP = '置き場の途中（mcp-approvals）が symlink かディレクトリでないか、安全に入れないので、辿らずにスキップします。'
+SKIP_UNSAFE_CLAUDE = ('置き場の途中（mcp-approvals か claude-project）が symlink かディレクトリでないか、安全に入れないので、'
+                      '辿らずにスキップします。')
+SKIP_MISSING = '見つからないか、確かめられないのでスキップします。'
 
 
 def claude_protocol(hash_value=HASH_A, count=1, lines=None, extra=None):
@@ -54,6 +60,71 @@ class ClaudeProjectLaunchCase(LaunchCase):
         fake = self.bin / 'mv'
         fake.write_text(f'#!/bin/sh\ncase "$(pwd)" in */{directory_name}) exit 1 ;; esac\nexec {real_mv} "$@"\n')
         fake.chmod(0o755)
+
+    def signal_group_in_mktemp(self, directory_name, signame):
+        """cwd が directory_name で、引数が ./.tmp.XXXXXX の mktemp のときだけ、本物の mktemp で一時ファイルを作り、
+        自分では signame を無視にしてから自分のプロセスグループ（launcher を含む。run_launcher は setsid・
+        start_new_session で launcher をグループの先頭にする）へ signame を送り、作った名前を出す mktemp を置く（#301。
+        一時ファイルを作ってから名前を変数に入れるまでの間に信号が届く場面）。PATH に足す値を返す。"""
+        real = shlex.quote(shutil.which('mktemp'))
+        fake_bin = self.root / ('fake-mktemp-' + signame)
+        fake_bin.mkdir(exist_ok=True)
+        fake = fake_bin / 'mktemp'
+        fake.write_text('#!/bin/sh\n'
+                        f'case "$(pwd)" in */{directory_name}) ;; *) exec {real} "$@" ;; esac\n'
+                        f'[ "$*" = ./.tmp.XXXXXX ] || exec {real} "$@"\n'
+                        f'f=$({real} "$@") || exit 1\n'
+                        f"trap '' {signame}\n"
+                        f'kill -s {signame} 0\n'
+                        "printf '%s\\n' \"$f\"\n")
+        fake.chmod(0o755)
+        return str(fake_bin) + ':' + self.env['PATH']
+
+    def ignored_bits(self, sigign):
+        return sigign & SIG_MASK
+
+    def own_sigign(self):
+        """試験のプロセス自身の SigIgn（launcher は試験のプロセスの無視を受け継ぐ）。"""
+        with open('/proc/self/status') as handle:
+            return next(int(line.split(':', 1)[1].strip(), 16) for line in handle if line.startswith('SigIgn:'))
+
+    def record_od_sigign(self):
+        """呼ばれた時点の SigIgn を 1 行ずつ書き残してから本物の od を実行する od を置き、書き残す先を返す。
+        od は本起動の前の choose_main_run_name() が timeout を通さずに呼ぶ（#301。Claude の記録を書いた後、
+        prepare_launch_identity() が trap を掛け直す前に走る子）。"""
+        out = self.root / 'od-sigign'
+        real = shlex.quote(shutil.which('od'))
+        fake = self.bin / 'od'
+        fake.write_text('#!/bin/sh\n'
+                        f"sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$$/status >> {shlex.quote(str(out))}\n"
+                        f'exec {real} "$@"\n')
+        fake.chmod(0o755)
+        return out
+
+    def assert_record_survives_group_signal(self, directory_name, record, check_content):
+        # 信号ごとに、書き込みの途中（一時ファイルを作った直後）で launcher のグループに送る。記録は書き終わり、
+        # 一時ファイルは残らず、本起動へ進まない。INT は本体の trap が書き終えた後に rc 1 で止める。
+        bits = {'HUP': 1 << 0, 'INT': 1 << 1, 'TERM': 1 << 14}
+        for sig in ('HUP', 'TERM', 'INT'):
+            with self.subTest(sig=sig):
+                if self.own_sigign() & bits[sig]:
+                    # nohup の下などで試験のプロセスが既に無視していると、launcher も受け継いで止まらない
+                    self.skipTest(f'試験のプロセスが {sig} を無視している（受け継ぐと launcher が止まらない）')
+                if record.parent.is_dir():
+                    for left in record.parent.glob('.tmp.*'):
+                        left.unlink()
+                record.unlink(missing_ok=True)
+                path = self.signal_group_in_mktemp(directory_name, sig)
+                result = self.launch(tty=True, answer='y', env_extra={'PATH': path})
+                # 先に一時ファイルを見る（直す前の失敗が、残ったことで出るように）
+                self.assertEqual(list(record.parent.glob('.tmp.*')), [], result.stderr)
+                check_content(record.read_text())
+                self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+                self.assertEqual(self.main_runs(), [])
+                if sig == 'INT':
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
 
 
 class GateSelectionTests(ClaudeProjectLaunchCase):
@@ -301,6 +372,26 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         self.assertEqual(list(record.parent.glob('.tmp.*')), [])
         self.assertEqual(self.main_runs(), [])
 
+    def test_claude_record_write_survives_group_signal(self):
+        # #301: 書き込みの途中で launcher のグループに HUP・TERM・INT が届いても、一時ファイルを置き場に残さない。
+        def check(text):
+            self.assertEqual(json.loads(text), {'protocol_version': 1, 'hash': HASH_A})
+        self.assert_record_survives_group_signal('claude-project', self.claude_record(), check)
+
+    def test_claude_record_write_does_not_leak_signal_ignore(self):
+        # #301: Claude の記録を書いた後、prepare_launch_identity() が trap を掛け直す前に走る子（choose_main_run_name()
+        # の od）が、試験のプロセスより多く HUP・INT・TERM を無視していない。書き込みの間の無視は subshell の中だけ。
+        out = self.record_od_sigign()
+        result = self.launch(tty=True, answer='y')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.claude_record().is_file())
+        self.assertEqual(len(self.main_runs()), 1)
+        lines = out.read_text().split()
+        self.assertGreaterEqual(len(lines), 1)
+        own = self.ignored_bits(self.own_sigign())
+        for line in lines:
+            self.assertEqual(self.ignored_bits(int(line, 16)), own, line)
+
 
 class CleanTests(ClaudeProjectLaunchCase):
     def test_clean_project_removes_record_and_keeps_others(self):
@@ -457,13 +548,39 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.outside_tree(outside), before)
                 claude_line = self.clean_result(result.stdout, 'Claude project 設定の承認記録')
-                self.assertIn('辿らずにスキップします', claude_line)
+                self.assertEqual(claude_line, SKIP_UNSAFE_CLAUDE)
                 if case != 'swapped-claude-project':
-                    self.assertIn('辿らずにスキップします', self.clean_result(result.stdout, 'MCP 承認記録'))
+                    self.assertEqual(self.clean_result(result.stdout, 'MCP 承認記録'), SKIP_UNSAFE_MCP)
                 if case == 'file':
                     self.assertEqual(self.store.read_text(), 'not a dir\n')
                 else:
                     self.assertTrue(marker.exists(), '差し替えが起きていない')
+
+    def test_clean_shows_reason_when_store_missing_or_unenterable(self):
+        # #302: 置き場（mcp-approvals）が無いときは rc 2 の表示、実体のディレクトリでも入れないときは rc 1 の表示を出し、
+        # どちらも消さずに rc 0 で続ける。
+        with self.subTest(case='missing'):
+            self.reset_store()
+            self.store.parent.mkdir(parents=True, exist_ok=True)
+            result = self.run_launcher('--clean', str(self.proj))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.clean_result(result.stdout, 'MCP 承認記録'), SKIP_MISSING)
+            self.assertEqual(self.clean_result(result.stdout, 'Claude project 設定の承認記録'), SKIP_MISSING)
+        with self.subTest(case='unenterable'):
+            if os.geteuid() == 0:
+                self.skipTest('root は検索権限の無いディレクトリにも入れる')
+            self.reset_store()
+            self.store.mkdir(parents=True)
+            record = self.store / self.project_name()
+            record.write_text('a' * 64)
+            self.store.chmod(0o000)
+            self.addCleanup(self.store.chmod, 0o700)
+            result = self.run_launcher('--clean', str(self.proj))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.clean_result(result.stdout, 'MCP 承認記録'), SKIP_UNSAFE_MCP)
+            self.assertEqual(self.clean_result(result.stdout, 'Claude project 設定の承認記録'), SKIP_UNSAFE_CLAUDE)
+            self.store.chmod(0o700)
+            self.assertEqual(record.read_text(), 'a' * 64)
 
     def test_claude_record_leaf_dir_symlink_is_replaced_not_followed(self):
         # 記録の位置を外のディレクトリへの symlink にする。mv -T なら外へ移さず、リンクを記録で置き換える。
@@ -590,6 +707,32 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
         self.assertEqual(record.read_text(), '0' * 64)
         self.assertEqual(list(self.store.glob('.tmp.*')), [])
         self.assertEqual(self.main_runs(), [])
+
+    def test_mcp_record_write_survives_group_signal(self):
+        # #301: MCP の記録でも、書き込みの途中の HUP・TERM・INT で一時ファイルを置き場に残さない。
+        self.use_mcp()
+
+        def check(text):
+            self.assertRegex(text, r'\A[0-9a-f]{64}\Z')
+        self.assert_record_survives_group_signal('mcp-approvals', self.store / self.project_name(), check)
+
+    def test_signal_ignore_does_not_leak_to_later_commands(self):
+        # #301: 書き込みの間の信号の無視は subshell の中だけ。書いた後に動く検査用コンテナと本起動（どちらも fake
+        # podman の呼び出し）が、試験のプロセスより多く HUP・INT・TERM を無視していない（nohup の下でも誤らないよう、
+        # 試験のプロセスと比べる）。本起動の後の後始末（cleanup_main_run()）は意図して信号を無視するので、見るのは
+        # 本起動の呼び出しまで。timeout を通す呼び出し（podman ps・stop）は、timeout が受け継いだ TERM の無視を外す
+        # ので比べない。
+        self.use_mcp()
+        result = self.launch(tty=True, answer='y')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.store / self.project_name()).is_file())
+        self.assertGreaterEqual(len(self.preflight_calls()), 1)
+        (main_run,) = self.main_runs()
+        own = self.own_sigign()
+        for call in self.calls[:self.calls.index(main_run) + 1]:
+            if call['args'][0] in ('ps', 'stop'):
+                continue
+            self.assertEqual(self.ignored_bits(call['sigign']), self.ignored_bits(own), call['args'])
 
     def test_clean_project_removes_mcp_record_and_keeps_others(self):
         self.store.mkdir(parents=True)

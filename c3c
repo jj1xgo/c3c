@@ -412,11 +412,12 @@ clean_all() {
 # --clean <dir> で、state ディレクトリの下の置き場から 1 つを消す（#284）。引数は表示名、表示するパス、file か tree、消す相対名、
 # 入る段の名前。置き場には state_dir_enter() で symlink を辿らずに入り、入った先の相対名を消す。file は rm -f（承認の記録。記録の
 # 位置が symlink ならリンクだけを消し、実体のディレクトリなら消さない）、tree は rm -rf（身元情報の置き場）。途中の段が symlink か
-# ディレクトリでなければ辿らずにスキップする。常に rc 0。
+# ディレクトリでないか安全に入れなければ（state_dir_enter() の rc 1）辿らずに、置き場が見つからないか確かめられなければ（rc 2）
+# そのままスキップする（#302）。常に rc 0。
 clean_state_entry() {
   local label="$1" shown="$2" kind="$3" target="$4" entry_rc=0 parts="" part
   shift 4
-  for part in "$@"; do parts="${parts:+${parts}か}$part"; done
+  for part in "$@"; do parts="${parts:+${parts} か }$part"; done
   echo "${label}を削除します: $shown"
   ( state_dir_enter 0 "$@" || exit $?
     if [[ "$kind" == tree ]]; then
@@ -426,9 +427,9 @@ clean_state_entry() {
     fi ) 2>/dev/null || entry_rc=$?
   case $entry_rc in
     0) echo "削除しました。" ;;
-    2) echo "見つからないのでスキップします。" ;;
+    2) echo "見つからないか、確かめられないのでスキップします。" ;;
     3) echo "削除できないのでスキップします。" ;;
-    *) echo "置き場の途中（$parts）が symlink かディレクトリでないので、辿らずにスキップします。" ;;
+    *) echo "置き場の途中（$parts）が symlink かディレクトリでないか、安全に入れないので、辿らずにスキップします。" ;;
   esac
   return 0
 }
@@ -1332,7 +1333,8 @@ claude_project_record_content() {
 }
 
 # 置き場（mcp-approvals/claude-project）には state_dir_enter() で symlink を辿らずに入り、記録は入った先の一時ファイルから
-# mv -fT で置き換える（#284。-T を外さない: 記録の位置がディレクトリへの symlink でも、その中へ移さない）。
+# mv -fT で置き換える（#284。-T を外さない: 記録の位置がディレクトリへの symlink でも、その中へ移さない）。書き込みの間は
+# 信号を無視する（#301）。
 write_claude_project_record() {
   local hash="$1" tmp
   (
@@ -1342,6 +1344,9 @@ write_claude_project_record() {
       echo "ERROR: Claude project 設定の承認記録の置き場の途中（mcp-approvals か claude-project）が symlink かディレクトリでないか、入れません: $CLAUDE_PROJECT_APPROVAL_DIR" >&2
       exit 1
     }
+    # 一時ファイルを作ってから置き換えるまでは HUP・INT・TERM を無視する（#301。途中で止まって一時ファイルを置き場に残さない）。
+    # 無視はこの subshell の中だけ。INT は本体の trap が書き終えた後に起動を止める。
+    trap '' HUP INT TERM
     tmp=$(mktemp ./.tmp.XXXXXX) || exit 1
     trap 'rm -f -- "$tmp"' EXIT
     chmod 600 "$tmp" || exit 1
@@ -2787,6 +2792,33 @@ compute_mcp_state() {
   fi
 }
 
+# MCP の承認記録を書く（#284）。置き場（mcp-approvals）には state_dir_enter() で symlink を辿らずに入り、記録は入った先の
+# 一時ファイルから mv -fT で置き換える（記録のファイルが symlink でも printf > で辿って書かない。-T を外さない: 記録の位置が
+# ディレクトリへの symlink でも、その中へ移さない）。書き込みの間は信号を無視する（#301）。書けなければ起動を止める。
+write_mcp_approval_record() {
+  local hash="$1" tmp
+  (
+    umask 077
+    mkdir -p -- "$CC_STATE_DIR" || exit 1
+    state_dir_enter 1 mcp-approvals || {
+      echo "ERROR: MCP の承認記録の置き場の途中（mcp-approvals）が symlink かディレクトリでないか、入れません: $MCP_APPROVAL_STORE" >&2
+      exit 1
+    }
+    # 一時ファイルを作ってから置き換えるまでは HUP・INT・TERM を無視する（#301。途中で止まって一時ファイルを置き場に残さない）。
+    # 無視はこの subshell の中だけ。INT は本体の trap が書き終えた後に起動を止める。
+    trap '' HUP INT TERM
+    tmp=$(mktemp ./.tmp.XXXXXX) || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    chmod 600 "$tmp" || exit 1
+    printf '%s' "$hash" >| "$tmp" || exit 1
+    mv -fT -- "$tmp" "./$PROJECT_NAME" || exit 1
+    trap - EXIT
+  ) || {
+    echo "ERROR: MCP の承認記録を書けません: $MCP_APPROVAL_RECORD。起動を中止します" >&2
+    exit 1
+  }
+}
+
 # MCP監査ゲートのTOFU（Trust On First Use）＋変更検知（#28）。
 # .mcp.json のstdio型サーバー定義（entrypoint.sh側のTTY確認対象）が前回承認時から
 # 変化していなければ、承認記録のハッシュをコンテナへ渡して entrypoint.sh 側の
@@ -2801,30 +2833,6 @@ compute_mcp_state() {
 #     （compose.yml の ${MCP_APPROVAL_FILE:-/dev/null}）は env 経由の値を一切
 #     参照しないため、プロジェクト側が env に MCP_APPROVAL_FILE を書いても無視される。
 #   - 記録ファイルは compose.yml 側で :ro マウントする。コンテナ内から改変不可。
-# MCP の承認記録を書く（#284）。置き場（mcp-approvals）には state_dir_enter() で symlink を辿らずに入り、記録は入った先の
-# 一時ファイルから mv -fT で置き換える（記録のファイルが symlink でも printf > で辿って書かない。-T を外さない: 記録の位置が
-# ディレクトリへの symlink でも、その中へ移さない）。書けなければ起動を止める。
-write_mcp_approval_record() {
-  local hash="$1" tmp
-  (
-    umask 077
-    mkdir -p -- "$CC_STATE_DIR" || exit 1
-    state_dir_enter 1 mcp-approvals || {
-      echo "ERROR: MCP の承認記録の置き場の途中（mcp-approvals）が symlink かディレクトリでないか、入れません: $MCP_APPROVAL_STORE" >&2
-      exit 1
-    }
-    tmp=$(mktemp ./.tmp.XXXXXX) || exit 1
-    trap 'rm -f -- "$tmp"' EXIT
-    chmod 600 "$tmp" || exit 1
-    printf '%s' "$hash" >| "$tmp" || exit 1
-    mv -fT -- "$tmp" "./$PROJECT_NAME" || exit 1
-    trap - EXIT
-  ) || {
-    echo "ERROR: MCP の承認記録を書けません: $MCP_APPROVAL_RECORD。起動を中止します" >&2
-    exit 1
-  }
-}
-
 check_mcp_approval() {
   MCP_APPROVAL_FILE=""
   compute_mcp_state

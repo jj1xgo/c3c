@@ -44,6 +44,11 @@ record = {'args': args, 'stdin': stdin,
           'env': {k: os.environ.get(k) for k in ('MCP_APPROVAL_FILE', 'CODEX_DIR', 'CC_CLAUDE_START_MODE',
                                                   'CLAUDE_PROJECT_APPROVAL_FILE', 'CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF',
                                                   'C3C_LAUNCH_IDENTITY_FILE')}}
+# #301: 呼ばれた時点で無視している信号（/proc/self/status の SigIgn）。承認の記録を書く間の無視が漏れていないかを見る。
+with open('/proc/self/status') as handle:
+    for line in handle:
+        if line.startswith('SigIgn:'):
+            record['sigign'] = int(line.split(':', 1)[1].strip(), 16)
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
 is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):

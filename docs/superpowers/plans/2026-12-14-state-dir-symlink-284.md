@@ -564,3 +564,7 @@ push して PR を作る選択肢を選ぶ。push の前に承認者に確かめ
 区分: 境界（セキュリティ境界。state ディレクトリの外へ効く作成・`chmod`・削除・上書きを止め、`docs/development-invariants.md` の不変条件を変えるため。計画・実装完了時・PR 後の 3 段の二重レビュー）
 
 推奨実装: Opus（ホストの Claude の新しいセッション。handover で渡す）。判定順の 1〜5 には当たらず 6 で Claude だが、Sonnet でなく Opus にするのは、セキュリティ境界の変更でグローバル指示の「Opus を推す条件」に当たるため。Codex は c3c では専らレビュアーとして使う（2026-11-06 jj1xgo の方針）。実行方法は executing-plans（Task が 5 つで、Task 2・3 が `state_dir_enter()`・`clean_state_entry()`・試験の補助を通じて前の Task に依存し、1 セッションに収まるため）。Task 4 Step 3 はホストの podman と承認者の端末が要るので、ホストのセッションで行う。
+
+計画の承認: jj1xgo が計画を承認（2026-12-14、Plan Mode の終了）。
+
+実装: Opus（ホストの Claude の新しいセッション。handover で渡し、executing-plans で進める。jj1xgo 指定、2026-12-14）

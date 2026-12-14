@@ -412,11 +412,12 @@ clean_all() {
 # --clean <dir> で、state ディレクトリの下の置き場から 1 つを消す（#284）。引数は表示名、表示するパス、file か tree、消す相対名、
 # 入る段の名前。置き場には state_dir_enter() で symlink を辿らずに入り、入った先の相対名を消す。file は rm -f（承認の記録。記録の
 # 位置が symlink ならリンクだけを消し、実体のディレクトリなら消さない）、tree は rm -rf（身元情報の置き場）。途中の段が symlink か
-# ディレクトリでなければ辿らずにスキップする。常に rc 0。
+# ディレクトリでないか安全に入れなければ（state_dir_enter() の rc 1）辿らずに、置き場が見つからないか確かめられなければ（rc 2）
+# そのままスキップする（#302）。常に rc 0。
 clean_state_entry() {
   local label="$1" shown="$2" kind="$3" target="$4" entry_rc=0 parts="" part
   shift 4
-  for part in "$@"; do parts="${parts:+${parts}か}$part"; done
+  for part in "$@"; do parts="${parts:+${parts} か }$part"; done
   echo "${label}を削除します: $shown"
   ( state_dir_enter 0 "$@" || exit $?
     if [[ "$kind" == tree ]]; then
@@ -426,9 +427,9 @@ clean_state_entry() {
     fi ) 2>/dev/null || entry_rc=$?
   case $entry_rc in
     0) echo "削除しました。" ;;
-    2) echo "見つからないのでスキップします。" ;;
+    2) echo "見つからないか、確かめられないのでスキップします。" ;;
     3) echo "削除できないのでスキップします。" ;;
-    *) echo "置き場の途中（$parts）が symlink かディレクトリでないので、辿らずにスキップします。" ;;
+    *) echo "置き場の途中（$parts）が symlink かディレクトリでないか、安全に入れないので、辿らずにスキップします。" ;;
   esac
   return 0
 }

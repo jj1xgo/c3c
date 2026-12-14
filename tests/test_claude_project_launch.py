@@ -19,6 +19,11 @@ from test_launch_preflight import LaunchCase
 HASH_A = 'a' * 64
 HASH_B = 'b' * 64
 SIG_MASK = (1 << 0) | (1 << 1) | (1 << 14)  # HUP・INT・TERM（SigIgn のビットは信号番号 - 1）
+# --clean <dir> のスキップの表示（#302）。rc 1 は入れない、rc 2 は見つからないか確かめられない。
+SKIP_UNSAFE_MCP = '置き場の途中（mcp-approvals）が symlink かディレクトリでないか、安全に入れないので、辿らずにスキップします。'
+SKIP_UNSAFE_CLAUDE = ('置き場の途中（mcp-approvals か claude-project）が symlink かディレクトリでないか、安全に入れないので、'
+                      '辿らずにスキップします。')
+SKIP_MISSING = '見つからないか、確かめられないのでスキップします。'
 
 
 def claude_protocol(hash_value=HASH_A, count=1, lines=None, extra=None):
@@ -507,13 +512,39 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.outside_tree(outside), before)
                 claude_line = self.clean_result(result.stdout, 'Claude project 設定の承認記録')
-                self.assertIn('辿らずにスキップします', claude_line)
+                self.assertEqual(claude_line, SKIP_UNSAFE_CLAUDE)
                 if case != 'swapped-claude-project':
-                    self.assertIn('辿らずにスキップします', self.clean_result(result.stdout, 'MCP 承認記録'))
+                    self.assertEqual(self.clean_result(result.stdout, 'MCP 承認記録'), SKIP_UNSAFE_MCP)
                 if case == 'file':
                     self.assertEqual(self.store.read_text(), 'not a dir\n')
                 else:
                     self.assertTrue(marker.exists(), '差し替えが起きていない')
+
+    def test_clean_shows_reason_when_store_missing_or_unenterable(self):
+        # #302: 置き場（mcp-approvals）が無いときは rc 2 の表示、実体のディレクトリでも入れないときは rc 1 の表示を出し、
+        # どちらも消さずに rc 0 で続ける。
+        with self.subTest(case='missing'):
+            self.reset_store()
+            self.store.parent.mkdir(parents=True, exist_ok=True)
+            result = self.run_launcher('--clean', str(self.proj))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.clean_result(result.stdout, 'MCP 承認記録'), SKIP_MISSING)
+            self.assertEqual(self.clean_result(result.stdout, 'Claude project 設定の承認記録'), SKIP_MISSING)
+        with self.subTest(case='unenterable'):
+            if os.geteuid() == 0:
+                self.skipTest('root は検索権限の無いディレクトリにも入れる')
+            self.reset_store()
+            self.store.mkdir(parents=True)
+            record = self.store / self.project_name()
+            record.write_text('a' * 64)
+            self.store.chmod(0o000)
+            self.addCleanup(self.store.chmod, 0o700)
+            result = self.run_launcher('--clean', str(self.proj))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.clean_result(result.stdout, 'MCP 承認記録'), SKIP_UNSAFE_MCP)
+            self.assertEqual(self.clean_result(result.stdout, 'Claude project 設定の承認記録'), SKIP_UNSAFE_CLAUDE)
+            self.store.chmod(0o700)
+            self.assertEqual(record.read_text(), 'a' * 64)
 
     def test_claude_record_leaf_dir_symlink_is_replaced_not_followed(self):
         # 記録の位置を外のディレクトリへの symlink にする。mv -T なら外へ移さず、リンクを記録で置き換える。

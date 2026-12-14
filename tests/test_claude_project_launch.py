@@ -66,7 +66,7 @@ class ClaudeProjectLaunchCase(LaunchCase):
         自分では signame を無視にしてから自分のプロセスグループ（launcher を含む。run_launcher は setsid・
         start_new_session で launcher をグループの先頭にする）へ signame を送り、作った名前を出す mktemp を置く（#301。
         一時ファイルを作ってから名前を変数に入れるまでの間に信号が届く場面）。PATH に足す値を返す。"""
-        real = shutil.which('mktemp')
+        real = shlex.quote(shutil.which('mktemp'))
         fake_bin = self.root / ('fake-mktemp-' + signame)
         fake_bin.mkdir(exist_ok=True)
         fake = fake_bin / 'mktemp'
@@ -83,11 +83,33 @@ class ClaudeProjectLaunchCase(LaunchCase):
     def ignored_bits(self, sigign):
         return sigign & SIG_MASK
 
+    def own_sigign(self):
+        """試験のプロセス自身の SigIgn（launcher は試験のプロセスの無視を受け継ぐ）。"""
+        with open('/proc/self/status') as handle:
+            return next(int(line.split(':', 1)[1].strip(), 16) for line in handle if line.startswith('SigIgn:'))
+
+    def record_od_sigign(self):
+        """呼ばれた時点の SigIgn を 1 行ずつ書き残してから本物の od を実行する od を置き、書き残す先を返す。
+        od は本起動の前の choose_main_run_name() が timeout を通さずに呼ぶ（#301。Claude の記録を書いた後、
+        prepare_launch_identity() が trap を掛け直す前に走る子）。"""
+        out = self.root / 'od-sigign'
+        real = shlex.quote(shutil.which('od'))
+        fake = self.bin / 'od'
+        fake.write_text('#!/bin/sh\n'
+                        f"sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$$/status >> {shlex.quote(str(out))}\n"
+                        f'exec {real} "$@"\n')
+        fake.chmod(0o755)
+        return out
+
     def assert_record_survives_group_signal(self, directory_name, record, check_content):
         # 信号ごとに、書き込みの途中（一時ファイルを作った直後）で launcher のグループに送る。記録は書き終わり、
         # 一時ファイルは残らず、本起動へ進まない。INT は本体の trap が書き終えた後に rc 1 で止める。
+        bits = {'HUP': 1 << 0, 'INT': 1 << 1, 'TERM': 1 << 14}
         for sig in ('HUP', 'TERM', 'INT'):
             with self.subTest(sig=sig):
+                if self.own_sigign() & bits[sig]:
+                    # nohup の下などで試験のプロセスが既に無視していると、launcher も受け継いで止まらない
+                    self.skipTest(f'試験のプロセスが {sig} を無視している（受け継ぐと launcher が止まらない）')
                 if record.parent.is_dir():
                     for left in record.parent.glob('.tmp.*'):
                         left.unlink()
@@ -355,6 +377,20 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         def check(text):
             self.assertEqual(json.loads(text), {'protocol_version': 1, 'hash': HASH_A})
         self.assert_record_survives_group_signal('claude-project', self.claude_record(), check)
+
+    def test_claude_record_write_does_not_leak_signal_ignore(self):
+        # #301: Claude の記録を書いた後、prepare_launch_identity() が trap を掛け直す前に走る子（choose_main_run_name()
+        # の od）が、試験のプロセスより多く HUP・INT・TERM を無視していない。書き込みの間の無視は subshell の中だけ。
+        out = self.record_od_sigign()
+        result = self.launch(tty=True, answer='y')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.claude_record().is_file())
+        self.assertEqual(len(self.main_runs()), 1)
+        lines = out.read_text().split()
+        self.assertGreaterEqual(len(lines), 1)
+        own = self.ignored_bits(self.own_sigign())
+        for line in lines:
+            self.assertEqual(self.ignored_bits(int(line, 16)), own, line)
 
 
 class CleanTests(ClaudeProjectLaunchCase):
@@ -684,16 +720,18 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
         # #301: 書き込みの間の信号の無視は subshell の中だけ。書いた後に動く検査用コンテナと本起動（どちらも fake
         # podman の呼び出し）が、試験のプロセスより多く HUP・INT・TERM を無視していない（nohup の下でも誤らないよう、
         # 試験のプロセスと比べる）。本起動の後の後始末（cleanup_main_run()）は意図して信号を無視するので、見るのは
-        # 本起動の呼び出しまで。
+        # 本起動の呼び出しまで。timeout を通す呼び出し（podman ps・stop）は、timeout が受け継いだ TERM の無視を外す
+        # ので比べない。
         self.use_mcp()
         result = self.launch(tty=True, answer='y')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.store / self.project_name()).is_file())
         self.assertGreaterEqual(len(self.preflight_calls()), 1)
         (main_run,) = self.main_runs()
-        with open('/proc/self/status') as handle:
-            own = next(int(line.split(':', 1)[1].strip(), 16) for line in handle if line.startswith('SigIgn:'))
+        own = self.own_sigign()
         for call in self.calls[:self.calls.index(main_run) + 1]:
+            if call['args'][0] in ('ps', 'stop'):
+                continue
             self.assertEqual(self.ignored_bits(call['sigign']), self.ignored_bits(own), call['args'])
 
     def test_clean_project_removes_mcp_record_and_keeps_others(self):

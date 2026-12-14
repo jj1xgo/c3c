@@ -42,17 +42,17 @@ export -n \
   approval_store arg argc args auth_json_perm b bad base boundary_keys_found build_epoch c candidate candidates \
   cfg cfg_real chain codex_cachebust codex_dir_logical codex_dir_perm codex_dir_real codex_homes codex_real_msg \
   codex_value combined comp config_rc content_hash create created credentials credentials_mids cur current_hash \
-  current_ref d dir dir_forms dir_ids dir_mids exists_rc expected export_dir_perm extra f fail fail_names \
+  current_ref d dir dir_forms dir_ids dir_mids entry_rc exists_rc expected export_dir_perm extra f fail fail_names \
   fallback fetch_rc file files fixed form forms_rc found fp fp_desc fp_json from_ledger from_ledger_flags \
-  gh_meta grep_rc grep_status hash home home_target hops host_codex_home host_home i id identity_rc \
+  gh_meta grep_rc grep_status hash home home_target hops host_codex_home host_home i id \
   identity_store image_args image_check_tmp image_desc image_exists_rc image_json image_rc img_desc info \
   info_prefix inner input item key kind label launcher_path layout ledger_fd ledger_tmp leftover leftover_bytes \
   legacy_path line link links mcp_config mcp_confirm mid mine n name new new_path next nf_key node_value \
-  normalized now old origin_text other other_real out outer override own p pair part pass path phase pin_file \
+  normalized now old origin_text other other_real out outer override own p pair part parts pass path phase pin_file \
   preference_store project project_confirm project_count project_err project_hash project_out project_rc \
   protected protected_mids q_new q_old rand rc real real_home real_relative recorded recorded_base_image \
   recorded_hash recorded_ref ref relative removed_setting_rc repo resolve_rc resolved rest ro_source ro_spelled \
-  ro_target run_rc rw_source rw_spelled rw_target secret_file secret_file_perm secrets_dir_perm sibling snapshot \
+  ro_target run_rc rw_source rw_spelled rw_target secret_file secret_file_perm secrets_dir_perm shown sibling snapshot \
   source source_path spelled stamp stdio_json summary_lines support tail target targets tmp unresolved usage v \
   v_layout v_managed v_mode value vbi_kind vbi_path vbi_rc vbi_target want warn warn_prefix wd what word y
 trap 'exit 1' INT
@@ -409,6 +409,30 @@ clean_all() {
   podman image prune -f
 }
 
+# --clean <dir> で、state ディレクトリの下の置き場から 1 つを消す（#284）。引数は表示名、表示するパス、file か tree、消す相対名、
+# 入る段の名前。置き場には state_dir_enter() で symlink を辿らずに入り、入った先の相対名を消す。file は rm -f（承認の記録。記録の
+# 位置が symlink ならリンクだけを消し、実体のディレクトリなら消さない）、tree は rm -rf（身元情報の置き場）。途中の段が symlink か
+# ディレクトリでなければ辿らずにスキップする。常に rc 0。
+clean_state_entry() {
+  local label="$1" shown="$2" kind="$3" target="$4" entry_rc=0 parts="" part
+  shift 4
+  for part in "$@"; do parts="${parts:+${parts}か}$part"; done
+  echo "${label}を削除します: $shown"
+  ( state_dir_enter 0 "$@" || exit $?
+    if [[ "$kind" == tree ]]; then
+      rm -rf -- "./$target" || exit 3
+    else
+      rm -f -- "./$target" || exit 3
+    fi ) 2>/dev/null || entry_rc=$?
+  case $entry_rc in
+    0) echo "削除しました。" ;;
+    2) echo "見つからないのでスキップします。" ;;
+    3) echo "削除できないのでスキップします。" ;;
+    *) echo "置き場の途中（$parts）が symlink かディレクトリでないので、辿らずにスキップします。" ;;
+  esac
+  return 0
+}
+
 # 現在のターゲットプロジェクト（$IMAGE_NAME / $PROJECT_NAME / $BUILD_CONTEXT_DIR）分のみを削除する。
 clean_project() {
   echo "イメージを削除します: $IMAGE_NAME"
@@ -419,20 +443,11 @@ clean_project() {
   rm -rf "$BUILD_CONTEXT_DIR" && echo "削除しました。" || echo "見つからないのでスキップします。"
   echo "MCP 承認記録を削除します: $MCP_APPROVAL_RECORD"
   rm -f "$MCP_APPROVAL_RECORD" && echo "削除しました。" || echo "見つからないのでスキップします。"
-  echo "Claude project 設定の承認記録を削除します: $CLAUDE_PROJECT_APPROVAL_RECORD"
-  rm -f "$CLAUDE_PROJECT_APPROVAL_RECORD" && echo "削除しました。" || echo "見つからないのでスキップします。"
+  # 承認の記録の置き場（mcp-approvals/claude-project）は clean_state_entry() で symlink を辿らずに入って消す（#284）。
+  clean_state_entry "Claude project 設定の承認記録" "$CLAUDE_PROJECT_APPROVAL_RECORD" file "$PROJECT_NAME.json" mcp-approvals claude-project
   # 起動の身元情報（#281）は本起動の後に消すが、SIGKILL などで残ったものをこのプロジェクトの置き場ごと消す（他プロジェクトは残す）。
-  # launch-identity には state_dir_enter() で symlink を辿らずに入り、その中の <PROJECT_NAME> を消す（symlink ならリンクだけ）。
-  echo "起動の身元情報の置き場を削除します: $LAUNCH_IDENTITY_DIR"
-  local identity_rc=0
-  ( state_dir_enter 0 launch-identity || exit $?
-    rm -rf -- "./$PROJECT_NAME" || exit 3 ) 2>/dev/null || identity_rc=$?
-  case $identity_rc in
-    0) echo "削除しました。" ;;
-    2) echo "見つからないのでスキップします。" ;;
-    3) echo "削除できないのでスキップします。" ;;
-    *) echo "置き場の途中（launch-identity）が symlink かディレクトリでないので、辿らずにスキップします。" ;;
-  esac
+  # launch-identity には clean_state_entry() で symlink を辿らずに入り、その中の <PROJECT_NAME> を消す（symlink ならリンクだけ）。
+  clean_state_entry "起動の身元情報の置き場" "$LAUNCH_IDENTITY_DIR" tree "$PROJECT_NAME" launch-identity
   if [[ -f "$CC_LEDGER_FILE" ]]; then
     echo "起動台帳から $WORKING_DIR を削除します: $CC_LEDGER_FILE"
     # 一時台帳は毎回別名・生成時から所有者のみ。旧版の固定 .tmp は再利用しない。
@@ -1317,17 +1332,22 @@ claude_project_record_content() {
   printf '{"protocol_version":%s,"hash":"%s"}\n' "$CLAUDE_PROJECT_AUDIT_PROTOCOL_VERSION" "$1"
 }
 
+# 置き場（mcp-approvals/claude-project）には state_dir_enter() で symlink を辿らずに入り、記録は入った先の一時ファイルから
+# mv -fT で置き換える（#284。-T を外さない: 記録の位置がディレクトリへの symlink でも、その中へ移さない）。
 write_claude_project_record() {
   local hash="$1" tmp
   (
     umask 077
-    mkdir -p "$CLAUDE_PROJECT_APPROVAL_DIR" || exit 1
-    chmod 700 "$MCP_APPROVAL_STORE" "$CLAUDE_PROJECT_APPROVAL_DIR" || exit 1
-    tmp=$(mktemp "$CLAUDE_PROJECT_APPROVAL_DIR/.tmp.XXXXXX") || exit 1
+    mkdir -p -- "$CC_STATE_DIR" || exit 1
+    state_dir_enter 1 mcp-approvals claude-project || {
+      echo "ERROR: Claude project 設定の承認記録の置き場の途中（mcp-approvals か claude-project）が symlink かディレクトリでないか、入れません: $CLAUDE_PROJECT_APPROVAL_DIR" >&2
+      exit 1
+    }
+    tmp=$(mktemp ./.tmp.XXXXXX) || exit 1
     trap 'rm -f -- "$tmp"' EXIT
     chmod 600 "$tmp" || exit 1
     claude_project_record_content "$hash" > "$tmp" || exit 1
-    mv -f -- "$tmp" "$CLAUDE_PROJECT_APPROVAL_RECORD" || exit 1
+    mv -fT -- "$tmp" "./$PROJECT_NAME.json" || exit 1
     trap - EXIT
   ) || {
     echo "ERROR: Claude project 設定の承認記録を書けません: $CLAUDE_PROJECT_APPROVAL_RECORD。起動を中止します" >&2

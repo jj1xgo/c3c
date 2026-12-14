@@ -8,7 +8,9 @@ tests/test_launch_preflight.py の LaunchCase（隔離 HOME・fixture project・
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import stat
 import sys
 import unittest
 
@@ -45,6 +47,13 @@ class ClaudeProjectLaunchCase(LaunchCase):
 
     def launch(self, **kwargs):
         return self.run_launcher(str(self.proj), **kwargs)
+
+    def fail_mv_in(self, directory_name):
+        """cwd が directory_name のディレクトリのときだけ失敗する mv を PATH の先に置く（c3c は入った先で相対パスの mv を呼ぶ）。"""
+        real_mv = shutil.which('mv')
+        fake = self.bin / 'mv'
+        fake.write_text(f'#!/bin/sh\ncase "$(pwd)" in */{directory_name}) exit 1 ;; esac\nexec {real_mv} "$@"\n')
+        fake.chmod(0o755)
 
 
 class GateSelectionTests(ClaudeProjectLaunchCase):
@@ -285,10 +294,7 @@ class ApprovalTests(ClaudeProjectLaunchCase):
 
     def test_record_write_failure_keeps_old_record_and_cleans_temp(self):
         record = self.approve_claude(HASH_B)
-        real_mv = shutil.which('mv')
-        fake = self.bin / 'mv'
-        fake.write_text(f'#!/bin/sh\ncase "$*" in *claude-project*) exit 1 ;; esac\nexec {real_mv} "$@"\n')
-        fake.chmod(0o755)
+        self.fail_mv_in('claude-project')
         result = self.launch(tty=True, answer='y')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(HASH_B, record.read_text())
@@ -311,6 +317,160 @@ class CleanTests(ClaudeProjectLaunchCase):
         result = self.run_launcher('--clean')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.claude_record().exists())
+
+
+class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
+    """承認の記録の置き場（mcp-approvals・claude-project）と記録のファイルの symlink を辿らない（#284）。"""
+
+    def outside_tree(self, top):
+        """top 自身と、その下の相対パス・種類・mode・通常ファイルの中身の一覧（symlink は辿らない）。"""
+        items = [('.', 'dir', stat.S_IMODE(top.lstat().st_mode), None)]
+        for path in sorted(top.rglob('*')):
+            kind = 'link' if path.is_symlink() else 'dir' if path.is_dir() else 'file'
+            items.append((str(path.relative_to(top)), kind, stat.S_IMODE(path.lstat().st_mode),
+                          path.read_text() if kind == 'file' else None))
+        return items
+
+    def make_outside(self, name):
+        outside = self.root / name
+        (outside / 'sub').mkdir(parents=True)
+        (outside / 'keep').write_text('keep\n')
+        outside.chmod(0o755)
+        return outside
+
+    def reset_store(self):
+        if self.store.is_symlink() or self.store.is_file():
+            self.store.unlink()
+        elif self.store.exists():
+            shutil.rmtree(self.store)
+
+    def link_part(self, part, outside):
+        """part の段（mcp-approvals か claude-project）だけを outside への symlink にする。"""
+        self.reset_store()
+        self.store.parent.mkdir(parents=True, exist_ok=True)
+        if part == 'mcp-approvals':
+            self.store.symlink_to(outside)
+        else:
+            self.store.mkdir()
+            (self.store / 'claude-project').symlink_to(outside)
+
+    def test_claude_record_write_does_not_follow_store_symlink(self):
+        for part in ('mcp-approvals', 'claude-project', 'file'):
+            with self.subTest(part=part):
+                outside = self.make_outside('outside-' + part)
+                if part == 'file':
+                    # 途中の段（claude-project）が通常のファイル。置いたファイルは変わらない。
+                    self.reset_store()
+                    self.store.mkdir(parents=True)
+                    (self.store / 'claude-project').write_text('not a dir\n')
+                else:
+                    self.link_part(part, outside)
+                before = self.outside_tree(outside)
+                result = self.launch(tty=True, answer='y')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('symlink', result.stderr)
+                self.assertEqual(self.main_runs(), [])
+                self.assertEqual(self.outside_tree(outside), before)
+                if part == 'file':
+                    self.assertEqual((self.store / 'claude-project').read_text(), 'not a dir\n')
+
+    def swap_after_stat(self, component, outside):
+        """state_dir_enter() が段 component を lstat した直後（cd の前）に、その段を outside への symlink に差し替える stat を置く。"""
+        real_stat = shutil.which('stat')
+        marker = self.root / ('swapped-' + component)
+        q = shlex.quote
+        fake = self.bin / 'stat'
+        fake.write_text('#!/bin/sh\n'
+                        f'out=$({q(real_stat)} "$@"); rc=$?\n'
+                        f'case "$*" in *"-- ./{component}")\n'
+                        f'  if [ ! -e {q(str(marker))} ]; then\n'
+                        f'    : > {q(str(marker))}\n'
+                        f'    mv -- ./{component} ./{component}.moved && ln -s {q(str(outside))} ./{component}\n'
+                        '  fi ;;\n'
+                        'esac\n'
+                        'printf "%s\\n" "$out"\n'
+                        'exit $rc\n')
+        fake.chmod(0o755)
+        return marker
+
+    def test_claude_record_write_stops_when_store_swapped_after_check(self):
+        # 段を lstat で確かめた後、cd の前に mcp-approvals が symlink に差し替わっても、入った先の device と inode の照合で止まる。
+        outside = self.make_outside('outside')
+        self.reset_store()
+        self.store.mkdir(parents=True)
+        marker = self.swap_after_stat('mcp-approvals', outside)
+        before = self.outside_tree(outside)
+        result = self.launch(tty=True, answer='y')
+        self.assertTrue(marker.exists(), '差し替えが起きていない')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.main_runs(), [])
+        self.assertEqual(self.outside_tree(outside), before)
+
+    def test_claude_record_position_is_real_dir_stops(self):
+        # 記録の位置が実体のディレクトリなら、mv -T が失敗して起動を止め、ディレクトリの中身を残す。
+        record = self.claude_record()
+        (record / 'inner').mkdir(parents=True)
+        (record / 'inner' / 'data').write_text('data\n')
+        result = self.launch(tty=True, answer='y')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.main_runs(), [])
+        self.assertEqual((record / 'inner' / 'data').read_text(), 'data\n')
+        self.assertEqual(list(record.parent.glob('.tmp.*')), [])
+        self.assertEqual(list(record.rglob('.tmp.*')), [])
+
+    def test_clean_skips_when_store_is_a_file_or_swapped(self):
+        # 途中の段が通常のファイルのときと、lstat の後に symlink へ差し替わったときも、清掃は辿らずにスキップする。
+        for case in ('file', 'swapped'):
+            with self.subTest(case=case):
+                outside = self.make_outside('outside-' + case)
+                victim = outside / 'claude-project' / (self.project_name() + '.json')
+                victim.parent.mkdir()
+                victim.write_text('{}')
+                self.reset_store()
+                self.store.parent.mkdir(parents=True, exist_ok=True)
+                (self.bin / 'stat').unlink(missing_ok=True)
+                if case == 'file':
+                    self.store.write_text('not a dir\n')
+                else:
+                    self.store.mkdir()
+                    marker = self.swap_after_stat('mcp-approvals', outside)
+                before = self.outside_tree(outside)
+                result = self.run_launcher('--clean', str(self.proj))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('辿らずにスキップします', result.stdout)
+                self.assertEqual(self.outside_tree(outside), before)
+                if case == 'file':
+                    self.assertEqual(self.store.read_text(), 'not a dir\n')
+                else:
+                    self.assertTrue(marker.exists(), '差し替えが起きていない')
+
+    def test_claude_record_leaf_dir_symlink_is_replaced_not_followed(self):
+        # 記録の位置を外のディレクトリへの symlink にする。mv -T なら外へ移さず、リンクを記録で置き換える。
+        outside = self.make_outside('outside')
+        record = self.claude_record()
+        record.parent.mkdir(parents=True)
+        record.symlink_to(outside)
+        before = self.outside_tree(outside)
+        result = self.launch(tty=True, answer='y')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outside_tree(outside), before)
+        self.assertFalse(record.is_symlink())
+        self.assertTrue(record.is_file())
+
+    def test_clean_does_not_follow_claude_store_symlink(self):
+        for part in ('mcp-approvals', 'claude-project'):
+            with self.subTest(part=part):
+                outside = self.make_outside('outside-' + part)
+                name = self.project_name() + '.json'
+                victim = outside / 'claude-project' / name if part == 'mcp-approvals' else outside / name
+                victim.parent.mkdir(exist_ok=True)
+                victim.write_text('{}')
+                self.link_part(part, outside)
+                before = self.outside_tree(outside)
+                result = self.run_launcher('--clean', str(self.proj))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('辿らずにスキップします', result.stdout)
+                self.assertEqual(self.outside_tree(outside), before)
 
 
 class CheckTests(ClaudeProjectLaunchCase):

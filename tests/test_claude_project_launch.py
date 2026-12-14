@@ -859,5 +859,78 @@ class CheckTests(ClaudeProjectLaunchCase):
         self.assertNotEqual(result.returncode, 0)
 
 
+class LedgerCleanSignalTests(ClaudeProjectLaunchCase):
+    """--clean <dir> の起動台帳の書き換え（clean_project()）の途中の信号（#306。#301 と同じ形）。"""
+
+    def ledger(self):
+        return self.home / '.local/state/c3c/projects'
+
+    def write_ledger(self):
+        """対象とほかの 1 行を持つ 600 の台帳を置き、--clean の後に残るべき中身を返す。"""
+        ledger = self.ledger()
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        other = str(self.root / 'other project') + '\n'
+        ledger.write_text(other + str(self.proj) + '\n')
+        ledger.chmod(0o600)
+        return other
+
+    def signal_group_in_ledger_mktemp(self, signame):
+        """引数が <台帳>.tmp.XXXXXX の mktemp のときだけ、本物の mktemp で一時ファイルを作り、自分では signame を
+        無視にしてから自分のプロセスグループ（launcher を含む。run_launcher は start_new_session で launcher を
+        グループの先頭にする）へ signame を送り、作った名前を出す mktemp を置く（一時ファイルを作ってから名前を
+        変数に入れるまでの間に信号が届く場面）。PATH に足す値を返す。"""
+        real = shlex.quote(shutil.which('mktemp'))
+        fake_bin = self.root / ('fake-ledger-mktemp-' + signame)
+        fake_bin.mkdir(exist_ok=True)
+        fake = fake_bin / 'mktemp'
+        fake.write_text('#!/bin/sh\n'
+                        f'[ "$*" = {shlex.quote(str(self.ledger()) + ".tmp.XXXXXX")} ] || exec {real} "$@"\n'
+                        f'f=$({real} "$@") || exit 1\n'
+                        f"trap '' {signame}\n"
+                        f'kill -s {signame} 0\n'
+                        "printf '%s\\n' \"$f\"\n")
+        fake.chmod(0o755)
+        return str(fake_bin) + ':' + self.env['PATH']
+
+    def prune_calls(self):
+        return [c for c in self.calls if c['args'][:2] == ['image', 'prune']]
+
+    def test_ledger_rewrite_survives_group_signal(self):
+        # 書き換えの途中（一時ファイルを作った直後）で launcher のグループに HUP・TERM・INT が届いても、台帳の
+        # 書き換えは終わり（対象の行だけが消え、600 のまま）、一時ファイルは残らず、その後のイメージの整理へ進まない。
+        # INT は本体の trap 'exit 1' INT が書き終えた後に rc 1 で止める。
+        bits = {'HUP': 1 << 0, 'INT': 1 << 1, 'TERM': 1 << 14}
+        ledger = self.ledger()
+        for sig in ('HUP', 'TERM', 'INT'):
+            with self.subTest(sig=sig):
+                if self.own_sigign() & bits[sig]:
+                    # nohup の下などで試験のプロセスが既に無視していると、launcher も受け継いで止まらない
+                    self.skipTest(f'試験のプロセスが {sig} を無視している（受け継ぐと launcher が止まらない）')
+                for left in ledger.parent.glob('projects.tmp.*'):
+                    left.unlink()
+                expected = self.write_ledger()
+                path = self.signal_group_in_ledger_mktemp(sig)
+                result = self.run_launcher('--clean', str(self.proj), env_extra={'PATH': path})
+                # 先に一時ファイルを見る（直す前の失敗が、残ったことで出るように）
+                self.assertEqual(list(ledger.parent.glob('projects.tmp.*')), [], result.stderr)
+                self.assertEqual(ledger.read_text(), expected)
+                self.assertEqual(stat.S_IMODE(ledger.stat().st_mode), 0o600)
+                self.assertEqual(self.prune_calls(), [])
+                if sig == 'INT':
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+
+    def test_ledger_rewrite_does_not_leak_signal_ignore(self):
+        # 書き換えの間の信号の無視は subshell の中だけ。書き換えた後のイメージの整理（fake podman の image prune）が、
+        # 試験のプロセスより多く HUP・INT・TERM を無視していない（nohup の下でも誤らないよう、試験のプロセスと比べる）。
+        expected = self.write_ledger()
+        result = self.run_launcher('--clean', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ledger().read_text(), expected)
+        (prune,) = self.prune_calls()
+        self.assertEqual(self.ignored_bits(prune['sigign']), self.ignored_bits(self.own_sigign()))
+
+
 if __name__ == '__main__':
     unittest.main()

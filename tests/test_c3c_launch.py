@@ -2318,7 +2318,7 @@ class LaunchIdentityTests(LaunchCase, LaunchFilesMixin):
 
     def test_identity_store_swapped_when_creation_starts_is_not_followed(self):
         # 置き場を確かめた後、作る段の始め（state ディレクトリの mkdir -p。5822f7a では置き場の mkdir -p）で launch-identity が
-        # symlink に差し替わっても、作る段（launch_identity_enter()）が辿らない（launch_identity_check_dir() の判定より後）。
+        # symlink に差し替わっても、作る段（state_dir_enter()）が辿らない（launch_identity_check_dir() の判定より後）。
         store = self.state_dir / 'launch-identity'
         outside, before = self.swap_target()
         marker = self.root / 'swapped'

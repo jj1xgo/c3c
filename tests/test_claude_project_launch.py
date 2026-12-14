@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import stat
 import sys
 import unittest
@@ -898,7 +899,9 @@ class LedgerCleanSignalTests(ClaudeProjectLaunchCase):
     def test_ledger_rewrite_survives_group_signal(self):
         # 書き換えの途中（一時ファイルを作った直後）で launcher のグループに HUP・TERM・INT が届いても、台帳の
         # 書き換えは終わり（対象の行だけが消え、600 のまま）、一時ファイルは残らず、その後のイメージの整理へ進まない。
-        # INT は本体の trap 'exit 1' INT が書き終えた後に rc 1 で止める。
+        # INT は本体の trap 'exit 1' INT が書き終えた後に rc 1 で止める。HUP・TERM では本体はその信号で終わる
+        # （trap で exit するのでない）。本体と subshell の終わる順は見ない（run_launcher は subshell が受け継いだ
+        # 出力のパイプが閉じるまで待つ。#305）。
         bits = {'HUP': 1 << 0, 'INT': 1 << 1, 'TERM': 1 << 14}
         ledger = self.ledger()
         for sig in ('HUP', 'TERM', 'INT'):
@@ -916,10 +919,8 @@ class LedgerCleanSignalTests(ClaudeProjectLaunchCase):
                 self.assertEqual(ledger.read_text(), expected)
                 self.assertEqual(stat.S_IMODE(ledger.stat().st_mode), 0o600)
                 self.assertEqual(self.prune_calls(), [])
-                if sig == 'INT':
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                else:
-                    self.assertNotEqual(result.returncode, 0)
+                expected_rc = {'HUP': -signal.SIGHUP, 'TERM': -signal.SIGTERM, 'INT': 1}[sig]
+                self.assertEqual(result.returncode, expected_rc, result.stderr)
 
     def test_ledger_rewrite_does_not_leak_signal_ignore(self):
         # 書き換えの間の信号の無視は subshell の中だけ。書き換えた後のイメージの整理（fake podman の image prune）が、

@@ -472,6 +472,138 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
                 self.assertIn('辿らずにスキップします', result.stdout)
                 self.assertEqual(self.outside_tree(outside), before)
 
+    def use_mcp(self):
+        if shutil.which('jq') is None:
+            self.skipTest('jq がないため .mcp.json ゲートに到達しない')
+        (self.proj / '.mcp.json').write_text('{"mcpServers": {"s": {"command": "x"}}}\n')
+        self.state['claude_preflight'] = {'stdout': claude_protocol(count=0)}
+
+    def test_mcp_record_written_as_private_regular_file(self):
+        self.use_mcp()
+        result = self.launch(tty=True, answer='y')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = self.store / self.project_name()
+        self.assertTrue(record.is_file() and not record.is_symlink())
+        self.assertRegex(record.read_text(), r'\A[0-9a-f]{64}\Z')
+        self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.store.stat().st_mode), 0o700)
+        self.assertEqual(list(self.store.glob('.tmp.*')), [])
+        self.assertEqual(self.main_runs()[0]['env']['MCP_APPROVAL_FILE'], str(record))
+
+    def test_mcp_record_write_does_not_follow_store_symlink(self):
+        self.use_mcp()
+        for part in ('link', 'file'):
+            with self.subTest(part=part):
+                outside = self.make_outside('outside-' + part)
+                if part == 'link':
+                    self.link_part('mcp-approvals', outside)
+                else:
+                    self.reset_store()
+                    self.store.parent.mkdir(parents=True, exist_ok=True)
+                    self.store.write_text('not a dir\n')
+                before = self.outside_tree(outside)
+                result = self.launch(tty=True, answer='y')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('symlink', result.stderr)
+                self.assertEqual(self.main_runs(), [])
+                self.assertEqual(self.outside_tree(outside), before)
+                if part == 'file':
+                    self.assertEqual(self.store.read_text(), 'not a dir\n')
+
+    def test_mcp_record_leaf_symlink_is_replaced_not_followed(self):
+        self.use_mcp()
+        for kind in ('file', 'dir'):
+            with self.subTest(kind=kind):
+                self.reset_store()
+                self.store.mkdir(parents=True)
+                if kind == 'file':
+                    target = self.root / 'target'
+                    target.write_text('secret\n')
+                    target.chmod(0o644)
+                else:
+                    target = self.make_outside('target-dir')
+                before = self.outside_tree(target) if kind == 'dir' else None
+                record = self.store / self.project_name()
+                record.symlink_to(target)
+                result = self.launch(tty=True, answer='y')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if kind == 'file':
+                    self.assertEqual(target.read_text(), 'secret\n')
+                    self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+                else:
+                    self.assertEqual(self.outside_tree(target), before)
+                self.assertFalse(record.is_symlink())
+                self.assertRegex(record.read_text(), r'\A[0-9a-f]{64}\Z')
+
+    def test_mcp_record_position_is_real_dir_stops(self):
+        # 記録の位置が実体のディレクトリなら、mv -T が失敗して起動を止め、ディレクトリの中身を残す。
+        self.use_mcp()
+        record = self.store / self.project_name()
+        (record / 'inner').mkdir(parents=True)
+        (record / 'inner' / 'data').write_text('data\n')
+        result = self.launch(tty=True, answer='y')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.main_runs(), [])
+        self.assertEqual((record / 'inner' / 'data').read_text(), 'data\n')
+        self.assertEqual(list(self.store.glob('.tmp.*')), [])
+        self.assertEqual(list(record.rglob('.tmp.*')), [])
+
+    def test_mcp_record_write_failure_keeps_old_record_and_cleans_temp(self):
+        self.use_mcp()
+        self.store.mkdir(parents=True)
+        record = self.store / self.project_name()
+        record.write_text('0' * 64)
+        self.fail_mv_in('mcp-approvals')
+        result = self.launch(tty=True, answer='y')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(record.read_text(), '0' * 64)
+        self.assertEqual(list(self.store.glob('.tmp.*')), [])
+        self.assertEqual(self.main_runs(), [])
+
+    def test_clean_project_removes_mcp_record_and_keeps_others(self):
+        self.store.mkdir(parents=True)
+        record = self.store / self.project_name()
+        record.write_text('a' * 64)
+        other = self.store / 'other-0123456789ab'
+        other.write_text('b' * 64)
+        result = self.run_launcher('--clean', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(record.exists())
+        self.assertEqual(other.read_text(), 'b' * 64)
+
+    def test_clean_does_not_follow_mcp_store_symlink(self):
+        outside = self.make_outside('outside')
+        (outside / self.project_name()).write_text('a' * 64)
+        self.link_part('mcp-approvals', outside)
+        before = self.outside_tree(outside)
+        result = self.run_launcher('--clean', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('辿らずにスキップします', result.stdout)
+        self.assertEqual(self.outside_tree(outside), before)
+
+    def test_clean_record_position_link_or_dir(self):
+        # 記録の位置が symlink ならリンクだけを消し、実体のディレクトリなら中身ごと残す（rm -f）。MCP と Claude の両方。
+        records = {'mcp': self.store / self.project_name(), 'claude': self.claude_record()}
+        for kind in ('link', 'dir'):
+            for label, record in records.items():
+                with self.subTest(kind=kind, record=label):
+                    self.reset_store()
+                    record.parent.mkdir(parents=True, exist_ok=True)
+                    outside = self.make_outside(f'outside-{kind}-{label}')
+                    if kind == 'link':
+                        record.symlink_to(outside)
+                    else:
+                        (record / 'inner').mkdir(parents=True)
+                        (record / 'inner' / 'data').write_text('data\n')
+                    before = self.outside_tree(outside)
+                    result = self.run_launcher('--clean', str(self.proj))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.outside_tree(outside), before)
+                    if kind == 'link':
+                        self.assertFalse(os.path.lexists(record))
+                    else:
+                        self.assertEqual((record / 'inner' / 'data').read_text(), 'data\n')
+
 
 class CheckTests(ClaudeProjectLaunchCase):
     def check(self):

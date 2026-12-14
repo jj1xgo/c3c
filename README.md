@@ -531,7 +531,7 @@ GITCONFIG_FILE=~/.gitconfig
 
 stdio タイプのサーバーをどうしても使いたい場合は、`npx` 等の実行時取得（＝セッション開始のたびネットワーク越しに未検証のコードを取得する経路）でなく、`.c3c/packages.txt` 等によるビルド時焼き込み、またはホスト側インストール＋bind mount（`EXTRA_MOUNT` 等）で導入することを推奨する。**`packages.txt` 経路ではバージョン固定ができない**（`pkg=version` 形式のバージョンピンは allowlist 検証で拒否される）ため、バージョン固定が必要な場合は bind mount 経路を採ること。あわせて、npm レジストリ（`registry.npmjs.org` 等）を `allowed-domains.txt` へ追加しないこと — 追加すると `npx` 経由の実行時取得が成立し、上記の対話確認を毎回強制されるだけでなく、取得するコード自体の検証が効かなくなる。
 
-**TOFU（Trust On First Use）による確認の省略**（#28）: 対話確認で `y` と回答すると、`c3c` スクリプトが承認時点の stdio サーバー定義のハッシュを、ホスト側 `~/.local/state/c3c/mcp-approvals/<project>` に記録する（`.mcp.json` 自体やコンテナ内には保存しない — コンテナ側から改変できない場所に置くのが目的）。次回以降の起動では、`.mcp.json` の stdio サーバー定義がこの記録と一致する限り対話確認を自動的にスキップし、定義が変化した場合のみ再度確認を求める。記録はプロジェクトごとに独立しており、`--clean <directory>` で当該プロジェクト分のみ、引数なしの `--clean` で全プロジェクト分をまとめて削除できる。
+**TOFU（Trust On First Use）による確認の省略**（#28）: 対話確認で `y` と回答すると、`c3c` スクリプトが承認時点の stdio サーバー定義のハッシュを、ホスト側 `~/.local/state/c3c/mcp-approvals/<project>` に記録する（`.mcp.json` 自体やコンテナ内には保存しない — コンテナ側から改変できない場所に置くのが目的）。次回以降の起動では、`.mcp.json` の stdio サーバー定義がこの記録と一致する限り対話確認を自動的にスキップし、定義が変化した場合のみ再度確認を求める。記録はプロジェクトごとに独立しており、`--clean <directory>` で当該プロジェクト分のみ、引数なしの `--clean` で全プロジェクト分をまとめて削除できる。置き場の途中や記録のファイルの symlink の扱い（辿らずに起動を止める・スキップする・記録で置き換える）と限界は、後述「リポジトリの Claude 設定の確認」の承認記録と同じ（[#284](https://github.com/jj1xgo/c3c/issues/284)）。
 
 なお `claude mcp add` によるローカル／ユーザースコープの登録（`~/.claude.json` 側）はこのゲートの対象外である。これはリポジトリ側が制御できないファイルへの登録のため「悪意あるリポジトリの初回起動」という脅威モデルには当てはまらず、各プロジェクトの利用者が自己管理する範囲になる。
 
@@ -903,7 +903,7 @@ Node/Codex の既定ビルド入力（同梱 `node-version.txt`・`codex-version
 
 `project-images.py` と `--clean-missing` の変更も `--launcher-only` に含む。単独では `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_project_images.py` を使う。参照保護・親保持と JSON 形式は、利用中のストレージから隔離した Podman でも確認する。ラベルの配線を変えた場合は、明示 build と run への受け渡し、実ビルドでのラベル値も確認する。
 
-`claude-project-audit.py` と project 設定ゲート（`entrypoint.sh` のゲート、`c3c` の `run_claude_project_preflight()`・`check_claude_project_approval()`）の変更も `--launcher-only` に含む。承認記録の書き込みと削除（`c3c` の `write_claude_project_record()`・`clean_state_entry()`・`state_dir_enter()`）の変更も `--launcher-only`（`tests/test_claude_project_launch.py` の `ApprovalStoreSymlinkTests`。置き場の途中や記録のファイルの symlink、確かめた後の差し替え、記録の位置のディレクトリ）に含む。単独では `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_claude_project_*.py'` を使う。実イメージの helper と label は `test-build.sh` の通常モードで確認する。
+`claude-project-audit.py` と project 設定ゲート（`entrypoint.sh` のゲート、`c3c` の `run_claude_project_preflight()`・`check_claude_project_approval()`）の変更も `--launcher-only` に含む。承認記録の書き込みと削除（`c3c` の `write_claude_project_record()`・`write_mcp_approval_record()`・`clean_state_entry()`・`state_dir_enter()`）の変更も `--launcher-only`（`tests/test_claude_project_launch.py` の `ApprovalStoreSymlinkTests`。置き場の途中や記録のファイルの symlink、確かめた後の差し替え、記録の位置のディレクトリ）に含む。単独では `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_claude_project_*.py'` を使う。実イメージの helper と label は `test-build.sh` の通常モードで確認する。
 
 IPv6 の変更時は `./test-build.sh --launcher-only` に含む Python テストと設定テストを実行する。`lint.sh` は通常と IPv6 override の両方の Compose 設定を検証する。実 IPv6 の確認は pasta を使うコンテナで別途行う。
 

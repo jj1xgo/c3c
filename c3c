@@ -441,9 +441,8 @@ clean_project() {
   podman network rm "${PROJECT_NAME}_default" 2>/dev/null && echo "削除しました。" || echo "ネットワークがないのでスキップします。"
   echo "ステージング済みビルドコンテキストを削除します: $BUILD_CONTEXT_DIR"
   rm -rf "$BUILD_CONTEXT_DIR" && echo "削除しました。" || echo "見つからないのでスキップします。"
-  echo "MCP 承認記録を削除します: $MCP_APPROVAL_RECORD"
-  rm -f "$MCP_APPROVAL_RECORD" && echo "削除しました。" || echo "見つからないのでスキップします。"
-  # 承認の記録の置き場（mcp-approvals/claude-project）は clean_state_entry() で symlink を辿らずに入って消す（#284）。
+  # 承認の記録の置き場（mcp-approvals、mcp-approvals/claude-project）は clean_state_entry() で symlink を辿らずに入って消す（#284）。
+  clean_state_entry "MCP 承認記録" "$MCP_APPROVAL_RECORD" file "$PROJECT_NAME" mcp-approvals
   clean_state_entry "Claude project 設定の承認記録" "$CLAUDE_PROJECT_APPROVAL_RECORD" file "$PROJECT_NAME.json" mcp-approvals claude-project
   # 起動の身元情報（#281）は本起動の後に消すが、SIGKILL などで残ったものをこのプロジェクトの置き場ごと消す（他プロジェクトは残す）。
   # launch-identity には clean_state_entry() で symlink を辿らずに入り、その中の <PROJECT_NAME> を消す（symlink ならリンクだけ）。
@@ -2802,6 +2801,30 @@ compute_mcp_state() {
 #     （compose.yml の ${MCP_APPROVAL_FILE:-/dev/null}）は env 経由の値を一切
 #     参照しないため、プロジェクト側が env に MCP_APPROVAL_FILE を書いても無視される。
 #   - 記録ファイルは compose.yml 側で :ro マウントする。コンテナ内から改変不可。
+# MCP の承認記録を書く（#284）。置き場（mcp-approvals）には state_dir_enter() で symlink を辿らずに入り、記録は入った先の
+# 一時ファイルから mv -fT で置き換える（記録のファイルが symlink でも printf > で辿って書かない。-T を外さない: 記録の位置が
+# ディレクトリへの symlink でも、その中へ移さない）。書けなければ起動を止める。
+write_mcp_approval_record() {
+  local hash="$1" tmp
+  (
+    umask 077
+    mkdir -p -- "$CC_STATE_DIR" || exit 1
+    state_dir_enter 1 mcp-approvals || {
+      echo "ERROR: MCP の承認記録の置き場の途中（mcp-approvals）が symlink かディレクトリでないか、入れません: $MCP_APPROVAL_STORE" >&2
+      exit 1
+    }
+    tmp=$(mktemp ./.tmp.XXXXXX) || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    chmod 600 "$tmp" || exit 1
+    printf '%s' "$hash" > "$tmp" || exit 1
+    mv -fT -- "$tmp" "./$PROJECT_NAME" || exit 1
+    trap - EXIT
+  ) || {
+    echo "ERROR: MCP の承認記録を書けません: $MCP_APPROVAL_RECORD。起動を中止します" >&2
+    exit 1
+  }
+}
+
 check_mcp_approval() {
   MCP_APPROVAL_FILE=""
   compute_mcp_state
@@ -2838,10 +2861,7 @@ check_mcp_approval() {
       fi
       case "$mcp_confirm" in
         y | Y | yes | YES | Yes)
-          mkdir -p "$MCP_APPROVAL_STORE"
-          chmod 700 "$MCP_APPROVAL_STORE"
-          printf '%s' "$MCP_CURRENT_HASH" > "$MCP_APPROVAL_RECORD"
-          chmod 600 "$MCP_APPROVAL_RECORD"
+          write_mcp_approval_record "$MCP_CURRENT_HASH"
           MCP_APPROVAL_FILE="$MCP_APPROVAL_RECORD"
           export MCP_APPROVAL_FILE
           ;;

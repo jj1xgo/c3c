@@ -455,6 +455,9 @@ clean_project() {
     # || の左側では errexit に頼れないため、失敗する処理は個別に確認する。
     (
       umask 077
+      # 書き換えの途中の信号で一時ファイルを置き場に残さない（#306。#301 と同じ）。無視はこの subshell の中だけ。
+      # INT は本体の trap 'exit 1' INT が書き終えた後に止め、HUP・TERM では本体がすぐ止まり、ここが書き終える。
+      trap '' HUP INT TERM
       ledger_tmp=$(mktemp "$CC_LEDGER_FILE.tmp.XXXXXX") || {
         echo "ERROR: 起動台帳の一時ファイルを作成できません。元の台帳は変更していません: $CC_LEDGER_FILE" >&2
         exit 1

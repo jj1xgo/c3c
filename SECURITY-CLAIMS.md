@@ -112,7 +112,7 @@ trust は全プロジェクトで 1 つになる。一度受け入れると、�
 無ければ止める。検査用コンテナ（非 TTY、stdin は `/dev/null`）でイメージ内の `claude-project-audit.py` が 2 ファイルの
 ファイル全体を hash し、表示用の内容と合わせて protocol の JSON 1 文書を出す。launcher はそれを厳密に検証し、
 初回・変更時にホストで内容（`env` の値を含む。ASCII 制御文字は除く）を表示して確認する。承認記録
-（protocol と hash だけ）はホスト側に、置き場の途中の symlink を辿らずに atomic に書き（#284）、本起動には `:ro` で渡す。本起動の `entrypoint.sh` は
+（protocol と hash だけ）はホスト側に、置き場の途中の symlink を辿らずに atomic に書き（#284。記録を読む処理と bind は置き場のパスで開くので symlink を辿りうる。README の限界）、本起動には `:ro` で渡す。本起動の `entrypoint.sh` は
 `.mcp.json` ゲートの後・秘密の export より前に同じ helper で再照合し、一致しなければ `/dev/tty` で確認する
 （TTY が無ければ止める。記録はしない）。確認を出さずに止める条件: `enabledPlugins` に `false` でない値、
 `env` の `CLAUDE_CODE_PLUGIN_*`、空でない `extraKnownMarketplaces`、`.claude/skills/*/.claude-plugin/plugin.json`、

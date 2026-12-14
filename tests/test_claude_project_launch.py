@@ -384,8 +384,8 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
                         f'out=$({q(real_stat)} "$@"); rc=$?\n'
                         f'case "$*" in *"-- ./{component}")\n'
                         f'  if [ ! -e {q(str(marker))} ]; then\n'
-                        f'    : > {q(str(marker))}\n'
-                        f'    mv -- ./{component} ./{component}.moved && ln -s {q(str(outside))} ./{component}\n'
+                        f'    mv -- ./{component} ./{component}.moved && ln -s {q(str(outside))} ./{component} &&\n'
+                        f'      : >| {q(str(marker))}\n'
                         '  fi ;;\n'
                         'esac\n'
                         'printf "%s\\n" "$out"\n'
@@ -418,27 +418,48 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
         self.assertEqual(list(record.parent.glob('.tmp.*')), [])
         self.assertEqual(list(record.rglob('.tmp.*')), [])
 
+    def clean_result(self, stdout, label):
+        """--clean <dir> の表示から、label（「MCP 承認記録」など）の削除の結果の行を返す。"""
+        lines = stdout.splitlines()
+        heads = [i for i, line in enumerate(lines) if line.startswith(label + 'を削除します: ')]
+        self.assertEqual(len(heads), 1, stdout)
+        return lines[heads[0] + 1]
+
     def test_clean_skips_when_store_is_a_file_or_swapped(self):
         # 途中の段が通常のファイルのときと、lstat の後に symlink へ差し替わったときも、清掃は辿らずにスキップする。
-        for case in ('file', 'swapped'):
+        # 外には両方の記録（MCP の <PROJECT_NAME> と Claude の <PROJECT_NAME>.json）を置き、差し替えが起きた呼び出しの
+        # 結果の行を見る（差し替えは最初にその段を lstat した呼び出しで起きる）。
+        name = self.project_name()
+        for case in ('file', 'swapped-mcp-approvals', 'swapped-claude-project'):
             with self.subTest(case=case):
                 outside = self.make_outside('outside-' + case)
-                victim = outside / 'claude-project' / (self.project_name() + '.json')
-                victim.parent.mkdir()
-                victim.write_text('{}')
+                if case == 'swapped-claude-project':
+                    # claude-project の段を外へ向ける。外の直下が Claude の記録の置き場になる。
+                    (outside / (name + '.json')).write_text('{}')
+                else:
+                    (outside / name).write_text('a' * 64)
+                    (outside / 'claude-project').mkdir()
+                    (outside / 'claude-project' / (name + '.json')).write_text('{}')
                 self.reset_store()
                 self.store.parent.mkdir(parents=True, exist_ok=True)
                 (self.bin / 'stat').unlink(missing_ok=True)
+                marker = None
                 if case == 'file':
                     self.store.write_text('not a dir\n')
-                else:
+                elif case == 'swapped-mcp-approvals':
                     self.store.mkdir()
                     marker = self.swap_after_stat('mcp-approvals', outside)
+                else:
+                    (self.store / 'claude-project').mkdir(parents=True)
+                    marker = self.swap_after_stat('claude-project', outside)
                 before = self.outside_tree(outside)
                 result = self.run_launcher('--clean', str(self.proj))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn('辿らずにスキップします', result.stdout)
                 self.assertEqual(self.outside_tree(outside), before)
+                claude_line = self.clean_result(result.stdout, 'Claude project 設定の承認記録')
+                self.assertIn('辿らずにスキップします', claude_line)
+                if case != 'swapped-claude-project':
+                    self.assertIn('辿らずにスキップします', self.clean_result(result.stdout, 'MCP 承認記録'))
                 if case == 'file':
                     self.assertEqual(self.store.read_text(), 'not a dir\n')
                 else:
@@ -509,6 +530,16 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
                 self.assertEqual(self.outside_tree(outside), before)
                 if part == 'file':
                     self.assertEqual(self.store.read_text(), 'not a dir\n')
+
+    def test_mcp_record_written_when_noclobber_is_inherited(self):
+        # 親から noclobber（SHELLOPTS）を受け継いでも、mktemp で作った一時ファイルへ書ける（初回の承認で記録が書ける）。
+        # 起動そのものは、この後の Claude の検査用コンテナの準備（今回の範囲の外）が noclobber で止まるので、rc は見ない。
+        self.use_mcp()
+        self.launch(tty=True, answer='y', env_extra={'SHELLOPTS': 'noclobber'})
+        record = self.store / self.project_name()
+        self.assertTrue(record.is_file() and not record.is_symlink())
+        self.assertRegex(record.read_text(), r'\A[0-9a-f]{64}\Z')
+        self.assertEqual(list(self.store.glob('.tmp.*')), [])
 
     def test_mcp_record_leaf_symlink_is_replaced_not_followed(self):
         self.use_mcp()

@@ -1345,7 +1345,7 @@ write_claude_project_record() {
     tmp=$(mktemp ./.tmp.XXXXXX) || exit 1
     trap 'rm -f -- "$tmp"' EXIT
     chmod 600 "$tmp" || exit 1
-    claude_project_record_content "$hash" > "$tmp" || exit 1
+    claude_project_record_content "$hash" >| "$tmp" || exit 1
     mv -fT -- "$tmp" "./$PROJECT_NAME.json" || exit 1
     trap - EXIT
   ) || {
@@ -2816,7 +2816,7 @@ write_mcp_approval_record() {
     tmp=$(mktemp ./.tmp.XXXXXX) || exit 1
     trap 'rm -f -- "$tmp"' EXIT
     chmod 600 "$tmp" || exit 1
-    printf '%s' "$hash" > "$tmp" || exit 1
+    printf '%s' "$hash" >| "$tmp" || exit 1
     mv -fT -- "$tmp" "./$PROJECT_NAME" || exit 1
     trap - EXIT
   ) || {

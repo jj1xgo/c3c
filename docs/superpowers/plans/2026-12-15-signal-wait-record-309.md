@@ -240,7 +240,7 @@ HUP・TERM での終わり方（信号で死ぬ → exit 129・143）が利用�
 
 - Self-Review: Task 1 Step 1 の試験の例の「…」の仮置き 2 つを具体的な手順に直した（skip と掃除、包みの作り方）。HUP を 2 回送る場合を試験の例に組み込んだ（レビューの後に、まとまって 1 回になるので外した）
 - 版: `2026-12-15-signal-wait-record-309/plan-initial.md`
-- Claude（claude-opus-5-5・claude-fable-5-2、session `c0866cba-feab-4de0-a5d3-82dbb19525c5`、所要 580 秒、4.81 USD）: 修正後に渡せる。生の出力 `2026-12-15-signal-wait-record-309/claude-initial.md`
+- Claude（claude-opus-5-5・claude-fable-5-2、session `c0866cba-feab-4de0-a5d3-82dbb19525c5`、所要 580 秒）: 修正後に渡せる。生の出力 `2026-12-15-signal-wait-record-309/claude-initial.md`
   - I1 不変条件と README に SIGKILL の文が無く「残す」では何も書かれない → 採用（README 186・549 と不変条件 26・28・29 に「足す」にし、Verification を grep で確かめる形にした。grep で 0 件を確かめた）
   - M1 Task 1 の commit で承認の記録の限界が消え、906 の説明が古い → 採用（29 行目の承認の記録の分は Task 2 で消す。906 の `LedgerCleanSignalTests` の分は Task 1 で直す）
   - M2 試験の書きかけ・置くクラス・skip・呼ぶ位置 → 採用（`signal_group_in` の Interfaces を決め、クラスと skip と subTest の中で呼ぶことを書いた）
@@ -271,11 +271,11 @@ HUP・TERM での終わり方（信号で死ぬ → exit 129・143）が利用�
   - M5 454 行目の注釈、906 の `ApprovalStoreSymlinkTests`、署名と SKILL.md のパス → 採用
 - 確認限定巡 1: Codex（gpt-6.2-sol、I1〜I5、所要 52 秒、52,641 tokens）→ I1・I2・I3・I5 は直った。I4 が一部残る（`--launcher-only` は `-v` なしで skip した試験を特定できない、PR 本文に走らなかった検査の理由と確かめられる場所を書く手順が無い）。修正後に渡せる。生の出力 `2026-12-15-signal-wait-record-309/codex-sol-confirm1.md`。反映: Task 3 Step 1 に信号の試験を `-v` で回して控える手順と、走らなかった検査を PR 本文に書く手順を足した
 - 確認限定巡 1: Codex（gpt-6.3-astra、I1〜I4、所要 32 秒、37,240 tokens）→ I1・I3・I4 は直った。I2 が一部残る（root `AGENTS.md` のバグ修正の項の `--check` による裏取り）。修正後に渡せる。生の出力 `2026-12-15-signal-wait-record-309/codex-astra-confirm1.md`。反映: Task 1 Step 0 に `-k CheckTests` を走らせて控える手順を足した
-- 確認限定巡 1: Claude（I1、session `c0866cba-feab-4de0-a5d3-82dbb19525c5`、所要 9 秒。cost は resume で累計 4.97 USD）→ 直った。実装に渡せる。生の出力 `2026-12-15-signal-wait-record-309/claude-confirm1.md`
+- 確認限定巡 1: Claude（I1、session `c0866cba-feab-4de0-a5d3-82dbb19525c5`、所要 9 秒）→ 直った。実装に渡せる。生の出力 `2026-12-15-signal-wait-record-309/claude-confirm1.md`
 - 確認限定巡 2: Codex（gpt-6.3-astra、I2、所要 19 秒、23,323 tokens）→ 直った。実装に渡せる。生の出力 `2026-12-15-signal-wait-record-309/codex-astra-confirm2.md`
 - 確認限定巡 2: Codex（gpt-6.2-sol、I4、所要 36 秒、36,141 tokens）→ I4 が一部残る（Task 3 Step 1 の試験の数が「5 つ」で、列挙は 6 つ）。修正後に渡せる。生の出力 `2026-12-15-signal-wait-record-309/codex-sol-confirm2.md`。反映: 6 つに直した（`-k survives_group_signal` が 3 つ、`-k hup_term_restored` が 3 つ）
 - 確認限定巡 3: Codex（gpt-6.2-sol、I4、所要 21 秒、29,440 tokens）→ 直った。実装に渡せる。生の出力 `2026-12-15-signal-wait-record-309/codex-sol-confirm3.md`。計 4 巡（初回と確認限定巡 3 回）で収束
-- 照合: ホストの Sol は印 canary-20261213T123650Z、Astra は印 canary-20261213T124629Z のキーと一致（機械名 aka、codex-cli 0.177.4、ハッシュ 6 つ、model、codex_home `~/.codex`。同じキーの開始の行は各 1 行で補記なし）
+- 照合: ホストの Sol は印 canary-20261213T123650Z、Astra は印 canary-20261213T124629Z のキーと一致（機械名、codex-cli 0.177.4、ハッシュ 6 つ、model、codex_home `~/.codex`。同じキーの開始の行は各 1 行で補記なし）
 - 計画者: claude-opus-5-5（このセッションの transcript の `.message.model` が 191 応答すべて claude-opus-5-5）。確認限定巡の後に advisor の助言で、`signal_group_in` の前提 2 つを確かめた（`c3c` は `podman image prune -f` を直に呼び、`--remote=false` を前に足さない〈409・492 行目〉。`choose_main_run_name()` は 3737 行目で、承認の記録の書き込み〈3673・3731 行目〉の後、`prepare_launch_identity`〈3738 行目〉の前）。計画は直していない
 - 承認の後の最初の作業（plan-review の手順 7）: この計画を `docs/superpowers/plans/2026-12-15-signal-wait-record-309.md` に、版と生の出力（Codex は最終メッセージだけ、Claude は `.result` だけ。ホストの絶対パスを外す）を `docs/superpowers/plans/2026-12-15-signal-wait-record-309/` に写し、記録の節のパスをそこへの相対パスに直して、ブランチに commit する。review-data の表に初回の結果（Claude・Sol・Astra。Astra も `role=formal`）を写して Astra の見直しの件数を数え、台帳 `knowledge/モデル別の実績-本運用-2026-12.md` に所要を書く
 

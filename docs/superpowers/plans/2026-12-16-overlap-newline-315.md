@@ -194,6 +194,7 @@ PR 前レビューの初回の結果を `~/.agents/skills/review-data/SKILL.md` 
 
 区分: 境界（`CLAUDE_CONFIG_DIR`・`CODEX_DIR` の rw の bind source と、`RUN_DIR`〈compose ファイルの置き場〉の決め方を変え、`CLAUDE_CONFIG_DIR` は読み取り専用の保護の基点のため。計画・PR 前・PR 後の 3 段で二重レビュー）
 推奨実装: Opus（判定順の 1〜5 には当たらず 6 の既定は Sonnet だが、セキュリティ境界〈守りの基点と rw マウントの source〉を含むので Opus を推す条件に当たる。Codex は c3c では専らレビュアー〈2026-11-06 jj1xgo の方針〉。Sonnet を選ばないのは、Step 2・5 の想定外で止まる判断が要るため）。実行方法は executing-plans（Task が 2 つで依存が直列、1 セッションに収まる）。
+実装: Opus（jj1xgo 指定、2026-12-16。計画を書いたこのセッションの claude-opus-5-5 が executing-plans で続ける）
 
 ## 計画レビューの記録
 

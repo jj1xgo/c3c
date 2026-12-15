@@ -83,4 +83,4 @@
 - `test_launch_preflight.py` の `run_launcher`・`main_runs` の実装と、偽の podman のうち `test_claude_project_launch.py` 側が使う部分は読んでいません。
 - `unshare --user --map-root-user` の名前空間の中で `launch_identity_check_dir()` が身元情報を渡すかは、rw の source と比べる部分を読んで推論しただけです。実際に動かしてはいません。
 - `claude-review`・`codex-review`・`review-data` の各 SKILL.md の本文は読んでいません（plan-review の SKILL.md は手順 5〜7 だけ読みました）。
-- handover（`~/obsidian-vault/handovers/c3c/2026-12-15_105513_685d66c8.md`）は読んでいません。
+- handover（vault の c3c の handover）は読んでいません。

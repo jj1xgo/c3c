@@ -180,7 +180,7 @@ handover に、PR 後の二重レビュー（作成に関わっていない Code
 
 - Self-Review: `resolve_state_dir()` が `CC_STATE_DIR` の symlink を断らないことを確かめ、Review Focus 2 の前提にした。ほかは指摘なし
 - 版: `plan-initial.md` `2026-12-15-state-dir-parent-297/plan-initial.md`
-- 照合: ホストの Sol は印 canary-20261213T123650Z、Astra は印 canary-20261213T124629Z のキーと一致（機械名 aka、codex-cli 0.177.4、ハッシュ 6 つ、model、codex_home `~/.codex`、起動の経路。同じキーの開始の行は各 1 行、結果は canary.py rc 0・sandbox テスト fail=0、判定: 使える）
+- 照合: ホストの Sol は印 canary-20261213T123650Z、Astra は印 canary-20261213T124629Z のキーと一致（機械名、codex-cli 0.177.4、ハッシュ 6 つ、model、codex_home、起動の経路。同じキーの開始の行は各 1 行、結果は canary.py rc 0・sandbox テスト fail=0、判定: 使える）
 - Claude（claude-opus-5-5、session `c732f2c8-c5d9-4698-b705-0f0a273f9589`、所要 271 秒）: 修正後に渡せる。生の出力 `2026-12-15-state-dir-parent-297/claude-initial.md`
   - I1 変異 (a) の Expected が `--clean` の per-level では当たらない → 採用（変異を「`. ..` だけの照合」と「`chmod` を照合の前へ」に改め、subTest ごとの Expected を書き分けた。Sol I3・Astra I4 と同じ）
   - I2 通る試験の「ファイルがある」は後始末で消える → 採用（本起動の中は `main_identity()`、実行の後はディレクトリがあり `launch.*` が無いことで確かめる。Sol I2・Astra I2 と同じ）

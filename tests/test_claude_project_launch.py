@@ -753,6 +753,8 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
             with self.subTest(case=case):
                 self.reset_store()
                 (self.store / 'claude-project').mkdir(parents=True)
+                self.store.chmod(0o700)
+                (self.store / 'claude-project').chmod(0o700)
                 mcp_record = self.store / name
                 claude_record = self.store / 'claude-project' / (name + '.json')
                 mcp_record.write_text('a' * 64)

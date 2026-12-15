@@ -470,6 +470,16 @@ class EntryResolutionTests(LaunchCase):
         self.assert_run_dir(self.run_entry('runner/c3c', str(self.proj), cwd=self.root,
                                            env_extra={'CDPATH': str(self.root / 'decoy')}))
 
+    def test_launcher_dir_is_the_physical_parent(self):
+        # c3c の置き場所は、bash が実際に開いた c3c の親（PR 前レビューの Sol I1。#299）。ディレクトリの symlink を .. で
+        # 抜けるパスを論理の cd で辿らない。dirname が - になるパスで cd が OLDPWD を選ばない。
+        (self.runner / 'sub').mkdir()
+        (self.root / 'lnk').symlink_to(self.runner / 'sub')
+        (self.root / '-').symlink_to(self.runner)
+        for entry in ('lnk/../c3c', '-/c3c'):
+            with self.subTest(entry=entry):
+                self.assert_run_dir(self.run_entry(entry, str(self.proj), cwd=self.root, command_prefix=('bash', '--')))
+
     def test_absolute_symlink_from_another_directory(self):
         link = self.root / 'abs-bin' / 'c3c'
         link.parent.mkdir()

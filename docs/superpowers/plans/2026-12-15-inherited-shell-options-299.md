@@ -92,7 +92,7 @@
   | inherited | env_extra | 組 |
   |---|---|---|
   | `noclobber` | `{'SHELLOPTS': 'noclobber'}` | `launch` |
-  | `noglob` | `{'SHELLOPTS': 'noglob'}` | `-b` |
+  | `noglob` | `{'SHELLOPTS': 'noglob'}` | `-b`（実装中に `launch` に替えた。下の記録の節の「実装中の逸脱」） |
   | `keyword` | `{'SHELLOPTS': 'keyword'}` | `-b` |
   | `physical` | `{'SHELLOPTS': 'physical'}` | `link` |
   | `failglob` | `{'BASHOPTS': 'failglob'}` | `launch` |
@@ -113,7 +113,7 @@
 
 Run: `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_c3c_launch.py' -k InheritedShellOptionList -k inherited_shell_options -k inherited_xtrace -k ignores_inherited_nocasematch -k parent_exports_of_internal_names -v`
 Expected:
-- FAIL: `test_reset_lists_match_default_off_options`、`test_bypass_id_check_ignores_inherited_nocasematch`、`test_inherited_shell_options_do_not_change_launches` の `noclobber`・`noglob`・`keyword`・`physical`・`failglob`・`all-set` の subTest と、`all-shopt` の subTest（`BASHOPTS` が子に残るため）。
+- FAIL（実装中に noglob の組を `launch` に替え、残った `launch.*` で落ちる形にした。記録の節の「実装中の逸脱」）: `test_reset_lists_match_default_off_options`、`test_bypass_id_check_ignores_inherited_nocasematch`、`test_inherited_shell_options_do_not_change_launches` の `noclobber`・`noglob`・`keyword`・`physical`・`failglob`・`all-set` の subTest と、`all-shopt` の subTest（`BASHOPTS` が子に残るため）。
 - PASS: `test_inherited_xtrace_still_traces`、`test_inherited_shell_options_add_no_exports`、`test_parent_exports_of_internal_names_do_not_reach_children`（`run_launch_pair` に出しても通る）。
 
 Run: `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_claude_project_launch.py' -k ledger_rewrite_survives_group_signal -k noclobber_is_inherited -v`
@@ -279,6 +279,8 @@ PR の head の SHA で CI（ubuntu-24.04。`lint とビルド不要のテスト
 - 承認の後の最初の作業（plan-review の手順 7）: この計画を `docs/superpowers/plans/2026-12-15-inherited-shell-options-299.md` に、版と生の出力（Codex は最終メッセージだけ、Claude は `.result` だけ）を `docs/superpowers/plans/2026-12-15-inherited-shell-options-299/` に写す（公開の点検をし、記録の節のパスをそこへの相対パスに直す）。設計に jj1xgo の 2 点を書き足す。ブランチに commit する。review-data の表に初回の結果（Claude・Sol・Astra。Astra も `role=formal`）を写して Astra の見直しの件数を数え、台帳 `knowledge/モデル別の実績-本運用-2026-12.md` に所要を書く
 - 確認限定巡 1: Codex（gpt-6.3-astra、C1〜I7、所要 37 秒、45,729 tokens）→ すべて直った。実装に渡せる。生の出力 `2026-12-15-inherited-shell-options-299/codex-astra-confirm1.md`
 - 確認限定巡 1: Claude（C1・I1・I2・I3・I4、session `1f105169-fd63-4f0a-8a5a-f5c6ecbea365`、所要 27 秒）→ すべて直った。実装に渡せる。生の出力 `2026-12-15-inherited-shell-options-299/claude-confirm1.md`
+
+- 実装中の逸脱（2026-12-15）: Task 1 Step 2 で noglob の組（`-b`）が直す前の c3c でも通った（noglob が壊すのは本起動の後の `rm -f -- ./launch."$$".*` で、podman の呼び出しは変わらない）。jj1xgo が AskUserQuestion で「直して進める」を選び、noglob の組を `launch` に替え、すべての組で本起動の後に `launch.*` が残らないことも確かめる形にした。
 
 区分: 境界（c3c 本体の冒頭と `docs/development-invariants.md` の不変条件を変え、`--bypass` の ID の検査と `SECRETS_DIR` の検査の動きに関わる）
 推奨実装: Opus（セキュリティ境界の不変条件に触れるため、グローバル指示の「Opus を推す条件」に当たる。Sonnet は、手順が具体的なので実装はできる見込みだが、境界の条件で外した。Codex は c3c の運用で専らレビュアー）

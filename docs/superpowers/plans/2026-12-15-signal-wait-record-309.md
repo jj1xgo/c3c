@@ -24,6 +24,7 @@
 - 本体に足すのは trap だけで、本体に `trap ''`（無視）を足さない。subshell の中の `trap '' HUP INT TERM` は消さない・動かさない。
 - 掛けてから戻すまでの間に、subshell 以外の処理をはさまない。subshell が失敗した経路でも戻す（戻す前に `return`・`exit` しない）。
 - 3 か所は本起動の trap（`prepare_launch_identity()`、3738 行目で呼ぶ）より前で呼ばれ、その時点で本体に HUP・TERM の trap は無い。戻す先が既定でよいのはこのためで、その旨を関数の注釈と不変条件に書く。
+  - 実装の後の追記（2026-12-15）: PR 前レビューの Sol の Important（起動の前に `BASH_ENV` などで掛かっていた HUP・TERM の trap が書き換えの後に消える）を受け、jj1xgo が AskUserQuestion で「冒頭で既定に戻す」を選んだ。`c3c` の冒頭（`trap 'exit 1' INT` の直後）で `trap - HUP TERM` を実行し、起動の前の trap を受け継がない（INT と同じ）。戻す先が既定でよい根拠は、この冒頭の `trap - HUP TERM` と、本起動の trap より前でしか呼ばないことの 2 つになる（50c0ac3。試験は `test_hup_term_traps_from_before_launch_are_not_inherited`）。
 - `set -euo pipefail` の下なので、subshell の rc は `rc=0; ( … ) || rc=$?` の形で取る。新しい変数の名前を足したら、冒頭の `export -n` の内部の変数の名前の一覧（#292）にも足し、`test_c3c_internal_names.py` で一致を確かめる（`rc` は一覧に既にある）。
 - 試験の単独の実行は `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_claude_project_launch.py' -k <語> -v` の形にする（`tests/` に `__init__.py` が無いため）。`-v` の出力で、信号の試験が `skipped` になっていないことも見る（試験のプロセスが信号を無視していたり `jq` が無かったりすると skip になり、rc 0 でも見ていないことになる）。skip が出たら、その試験を `not run` として理由と一緒に報告する。
 - 挙動を変えたら README.md の該当の節を同じ commit で直す。ファイルを編集したら `./lint.sh` を回す（root `AGENTS.md`）。このホストで回すので、Expected は rc 0 で、WARN・SKIP・ERROR の行が無いこと（コンテナ内の開発イメージの版の WARNING の例外は当たらない）。Compose 検証や ruff を飛ばした SKIP が出たら、その検査を `not run` として理由と一緒に報告する。

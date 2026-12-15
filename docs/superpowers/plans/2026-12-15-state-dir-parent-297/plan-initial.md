@@ -18,7 +18,7 @@
 
 **REQUIRED SUB-SKILL:** Use superpowers:test-driven-development（コードを変える計画。Task 1 の前に 1 回読み込む）
 
-- 作業場所: worktree `.claude/worktrees/state-dir-parent-297`（c3c の checkout からの相対。ブランチ `worktree-state-dir-parent-297`、基点 f756e22）。`~/Projects/c3c` の checkout を切り替えない（`~/bin/c3c` がそこを指す）。
+- 作業場所: worktree `.claude/worktrees/state-dir-parent-297`（c3c の checkout からの相対。ブランチ `worktree-state-dir-parent-297`、基点 f756e22）。普段の checkout（`<checkout>`）を切り替えない（起動口 `<launcher>` がそこを指す）。
 - `c3c` を変える前に `docs/development-invariants.md` の 27 行目（MCP の承認記録）、29 行目（Claude の project 設定の承認記録）、49 行目（起動の身元情報。`state_dir_enter()` の照合の説明）を読む。
 - rc の意味は変えない: 0 入れた。2 は `CC_STATE_DIR` に入れないか、段の lstat に失敗した（今どおり）と、`CC_STATE_DIR` に入った先の `stat .` に失敗したとき。1 はそれ以外（今の理由に加えて、親の照合・全段の照合が外れたとき、その `stat` が失敗したとき）。
 - `CC_STATE_DIR` 自体は今どおり symlink を辿ってよい（照合の起点は `cd -P` で入った先）。

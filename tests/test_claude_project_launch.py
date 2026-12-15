@@ -653,6 +653,126 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
             self.store.chmod(0o700)
             self.assertEqual(record.read_text(), 'a' * 64)
 
+    def move_after_stat(self, trigger, moved, dest):
+        """state_dir_enter() が段 trigger を lstat した直後（cd の前）に 1 回だけ、絶対パスの moved を dest へ mv し、moved の位置に
+        dest への symlink を置く stat を self.bin に置く（#297）。同じファイルシステムの上の rename なので、moved の device と inode は
+        変わらず、入った先の照合だけでは見分けられない。marker を返す。"""
+        real_stat = shutil.which('stat')
+        marker = self.root / ('moved-' + dest.name)
+        marker.unlink(missing_ok=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        q = shlex.quote
+        fake = self.bin / 'stat'
+        fake.write_text('#!/bin/sh\n'
+                        f'out=$({q(real_stat)} "$@"); rc=$?\n'
+                        f'case "$*" in *"%F %d:%i -- ./{trigger}")\n'
+                        f'  if [ ! -e {q(str(marker))} ]; then\n'
+                        f'    mv -- {q(str(moved))} {q(str(dest))} && ln -s {q(str(dest))} {q(str(moved))} &&\n'
+                        f'      : >| {q(str(marker))}\n'
+                        '  fi ;;\n'
+                        'esac\n'
+                        'printf "%s\\n" "$out"\n'
+                        'exit $rc\n')
+        fake.chmod(0o755)
+        return marker
+
+    def assert_moved(self, marker, dest, ident):
+        """差し替えが起き、dest が動かす前と同じディレクトリ（rename での移動）であることを確かめる。"""
+        self.assertTrue(marker.exists(), '動かしていない')
+        st = dest.lstat()
+        self.assertEqual((st.st_dev, st.st_ino), ident, 'rename でない移動で、試験の前提が崩れている')
+
+    def test_claude_record_write_stops_when_store_moved_out_after_check(self):
+        # #297: 段を lstat した直後に、その段か上の段を外へ動かし、元の名前を移動先への symlink にする（device と inode は
+        # 変わらない）。段ごとの全段の照合で止まり、動かされた先で chmod も作ることも書くこともしない。chain は、下の段に
+        # 入る前に上の段だけを動かす形（下の段の .. は一致するので、一つ上の段とだけ比べる照合では通って chmod してしまう）。
+        cases = (('per-level-mcp-approvals', 0o755, None, 'mcp-approvals', 'mcp-approvals'),
+                 ('per-level-claude-project', 0o700, 0o755, 'claude-project', 'claude-project'),
+                 ('chain', 0o700, 0o755, 'claude-project', 'mcp-approvals'))
+        for case, store_mode, project_mode, trigger, moved_part in cases:
+            with self.subTest(case=case):
+                self.reset_store()
+                (self.bin / 'stat').unlink(missing_ok=True)
+                self.store.mkdir(parents=True)
+                self.store.chmod(store_mode)
+                if project_mode is not None:
+                    (self.store / 'claude-project').mkdir()
+                    (self.store / 'claude-project').chmod(project_mode)
+                moved = self.store if moved_part == 'mcp-approvals' else self.store / 'claude-project'
+                dest = self.root / 'moved' / case
+                before = self.outside_tree(moved)
+                st = moved.lstat()
+                marker = self.move_after_stat(trigger, moved, dest)
+                result = self.launch(tty=True, answer='y')
+                self.assert_moved(marker, dest, (st.st_dev, st.st_ino))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(self.main_runs(), [])
+                self.assertEqual(self.outside_tree(dest), before)
+
+    def test_clean_skips_when_store_moved_out_after_check(self):
+        # #297: --clean <dir> も、段を lstat した直後に外へ動かされた段（か上の段）の中を消さずにスキップする。MCP の記録と
+        # Claude の記録を置き、chain では MCP の清掃は動かす前に走る（MCP の記録を今どおり消す）。
+        name = self.project_name()
+        for case, trigger in (('per-level-mcp-approvals', 'mcp-approvals'), ('chain', 'claude-project')):
+            with self.subTest(case=case):
+                self.reset_store()
+                (self.bin / 'stat').unlink(missing_ok=True)
+                (self.store / 'claude-project').mkdir(parents=True)
+                self.store.chmod(0o700)
+                (self.store / 'claude-project').chmod(0o700)
+                (self.store / name).write_text('a' * 64)
+                (self.store / 'claude-project' / (name + '.json')).write_text('{}')
+                dest = self.root / 'moved' / ('clean-' + case)
+                before = self.outside_tree(self.store)
+                st = self.store.lstat()
+                marker = self.move_after_stat(trigger, self.store, dest)
+                result = self.run_launcher('--clean', str(self.proj))
+                self.assert_moved(marker, dest, (st.st_dev, st.st_ino))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.clean_result(result.stdout, 'Claude project 設定の承認記録'), SKIP_UNSAFE_CLAUDE)
+                if case == 'chain':
+                    self.assertEqual(self.clean_result(result.stdout, 'MCP 承認記録'), '削除しました。')
+                    self.assertEqual(self.outside_tree(dest), [item for item in before if item[0] != name])
+                else:
+                    self.assertEqual(self.clean_result(result.stdout, 'MCP 承認記録'), SKIP_UNSAFE_MCP)
+                    self.assertEqual(self.outside_tree(dest), before)
+
+    def test_clean_skips_when_check_stat_fails(self):
+        # #297: 起点の stat が失敗したら「見つからないか、確かめられない」、全段の照合の stat が失敗するか、期待どおりの出力を
+        # 出しても rc 0 以外で終わったら「安全に入れない」として、消さずにスキップする（終了コードと出力を別々に見る）。
+        name = self.project_name()
+        real_stat = shutil.which('stat')
+        any_level = "'-c %d:%i -- . ..'*"
+        cases = (('start-fails', "'-c %d:%i -- .'", 'exit 1', SKIP_MISSING, SKIP_MISSING, True),
+                 ('check-fails', any_level, 'exit 1', SKIP_UNSAFE_MCP, SKIP_UNSAFE_CLAUDE, True),
+                 ('check-rc-only', any_level, 'printf "%s\\n" "$out"; exit 1', SKIP_UNSAFE_MCP, SKIP_UNSAFE_CLAUDE, True),
+                 ('check-partial', any_level, 'printf "%s\\n" "$out" | head -n 1; exit 1',
+                  SKIP_UNSAFE_MCP, SKIP_UNSAFE_CLAUDE, True),
+                 ('second-level-fails', "'-c %d:%i -- . .. ../..'", 'exit 1', '削除しました。', SKIP_UNSAFE_CLAUDE, False))
+        for case, pattern, action, mcp_line, claude_line, mcp_kept in cases:
+            with self.subTest(case=case):
+                self.reset_store()
+                (self.store / 'claude-project').mkdir(parents=True)
+                self.store.chmod(0o700)
+                (self.store / 'claude-project').chmod(0o700)
+                mcp_record = self.store / name
+                claude_record = self.store / 'claude-project' / (name + '.json')
+                mcp_record.write_text('a' * 64)
+                claude_record.write_text('{}')
+                fake = self.bin / 'stat'
+                fake.write_text('#!/bin/sh\n'
+                                f'out=$({shlex.quote(real_stat)} "$@"); rc=$?\n'
+                                f'case "$*" in {pattern}) {action} ;; esac\n'
+                                'printf "%s\\n" "$out"\n'
+                                'exit $rc\n')
+                fake.chmod(0o755)
+                result = self.run_launcher('--clean', str(self.proj))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.clean_result(result.stdout, 'MCP 承認記録'), mcp_line)
+                self.assertEqual(self.clean_result(result.stdout, 'Claude project 設定の承認記録'), claude_line)
+                self.assertEqual(mcp_record.exists(), mcp_kept)
+                self.assertTrue(claude_record.exists())
+
     def test_claude_record_leaf_dir_symlink_is_replaced_not_followed(self):
         # 記録の位置を外のディレクトリへの symlink にする。mv -T なら外へ移さず、リンクを記録で置き換える。
         outside = self.make_outside('outside')

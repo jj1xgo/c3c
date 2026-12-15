@@ -53,7 +53,7 @@ export -n \
   _chp_line _hm_forms _hm_mids _hm_source _hm_spelled _hm_target _lef_file _lef_ignored _lef_key _lef_line \
   _legacy_vars_found _lek_new _lek_old _lek_pair _lek_rc _li_reason _li_sources _lv a age agents_path alias \
   approval_store arg argc args auth_json_perm b bad base boundary_keys_found build_epoch c candidate candidates \
-  cfg cfg_real chain codex_cachebust codex_dir_logical codex_dir_perm codex_dir_real codex_homes codex_real_msg \
+  cfg cfg_real chain check_paths codex_cachebust codex_dir_logical codex_dir_perm codex_dir_real codex_homes codex_real_msg \
   codex_value combined comp config_rc content_hash create created credentials credentials_mids cur current_hash \
   current_ref d dir dir_forms dir_ids dir_mids entry_rc exists_rc expected export_dir_perm extra f fail fail_names \
   fallback fetch_rc file files fixed form forms_rc found fp fp_desc fp_json from_ledger from_ledger_flags \
@@ -2506,15 +2506,26 @@ launch_identity_rw_sources() {
 
 # state ディレクトリ（CC_STATE_DIR。ここは symlink を辿ってよい）の下の置き場へ 1 段ずつ入る。起動の身元情報と承認の記録の置き場で
 # 使う。cwd を変えるので subshell の中で呼ぶ。引数は、作るなら 1・作らないなら 0 と、入る段の名前（launch-identity と
-# <PROJECT_NAME>、mcp-approvals と claude-project など）。各段は symlink を
-# 辿らずに読んだ（lstat）実体のディレクトリに限り、入った先（カーネルの cwd）がその device と inode と同じことを確かめる（bash の
-# cd -P の PWD は文字列で解決した名前で、chdir した先を表さないため。間に symlink へ差し替えられても辿った先で何もしない）。
-# 作るときは無い段を 700 で作り、入った後に chmod 700 する。入れたら rc 0。state ディレクトリに入れないか、段の lstat に失敗した
-# （無い、読めない）ときは rc 2、それ以外（symlink、ディレクトリでない、入れない、入った先が違う、chmod できない）は rc 1。
+# <PROJECT_NAME>、mcp-approvals と claude-project など）。各段は symlink を辿らずに読んだ（lstat）実体のディレクトリに限って入り、
+# 入るたびに、その段から起点（CC_STATE_DIR に入った先）までの全段を照合する（#297）: 1 回の stat で . .. ../.. … を取り、
+# 入った先（カーネルの cwd）が lstat と同じ device と inode で、..・../.. … が一つ上の段から起点までのそれぞれと同じこと。入った先
+# だけを比べると、確かめた後に段を同じファイルシステムの中で置き場の外へ rename し（device と inode は変わらない）元の名前を移動先
+# への symlink にされたとき、動かされた先で操作するため。一つ上の段とだけ比べると、下の段に入る前に上の段だけを動かされたとき
+# に通るため。bash の cd -P の PWD は文字列で解決した名前で、chdir した先を表さないので使わない。作るときは無い段を 700 で作り、
+# その段の照合が通った後に chmod 700 する（次の段の mkdir も照合の後）。保証は、照合の stat がそれぞれのパスを調べたとき、その
+# パスが期待の device と inode だったことまで。名前が続いていることは確かめない（同じ親の下で段を別の名前に変えて元の名前を
+# そこへの symlink にされると通り、その別の名前のディレクトリの中で操作する。そこも元と同じ親の下にある）。照合の途中（パスを
+# 順に調べる間）と照合の後に段を外へ動かされる隙間は残る（動かすには置き場の親と移動先に書ける権限が要り、その権限があれば
+# 直接書けるので、新しくできることは無い。README の限界）。
+# 入れたら rc 0。state ディレクトリに入れないか、起点の stat に失敗したか、段の lstat に失敗した（無い、読めない）ときは rc 2、
+# それ以外（symlink、ディレクトリでない、入れない、全段の照合が外れた〈照合の stat の終了コードが 0 でないか、出力が期待と違う〉、
+# chmod できない）は rc 1。
 state_dir_enter() {
-  local create="$1" comp info
+  local create="$1" comp info expected out check_paths=(.)
   shift
   CDPATH='' cd -P -- "$CC_STATE_DIR" 2>/dev/null || return 2
+  # 起点の device と inode。期待は、入った段から起点まで（上の段ほど後ろ）を改行でつないだもの。
+  expected=$(stat -c '%d:%i' -- . 2>/dev/null) || return 2
   for comp in "$@"; do
     if [[ "$create" == 1 ]]; then
       mkdir -m 700 -- "./$comp" 2>/dev/null || true
@@ -2522,7 +2533,12 @@ state_dir_enter() {
     info=$(LC_ALL=C stat -c '%F %d:%i' -- "./$comp" 2>/dev/null) || return 2
     [[ "$info" == "directory "* ]] || return 1
     CDPATH='' cd -P -- "./$comp" 2>/dev/null || return 1
-    [[ "$(stat -c '%d:%i' . 2>/dev/null)" == "${info#directory }" ]] || return 1
+    # 照合のパスは . .. ../.. …（入った段の数 + 1 個）。stat は途中のパスで失敗してもほかの結果を出して rc 1 で終わるので、
+    # 終了コードと出力を別々に見る。
+    if [[ "${check_paths[-1]}" == . ]]; then check_paths+=(..); else check_paths+=("${check_paths[-1]}/.."); fi
+    expected="${info#directory }"$'\n'"$expected"
+    out=$(stat -c '%d:%i' -- "${check_paths[@]}" 2>/dev/null) || return 1
+    [[ "$out" == "$expected" ]] || return 1
     if [[ "$create" == 1 ]]; then
       chmod 700 . 2>/dev/null || return 1
     fi

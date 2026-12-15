@@ -418,14 +418,14 @@ class LaunchCase(unittest.TestCase):
         kwargs.setdefault('cwd', self.root)
         return self.run_entry(self.legacy_link, *args, **kwargs)
 
-    def compose_calls(self, verb=None):
-        calls = [c for c in self.calls if c['args'][:1] == ['compose']]
+    def compose_calls(self, verb=None, calls=None):
+        calls = [c for c in (self.calls if calls is None else calls) if c['args'][:1] == ['compose']]
         if verb:
             calls = [c for c in calls if verb in c['args']]
         return calls
 
-    def preflight_calls(self):
-        return [c for c in self.compose_calls('run') if any(a.endswith(PREFLIGHT_OVERRIDE) for a in c['args'])]
+    def preflight_calls(self, calls=None):
+        return [c for c in self.compose_calls('run', calls) if any(a.endswith(PREFLIGHT_OVERRIDE) for a in c['args'])]
 
     def main_runs(self):
         return [c for c in self.compose_calls('run') if not any(a.endswith(PREFLIGHT_OVERRIDE) for a in c['args'])]
@@ -462,6 +462,48 @@ class EntryResolutionTests(LaunchCase):
         self.assertFalse((REPO / 'c3c').is_symlink())
         self.assertTrue(os.access(REPO / 'c3c', os.X_OK))
         self.assertFalse(os.path.lexists(REPO / 'claude-container'))
+
+    def test_relative_launcher_ignores_inherited_cdpath(self):
+        # 親が CDPATH を export していても、相対パスで起動した c3c の置き場所は実ファイルの親になる（#299）。
+        decoy = self.root / 'decoy' / 'runner'
+        decoy.mkdir(parents=True)
+        self.assert_run_dir(self.run_entry('runner/c3c', str(self.proj), cwd=self.root,
+                                           env_extra={'CDPATH': str(self.root / 'decoy')}))
+
+    def test_launcher_dir_is_the_physical_parent(self):
+        # c3c の置き場所は、bash が実際に開いた c3c の親（PR 前レビューの Sol I1。#299）。ディレクトリの symlink を .. で
+        # 抜けるパスを論理の cd で辿らない。dirname が - になるパスで cd が OLDPWD を選ばない。
+        (self.runner / 'sub').mkdir()
+        (self.root / 'lnk').symlink_to(self.runner / 'sub')
+        (self.root / '-').symlink_to(self.runner)
+        for entry in ('lnk/../c3c', '-/c3c'):
+            with self.subTest(entry=entry):
+                self.assert_run_dir(self.run_entry(entry, str(self.proj), cwd=self.root, command_prefix=('bash', '--')))
+
+    def test_dirname_failure_is_an_explicit_error(self):
+        # dirname が無いか空を返すと、c3c の置き場所を決めずに明示エラーで止まる（PR 後レビューの Sol I1。#299）。
+        # 空の出力に /. を付けた cd -P -- /. が成功して、RUN_DIR を / にしない。
+        nodirname = self.root / 'nodirname'
+        nodirname.mkdir()
+        for directory in ('/usr/bin', '/bin', '/usr/local/bin'):
+            if not os.path.isdir(directory):
+                continue
+            for name in os.listdir(directory):
+                if name == 'dirname' or os.path.lexists(nodirname / name):
+                    continue
+                (nodirname / name).symlink_to(os.path.join(directory, name))
+        empty = self.root / 'empty-dirname'
+        empty.mkdir()
+        (empty / 'dirname').write_text('#!/bin/sh\nexit 0\n')
+        (empty / 'dirname').chmod(0o755)
+        for label, path in (('無い', str(self.bin) + ':' + str(nodirname)),
+                            ('空を返す', str(empty) + ':' + self.env['PATH'])):
+            with self.subTest(dirname=label):
+                result = self.run_entry(self.launcher, str(self.proj), env_extra={'PATH': path})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('起動スクリプトの実体を解決できません', result.stderr)
+                self.assertNotIn('RUN DIR:', result.stdout)
+                self.assertEqual(self.calls, [])
 
     def test_absolute_symlink_from_another_directory(self):
         link = self.root / 'abs-bin' / 'c3c'
@@ -1381,6 +1423,14 @@ class ClaudeBypassTests(LaunchCase):
                 self.assertIn(message, result.stderr)
                 self.assertEqual(self.main_runs(), [])
 
+    def test_bypass_id_check_ignores_inherited_nocasematch(self):
+        # 親から nocasematch（BASHOPTS）を受け継いでも、ID の検査は大文字の ID を断る（#299）。
+        self.state.update({'image_id': 'AB' * 32})
+        result = self.run_c3c('--bypass', str(self.proj), env_extra={'BASHOPTS': 'nocasematch'})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('ID と label を読めません', result.stderr)
+        self.assertEqual(self.main_runs(), [])
+
     def test_rebuild_bypass_pins_after_build(self):
         for label, args, state in (('-b', ('-b', '--bypass'), {}),
                                    ('unbuilt', ('--bypass',), {'image_exists': False})):
@@ -1544,6 +1594,61 @@ def compose_rw_bind_sources(text):
     return found
 
 
+# 親から受け継いでも c3c が切らない設定（#299。docs/development-invariants.md の「受け継いだ bash の設定を切る」の項）。
+KEPT_SET = {'allexport', 'errexit', 'nounset', 'pipefail', 'xtrace', 'verbose', 'posix', 'ignoreeof', 'noexec', 'onecmd'}
+KEPT_SHOPT = {'compat31', 'compat32', 'compat40', 'compat41', 'compat42', 'compat43', 'compat44',
+              'login_shell', 'restricted_shell'}
+
+
+def bash_option_defaults():
+    """試験を走らせる bash の既定を読み、(set の既定で切れている項目, set の全項目, shopt の既定で切れている項目,
+    shopt の全項目) を返す。"""
+    out = subprocess.run(['env', '-i', 'PATH=' + os.environ['PATH'], 'bash', '--norc', '--noprofile', '-c',
+                          'set +o; shopt -p'], capture_output=True, text=True, check=True).stdout
+    set_off, set_all, shopt_off, shopt_all = set(), set(), set(), set()
+    for line in out.splitlines():
+        command, flag, name = line.split()
+        if command == 'set':
+            set_all.add(name)
+            if flag == '+o':
+                set_off.add(name)
+        else:
+            shopt_all.add(name)
+            if flag == '-u':
+                shopt_off.add(name)
+    return set_off, set_all, shopt_off, shopt_all
+
+
+def expected_reset_lists():
+    """c3c が冒頭で切るべき set と shopt の項目（ABC 順）。c3c の本文からは作らない（直す前の c3c でも同じ入力にする）。"""
+    set_off, _, shopt_off, _ = bash_option_defaults()
+    return sorted(set_off - KEPT_SET), sorted(shopt_off - KEPT_SHOPT)
+
+
+def c3c_reset_lists():
+    """c3c の本文の、行頭が set +o の文と shopt -u の文（2>/dev/null より前）に並ぶ項目。"""
+    set_list, shopt_list = [], []
+    for line in (REPO / 'c3c').read_text().splitlines():
+        if line.startswith('set +o '):
+            set_list += [word for word in line.split()[1:] if word != '+o']
+        elif line.startswith('shopt -u '):
+            shopt_list += line.split('2>/dev/null', 1)[0].split()[2:]
+    return set_list, shopt_list
+
+
+class InheritedShellOptionListTests(unittest.TestCase):
+    def test_reset_lists_match_default_off_options(self):
+        # c3c が冒頭で切る一覧が、試験を走らせる bash の既定で切れている項目から「切らない設定」を除いたものと
+        # ちょうど一致する（#299）。bash を上げて項目が増えたら落ちるので、切るか KEPT_* に入れるかを決め直す。
+        # shopt は、この bash が知らない名前（CI の bash 5.2 での 5.3 の項目）だけ一覧に余ってよい。
+        set_off, _, shopt_off, shopt_all = bash_option_defaults()
+        set_list, shopt_list = c3c_reset_lists()
+        self.assertEqual(set(set_list), set_off - KEPT_SET)
+        self.assertEqual(set(shopt_list) & shopt_all, shopt_off - KEPT_SHOPT)
+        self.assertEqual(len(set_list), len(set(set_list)), set_list)
+        self.assertEqual(len(shopt_list), len(set(shopt_list)), shopt_list)
+
+
 class MainRunNameTests(LaunchCase):
     def main_name(self, result):
         args = self.assert_single_run(result)['args']
@@ -1609,9 +1714,55 @@ class MainRunNameTests(LaunchCase):
         self.assertTrue(any(args[0] == 'stop' for args, _ in plain), [args for args, _ in plain])
         self.assertEqual(exported_names({'SHELLOPTS': 'allexport:posix:history:ignoreeof'}), plain)
         # shopt の compat31〜compat44 は、bash が起動時に BASH_COMPAT を作る（bash 5.3.15）。両方の起動に同じ
-        # BASHOPTS を渡し（BASHOPTS は親が export した名前として両方に残る）、BASH_COMPAT だけの違いを見る。
+        # BASHOPTS を渡し（c3c が BASHOPTS の export も外すので、BASHOPTS は両方とも子に渡らない。#299）、
+        # BASH_COMPAT だけの違いを見る。
         plain_compat = exported_names({'BASHOPTS': 'compat44'})
         self.assertEqual(exported_names({'SHELLOPTS': 'allexport', 'BASHOPTS': 'compat44'}), plain_compat)
+
+    def launch_values(self, call):
+        # 起動の身元情報のファイルの名前は起動ごとに変わる（launch.<PID>.XXXXXX）ので、非空のパスだけを印に置き換える。
+        # 未設定（None）と空文字はそのまま比べる（compose は空なら /dev/null、非空ならそのファイルを載せる）。
+        env = dict(call['env'])
+        if env['C3C_LAUNCH_IDENTITY_FILE']:
+            env['C3C_LAUNCH_IDENTITY_FILE'] = '<起動ごとのファイル>'
+        return env
+
+    def run_launch_pair(self, args, state, gate, env_extra):
+        """普段の起動と env_extra を足した起動を、同じ状態から走らせる（1 回目が書く起動台帳・承認記録・ビルドの文脈を、
+        2 回目の前に戻す）。2 回目の後にも戻し、組の順に結果が左右されないようにする。
+        (普段の結果, 普段の呼び出し, もう一方の結果, もう一方の呼び出し) を返す。結果の launch_files は、その起動の後に
+        残った起動の身元情報のファイル。"""
+        kept = [self.home, self.proj, self.tmpdir, self.runner / '.build-context']
+        saved = self.root / 'saved-pair'
+
+        def restore():
+            for i, path in enumerate(kept):
+                shutil.rmtree(path, ignore_errors=True)
+                if (saved / str(i)).exists():
+                    shutil.copytree(saved / str(i), path, symlinks=True)
+
+        def launch(extra):
+            self.fake_od()
+            self.state = dict(state)
+            if gate:
+                self.use_claude_gate()
+            result = self.run_c3c(*args, env_extra=extra)
+            # 起動の後に残った起動の身元情報のファイル（launch.<PID>.*）。普段の起動は、本起動の後に自分の分を消す。
+            result.launch_files = sorted(str(f.relative_to(self.state_dir))
+                                         for f in (self.state_dir / 'launch-identity').rglob('launch.*'))
+            return result, self.calls
+
+        shutil.rmtree(saved, ignore_errors=True)
+        for i, path in enumerate(kept):
+            if path.exists():
+                shutil.copytree(path, saved / str(i), symlinks=True)
+        try:
+            plain_result, plain_calls = launch({})
+            restore()
+            other_result, other_calls = launch(env_extra)
+        finally:
+            restore()
+        return plain_result, plain_calls, other_result, other_calls
 
     def test_parent_exports_of_internal_names_do_not_reach_children(self):
         # 親が c3c の内部の変数と同じ名前を自分で export していても、c3c がその名前に入れた値も親の値も子に出ない（#292）。
@@ -1622,51 +1773,16 @@ class MainRunNameTests(LaunchCase):
         internal = {n for n in names.assigned_names(text) - names.exported_names(text) if not names.is_parent_name(n)}
         parent = dict.fromkeys(internal | {'name', 'BUILD', 'ledger_fd', 'item'}, 'parent-292')
 
-        # 2 回の起動を同じ状態から走らせる（1 回目が書く起動台帳・承認記録・ビルドの文脈を、2 回目の前に戻す）。
-        kept = [self.home, self.proj, self.tmpdir, self.runner / '.build-context']
-        saved = self.root / 'saved-292'
-
-        def save():
-            shutil.rmtree(saved, ignore_errors=True)
-            for i, path in enumerate(kept):
-                if path.exists():
-                    shutil.copytree(path, saved / str(i), symlinks=True)
-
-        def restore():
-            for i, path in enumerate(kept):
-                shutil.rmtree(path, ignore_errors=True)
-                if (saved / str(i)).exists():
-                    shutil.copytree(saved / str(i), path, symlinks=True)
-
-        def launch(args, state, gate, env_extra):
-            self.fake_od()
-            self.state = dict(state)
-            if gate:
-                self.use_claude_gate()
-            result = self.run_c3c(*args, env_extra=env_extra)
-            return result, self.calls
-
-        def values(call):
-            # 起動の身元情報のファイルの名前は起動ごとに変わる（launch.<PID>.XXXXXX）ので、非空のパスだけを印に置き換える。
-            # 未設定（None）と空文字はそのまま比べる（compose は空なら /dev/null、非空ならそのファイルを載せる）。
-            env = dict(call['env'])
-            if env['C3C_LAUNCH_IDENTITY_FILE']:
-                env['C3C_LAUNCH_IDENTITY_FILE'] = '<起動ごとのファイル>'
-            return env
-
         # -b は build・本起動を通る。.claude を置く本起動の組より先に走らせる（検査用コンテナの応答を与えないため）。
         for label, args, state, gate in (('-b', ('-b', str(self.proj)), {'image_exists': True}, False),
                                          ('launch', (str(self.proj),), {'image_exists': True, 'left_by_run': True}, True)):
             with self.subTest(label):
-                save()
-                result, plain = launch(args, state, gate, {})
+                result, plain, exported_result, exported = self.run_launch_pair(args, state, gate, parent)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 if gate:
                     # 本起動は、終了時の後始末（stop）と検査用コンテナの呼び出しまで通る。
                     self.assertTrue(any(c['args'][0] == 'stop' for c in plain), [c['args'] for c in plain])
-                    self.assertEqual(len(self.preflight_calls()), 1, [c['args'] for c in plain])
-                restore()
-                exported_result, exported = launch(args, state, gate, parent)
+                    self.assertEqual(len(self.preflight_calls(plain)), 1, [c['args'] for c in plain])
                 self.assertEqual(exported_result.returncode, 0, exported_result.stdout + exported_result.stderr)
                 # 引数の列が違えば、c3c が内部の名前を親の環境から読んでいる（#292 の範囲の外）。
                 self.assertEqual([c['args'] for c in exported], [c['args'] for c in plain])
@@ -1674,7 +1790,7 @@ class MainRunNameTests(LaunchCase):
                          for key in sorted(parent) if key in call['env_keys'] and key not in base['env_keys']]
                 self.assertEqual(leaks, [])
                 self.assertEqual([c['env_keys'] for c in exported], [c['env_keys'] for c in plain])
-                self.assertEqual([values(c) for c in exported], [values(c) for c in plain])
+                self.assertEqual([self.launch_values(c) for c in exported], [self.launch_values(c) for c in plain])
                 # compose に明示して渡す値は、export を外しても届く（両方で欠けて等しくなる誤りと分ける）。
                 for call in plain:
                     passed = call['args'][0] == 'compose' and ('build' in call['args'] or 'run' in call['args'])
@@ -1707,6 +1823,54 @@ class MainRunNameTests(LaunchCase):
         self.assertEqual([args for args, _ in inherited], [args for args, _ in plain])
         expected = {**dict.fromkeys(startup), 'C3C_TEST_PARENT_EXPORT': 'kept'}
         self.assertEqual([found for found in values() if found[1] != expected], [])
+
+    def test_inherited_shell_options_do_not_change_launches(self):
+        # 親が SHELLOPTS・BASHOPTS を export していても、c3c は冒頭で既定で切れている設定を切り、BASHOPTS の export も
+        # 外す（#299）。受け継いだ起動の podman の呼び出し（引数・環境の名前・値）が、普段の起動と同じことを確かめる。
+        # 受け継がせる項目は c3c の本文から作らず、bash の既定から作る（直す前の c3c でも同じ入力になる）。
+        # SECRETS_DIR には中身の無いディレクトリを渡す（failglob で空の glob が止まらないことを見る）。
+        empty_store = self.root / 'empty-store'
+        empty_store.mkdir(mode=0o700)
+        with (self.conf / 'env').open('a') as out:
+            out.write('SECRETS_DIR=' + str(empty_store) + '\n')
+        (self.root / 'plink').symlink_to(self.proj)
+        set_items, shopt_items = expected_reset_lists()
+        shopt_known = sorted(set(shopt_items) & bash_option_defaults()[3])
+        # -b は build・本起動を通る。link は symlink のパスで起動する。どちらも .claude を置く本起動の組より先に走らせる
+        # （検査用コンテナの応答を与えないため。run_launch_pair は組の後にも状態を戻す）。
+        pairs = {'-b': (('-b', str(self.proj)), {'image_exists': True}, False),
+                 'link': ((str(self.root / 'plink'),), {'image_exists': True, 'left_by_run': True}, False),
+                 'launch': ((str(self.proj),), {'image_exists': True, 'left_by_run': True}, True)}
+        # SHELLOPTS に privileged があると bash は BASHOPTS を読まないので、まとめた組は分け、privileged は外す。
+        cases = (('noclobber', {'SHELLOPTS': 'noclobber'}, ('launch',)),
+                 # noglob は本起動の後の launch.<PID>.* の削除を止める（podman の呼び出しは変わらない）。
+                 ('noglob', {'SHELLOPTS': 'noglob'}, ('launch',)),
+                 ('keyword', {'SHELLOPTS': 'keyword'}, ('-b',)),
+                 ('physical', {'SHELLOPTS': 'physical'}, ('link',)),
+                 ('failglob', {'BASHOPTS': 'failglob'}, ('launch',)),
+                 ('all-set', {'SHELLOPTS': ':'.join(n for n in set_items if n != 'privileged')}, ('-b', 'link', 'launch')),
+                 ('all-shopt', {'BASHOPTS': ':'.join(shopt_known)}, ('-b', 'link', 'launch')))
+        for inherited, env_extra, labels in cases:
+            for label in labels:
+                with self.subTest(inherited=inherited, pair=label):
+                    args, state, gate = pairs[label]
+                    plain_result, plain, other_result, other = self.run_launch_pair(args, state, gate, env_extra)
+                    self.assertEqual(plain_result.returncode, 0, plain_result.stdout + plain_result.stderr)
+                    self.assertEqual(other_result.returncode, 0, other_result.stdout + other_result.stderr)
+                    # CI の bash 5.2 は 5.3 の項目の名前を知らない。shopt -u の診断が漏れていないこと。
+                    self.assertNotIn('shopt', other_result.stderr)
+                    self.assertEqual([c['args'] for c in other], [c['args'] for c in plain])
+                    self.assertEqual([c['env_keys'] for c in other], [c['env_keys'] for c in plain])
+                    self.assertEqual([self.launch_values(c) for c in other], [self.launch_values(c) for c in plain])
+                    self.assertEqual(plain_result.launch_files, [])
+                    self.assertEqual(other_result.launch_files, [])
+
+    def test_inherited_xtrace_still_traces(self):
+        # xtrace は切らない（bash -x c3c で調べるため。#299）。冒頭より後の行も trace に出る。
+        result = self.run_c3c(self.proj, env_extra={'SHELLOPTS': 'xtrace'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(any(line.startswith('+ resolve_project_directory ') for line in result.stderr.splitlines()),
+                        result.stderr[-2000:])
 
     def test_existing_name_stops_before_run(self):
         self.fake_od()

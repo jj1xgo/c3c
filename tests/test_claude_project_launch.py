@@ -5,6 +5,7 @@ tests/test_launch_preflight.py の LaunchCase（隔離 HOME・fixture project・
 検査用コンテナの protocol は fake compose が state['claude_preflight'] から返す。
 """
 
+import itertools
 import json
 import os
 from pathlib import Path
@@ -720,9 +721,11 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
 
     def test_mcp_record_written_when_noclobber_is_inherited(self):
         # 親から noclobber（SHELLOPTS）を受け継いでも、mktemp で作った一時ファイルへ書ける（初回の承認で記録が書ける）。
-        # 起動そのものは、この後の Claude の検査用コンテナの準備（今回の範囲の外）が noclobber で止まるので、rc は見ない。
+        # c3c は冒頭で noclobber を切るので（#299）、この後の Claude の検査用コンテナの準備も止まらず、本起動まで進む。
         self.use_mcp()
-        self.launch(tty=True, answer='y', env_extra={'SHELLOPTS': 'noclobber'})
+        result = self.launch(tty=True, answer='y', env_extra={'SHELLOPTS': 'noclobber'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.main_runs()), 1)
         record = self.store / self.project_name()
         self.assertTrue(record.is_file() and not record.is_symlink())
         self.assertRegex(record.read_text(), r'\A[0-9a-f]{64}\Z')
@@ -980,9 +983,10 @@ class LedgerCleanSignalTests(ClaudeProjectLaunchCase):
         # 129・143 で終わる（#309）。順は mv の直後の launcher の状態で見る（run_launcher は subshell が受け継いだ
         # 出力のパイプが閉じるまで待つので、rc だけでは順が分からない。#305）。
         bits = {'HUP': 1 << 0, 'INT': 1 << 1, 'TERM': 1 << 14}
+        # 親から monitor（SHELLOPTS）を受け継いでも同じ（c3c は冒頭で monitor を切る。#299）。
         ledger = self.ledger()
-        for sig in ('HUP', 'TERM', 'INT'):
-            with self.subTest(sig=sig):
+        for inherited, sig in itertools.product(({}, {'SHELLOPTS': 'monitor'}), ('HUP', 'TERM', 'INT')):
+            with self.subTest(inherited=inherited, sig=sig):
                 if self.own_sigign() & bits[sig]:
                     # nohup の下などで試験のプロセスが既に無視していると、launcher も受け継いで止まらない
                     self.skipTest(f'試験のプロセスが {sig} を無視している（受け継ぐと launcher が止まらない）')
@@ -991,7 +995,7 @@ class LedgerCleanSignalTests(ClaudeProjectLaunchCase):
                 expected = self.write_ledger()
                 mv_dir, state = self.record_launcher_alive_after_mv(match_dest=str(ledger))
                 path = mv_dir + ':' + self.signal_group_in_ledger_mktemp(sig)
-                result = self.run_launcher('--clean', str(self.proj), env_extra={'PATH': path})
+                result = self.run_launcher('--clean', str(self.proj), env_extra={'PATH': path, **inherited})
                 # 先に一時ファイルを見る（直す前の失敗が、残ったことで出るように）
                 self.assertEqual(list(ledger.parent.glob('projects.tmp.*')), [], result.stderr)
                 self.assertEqual(ledger.read_text(), expected)

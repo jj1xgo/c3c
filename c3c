@@ -18,6 +18,19 @@ fi
 set +a
 # 普段の起動と同じく、子の bash に c3c の errexit:nounset:pipefail を渡さない。
 export -n SHELLOPTS
+# 親から受け継いだ set -o・shopt の設定（SHELLOPTS・BASHOPTS）で c3c の動きと子の環境を変えないよう、既定で
+# 切れている設定を切る（#299。noclobber で一時ファイルへ書けない、noglob・failglob で glob が変わる、keyword・
+# physical・nocasematch・monitor で解析・パス・比較・信号が変わるなど）。BASHOPTS の export も SHELLOPTS と同じ
+# 理由で外す（shopt -u で書き換わった値を子に渡さない）。切らないのは、bash -x c3c で調べるための xtrace・verbose、
+# 切るとシェル環境の変数（POSIXLY_CORRECT・IGNOREEOF・BASH_COMPAT）が変わる posix・ignoreeof・compat31〜compat44、
+# 上で扱う allexport・errexit・nounset・pipefail、受け継ぐと c3c が動き出さない noexec・onecmd、読み取り専用の
+# login_shell・restricted_shell。shopt -u は古い bash が知らない名前（bash 5.3 の項目）でも、ほかの名前は切ってから
+# rc 1 と診断を返すので、2>/dev/null || true で終える（知らない設定は受け継ぎようがない）。bash を上げて既定で切れて
+# いる項目が増えたら、tests/test_c3c_launch.py の test_reset_lists_match_default_off_options が落ちるので、ここに
+# 足すか切らない設定に入れるかを決め直す（docs/development-invariants.md の「受け継いだ bash の設定を切る」）。
+export -n BASHOPTS
+set +o emacs +o errtrace +o functrace +o histexpand +o history +o keyword +o monitor +o noclobber +o noglob +o nolog +o notify +o physical +o privileged +o vi
+shopt -u array_expand_once assoc_expand_once autocd bash_source_fullpath cdable_vars cdspell checkhash checkjobs direxpand dirspell dotglob execfail expand_aliases extdebug extglob failglob globstar gnu_errfmt histappend histreedit histverify huponexit inherit_errexit lastpipe lithist localvar_inherit localvar_unset mailwarn no_empty_cmd_completion nocaseglob nocasematch noexpand_translation nullglob progcomp_alias shift_verbose varredir_close xpg_echo 2>/dev/null || true
 # 親が c3c の内部の変数と同じ名前（例: name・BUILD）を export していると、bash はその export を残し、関数の
 # local も受け継ぐので、c3c が入れた値が子に出る（#292）。最初の代入より前に、内部の変数の名前の export を外す。
 # 一覧は「c3c が代入していて export していない名前」全部（上がグローバル〈大文字始まり〉、下がそれ以外。それぞれ

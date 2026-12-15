@@ -1015,6 +1015,27 @@ class LedgerCleanSignalTests(ClaudeProjectLaunchCase):
                 self.assertEqual(self.ledger().read_text(), expected)
                 self.assertEqual(result.returncode, -getattr(signal, 'SIG' + sig), result.stderr)
 
+    def test_hup_term_traps_from_before_launch_are_not_inherited(self):
+        # #309: 起動の前（BASH_ENV など）に掛かっていた HUP・TERM の trap は受け継がず、冒頭で既定に戻す（INT と同じく
+        # c3c が自分の信号の扱いを決める）。書き換えの前（podman rmi の途中）に届いても、その trap は動かずに死ぬ。
+        bits = {'HUP': 1 << 0, 'TERM': 1 << 14}
+        env_file = self.root / 'bash-env.sh'
+        marker = self.root / 'inherited-trap-ran'
+        env_file.write_text(f"trap 'echo HUP >> {shlex.quote(str(marker))}; exit 7' HUP\n"
+                            f"trap 'echo TERM >> {shlex.quote(str(marker))}; exit 7' TERM\n")
+        for sig in ('HUP', 'TERM'):
+            with self.subTest(sig=sig):
+                if self.own_sigign() & bits[sig]:
+                    self.skipTest(f'試験のプロセスが {sig} を無視している（受け継ぐと launcher が止まらない）')
+                marker.unlink(missing_ok=True)
+                self.write_ledger()
+                wrapper = self.signal_group_in('podman', 'rmi', sig)
+                result = self.run_launcher('--clean', str(self.proj),
+                                           env_extra={'PATH': wrapper + ':' + self.env['PATH'],
+                                                      'BASH_ENV': str(env_file)})
+                self.assertFalse(marker.exists(), result.stderr)
+                self.assertEqual(result.returncode, -getattr(signal, 'SIG' + sig), result.stderr)
+
     def test_ledger_rewrite_does_not_leak_signal_ignore(self):
         # 書き換えの間の信号の無視は subshell の中だけ。書き換えた後のイメージの整理（fake podman の image prune）が、
         # 試験のプロセスより多く HUP・INT・TERM を無視していない（nohup の下でも誤らないよう、試験のプロセスと比べる）。

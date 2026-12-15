@@ -56,6 +56,10 @@ export -n \
   source source_path spelled stamp stdio_json summary_lines support tail target targets tmp unresolved usage v \
   v_layout v_managed v_mode value vbi_kind vbi_path vbi_rc vbi_target want warn warn_prefix wd what word y
 trap 'exit 1' INT
+# 起動の前（BASH_ENV など）に掛かっていた HUP・TERM の trap は受け継がず、既定に戻す（#309。INT と同じく、c3c の
+# 信号の扱いは c3c が決める。下の restore_hup_term() が既定へ戻してよい前提でもある）。無視した状態で起動された
+# 信号（nohup の下の HUP など）には効かず、無視のまま。
+trap - HUP TERM
 
 # 記録の書き換え（台帳・承認の記録）の subshell の前後で使う（#309）。subshell は HUP・INT・TERM を無視して
 # 書き終えるが、本体が HUP・TERM ですぐ死ぬと、本体が終わった後に subshell の mv が遅れて終わり、その間に
@@ -64,8 +68,8 @@ trap 'exit 1' INT
 # 冒頭の trap 'exit 1' INT と同じく書き終えた後に 1）。trap の中は prepare_launch_identity() と同じく先頭で
 # 無視にしてから exit する（端末を閉じたときの 2 回目の HUP で死なない）。本体に掛けるのは無視でなく trap
 # なので、子へは既定の処理として渡り、無視は漏れない。掛けてから戻すまでの間に subshell 以外の処理をはさまない。
-# 戻す先が既定（trap -）でよいのは、本起動の trap（prepare_launch_identity()）より前でしか呼ばず、その時点で
-# 本体に HUP・TERM の trap が無いため。後で呼ぶようにするなら戻し方を見直す。無視した状態で起動された信号
+# 戻す先が既定（trap -）でよいのは、冒頭で HUP・TERM の trap を既定に戻してあり、本起動の trap
+# （prepare_launch_identity()）より前でしか呼ばないため。後で呼ぶようにするなら戻し方を見直す。無視した状態で起動された信号
 # （nohup の下の HUP など）には trap が掛からず、今までどおり止まらない。
 defer_hup_term() {
   trap 'trap "" HUP INT TERM; exit 129' HUP

@@ -2520,6 +2520,93 @@ class LaunchIdentityTests(LaunchCase, LaunchFilesMixin):
         self.assertTrue(marker.exists())
         self.assert_withheld_outside_kept(result, outside, before)
 
+    def move_after_stat(self, trigger, moved, dest):
+        """state_dir_enter() が段 trigger を lstat した直後（cd の前）に 1 回だけ、絶対パスの moved を dest へ mv し、moved の位置に
+        dest への symlink を置く stat を self.bin に置く（#297）。同じファイルシステムの上の rename なので、moved の device と inode は
+        変わらず、入った先の照合だけでは見分けられない。marker を返す。"""
+        real_stat = shutil.which('stat')
+        marker = self.root / ('moved-' + dest.name)
+        marker.unlink(missing_ok=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        q = shlex.quote
+        fake = self.bin / 'stat'
+        fake.write_text('#!/bin/sh\n'
+                        f'out=$({q(real_stat)} "$@"); rc=$?\n'
+                        f'case "$*" in *"%F %d:%i -- ./{trigger}")\n'
+                        f'  if [ ! -e {q(str(marker))} ]; then\n'
+                        f'    mv -- {q(str(moved))} {q(str(dest))} && ln -s {q(str(dest))} {q(str(moved))} &&\n'
+                        f'      : >| {q(str(marker))}\n'
+                        '  fi ;;\n'
+                        'esac\n'
+                        'printf "%s\\n" "$out"\n'
+                        'exit $rc\n')
+        fake.chmod(0o755)
+        return marker
+
+    def test_identity_store_moved_out_after_lstat_is_not_followed(self):
+        # #297: 置き場の段を lstat した直後に、その段か上の段を外へ動かし、元の名前を移動先への symlink にする（device と inode
+        # は変わらない）。段ごとの全段の照合で止まり、動かされた先で chmod も作ることもせず、渡さない。chain は、下の段に入る
+        # 前に上の段だけを動かす形（下の段の .. は一致する）。
+        store = self.state_dir / 'launch-identity'
+        cases = (('per-level', 0o755, None, 'launch-identity'),
+                 ('chain', 0o700, 0o755, self.project_name()))
+        for case, store_mode, project_mode, trigger in cases:
+            with self.subTest(case=case):
+                if store.is_symlink():
+                    store.unlink()
+                shutil.rmtree(store, ignore_errors=True)
+                (self.bin / 'stat').unlink(missing_ok=True)
+                store.mkdir(parents=True)
+                store.chmod(store_mode)
+                if project_mode is not None:
+                    self.identity_dir().mkdir()
+                    self.identity_dir().chmod(project_mode)
+                dest = self.root / 'moved' / case
+                before = self.outside_tree(store)
+                st = store.lstat()
+                marker = self.move_after_stat(trigger, store, dest)
+                result = self.run_c3c(str(self.proj))
+                self.assertTrue(marker.exists(), '動かしていない')
+                moved = dest.lstat()
+                self.assertEqual((moved.st_dev, moved.st_ino), (st.st_dev, st.st_ino),
+                                 'rename でない移動で、試験の前提が崩れている')
+                self.assert_withheld_outside_kept(result, dest, before)
+
+    def test_identity_passed_when_state_dir_is_symlink(self):
+        # state ディレクトリ自体は symlink を辿ってよい（照合の起点は辿った先）。今どおり作って渡し、後で消す。
+        real = self.root / 'real-state'
+        real.mkdir()
+        self.state_dir.parent.mkdir(parents=True, exist_ok=True)
+        self.state_dir.symlink_to(real)
+        result = self.run_c3c(str(self.proj))
+        _run, path, _doc = self.main_identity(result)
+        self.assertTrue(path.startswith(str(self.identity_dir()) + '/launch.'), path)
+        made = real / 'launch-identity' / self.project_name()
+        self.assertTrue(made.is_dir() and not made.is_symlink(), made)
+        self.assertEqual(list(made.glob('launch.*')), [])
+
+    def test_identity_passed_when_store_is_bind_mount(self):
+        # 置き場の段（launch-identity）に別のディレクトリが bind mount で載る構成。mount の根の .. はカーネルが mount の外の
+        # 親へ渡すので、全段の照合は今どおり通り、mount の側に作って渡し、後で消す。
+        mounted = self.root / 'mounted'
+        store = self.state_dir / 'launch-identity'
+        mounted.mkdir()
+        store.mkdir(parents=True)
+        if shutil.which('unshare') is None:
+            self.skipTest('unshare がありません')
+        probe = subprocess.run(['unshare', '--user', '--map-root-user', '--mount', 'sh', '-c', 'mount --bind "$1" "$2"',
+                                'sh', str(mounted), str(store)], capture_output=True, text=True)
+        if probe.returncode != 0:
+            self.skipTest('unshare --user --mount か mount --bind を使えません: ' + probe.stderr.strip())
+        prefix = ('unshare', '--user', '--map-root-user', '--mount', 'bash', '-c',
+                  'mount --bind "$1" "$2" && shift 2 && exec bash "$@"', 'sh', str(mounted), str(store))
+        result = self.run_entry(self.c3c, str(self.proj), command_prefix=prefix)
+        self.main_identity(result)
+        made = mounted / self.project_name()
+        self.assertTrue(made.is_dir() and not made.is_symlink(), made)
+        self.assertEqual(list(made.glob('launch.*')), [])
+        self.assertEqual(list(store.iterdir()), [])
+
     def test_identity_cleanup_does_not_follow_store_swapped_during_run(self):
         # 本起動の間に launch-identity が symlink に差し替わっても、後始末はリンクを辿って launch.<PID>.* を消さない。
         outside = self.root / 'outside'

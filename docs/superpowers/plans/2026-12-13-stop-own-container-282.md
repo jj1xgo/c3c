@@ -173,7 +173,7 @@
 
 - Self-Review: 指摘なし（設計の網羅・各 Step の具体さ・名前の一致・Review Focus の 4 観点）
 - 版: `plan-initial.md`（この計画と同じ名前のディレクトリ）。確認限定巡 1 が読んだ版（r1）は保守者の手元にだけ残す
-- Claude（`--model opus` の headless。`modelUsage` に claude-opus-5-5〈出力 36,356、$2.71〉と claude-fable-5-2〈入力 142,065・出力 12,814、$1.65〉の両方が出た。途中で上位のモデルへの相談が働いたとみられる〈推測〉。session `65cf4571-8b3a-47c8-9cce-fd6046a3517a`、所要 487 秒）: 修正後に渡せる。生の出力 `claude-initial.md`
+- Claude（`--model opus` の headless。`modelUsage` に claude-opus-5-5〈出力 36,356〉と claude-fable-5-2〈入力 142,065・出力 12,814〉の両方が出た。途中で上位のモデルへの相談が働いたとみられる〈推測〉。session `65cf4571-8b3a-47c8-9cce-fd6046a3517a`、所要 487 秒）: 修正後に渡せる。生の出力 `claude-initial.md`
   - C1 端末を閉じた後の INFO の書き込みの失敗で後始末が止まる → 採用（Codex C1 と同じ。ホストで再現: pty を閉じた後の `echo >&2` で後始末が止まり終了コード 1、パイプでは SIGPIPE で -13。PIPE も無視、出力に `|| :`、止める処理を先に、`test_cleanup_survives_closed_stderr`）
   - I1 e2e の 1 発目が launcher だけに届く → 採用（Codex I1 と同じ。2 発とも前面のグループへ、`close` モード）
   - I2 後始末の `trap ''` を試験が確かめない・偽の stop の記録の順 → 採用（送った後に `stop_survived`、ふつうに終わる回）

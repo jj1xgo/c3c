@@ -339,6 +339,8 @@ fi
 # `bash ./c3c`）のどれでも実ファイルまで辿ってから親を取る（かつては 1 段の readlink を cwd 基準で
 # cd していたため、相対リンクを別の cwd から呼ぶと別ディレクトリを基点にしていた）。
 # 解決できなければ明示エラーで止める（推測の基点でアセットを読まない）。
+# 親が export した CDPATH は断つ（相対パスで起動したとき、CDPATH の先の同名のディレクトリを基点にしない。#299。
+# プロジェクトのディレクトリの解決は README の案内どおり CDPATH を探す）。
 resolve_launcher_path() {
   local target="$1" link hops=0
   while [[ -L "$target" ]]; do
@@ -357,7 +359,7 @@ resolve_launcher_path() {
   printf '%s\n' "$target"
 }
 if ! launcher_path=$(resolve_launcher_path "$0") \
-    || ! RUN_DIR=$(cd -- "$(dirname -- "$launcher_path")" >/dev/null 2>&1 && pwd -P); then
+    || ! RUN_DIR=$(CDPATH='' cd -- "$(dirname -- "$launcher_path")" >/dev/null 2>&1 && pwd -P); then
   echo "ERROR: 起動スクリプトの実体を解決できません: $0（symlink のリンク先と権限を確認してください）。" >&2
   exit 1
 fi

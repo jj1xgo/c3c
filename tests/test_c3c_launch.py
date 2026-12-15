@@ -463,6 +463,13 @@ class EntryResolutionTests(LaunchCase):
         self.assertTrue(os.access(REPO / 'c3c', os.X_OK))
         self.assertFalse(os.path.lexists(REPO / 'claude-container'))
 
+    def test_relative_launcher_ignores_inherited_cdpath(self):
+        # 親が CDPATH を export していても、相対パスで起動した c3c の置き場所は実ファイルの親になる（#299）。
+        decoy = self.root / 'decoy' / 'runner'
+        decoy.mkdir(parents=True)
+        self.assert_run_dir(self.run_entry('runner/c3c', str(self.proj), cwd=self.root,
+                                           env_extra={'CDPATH': str(self.root / 'decoy')}))
+
     def test_absolute_symlink_from_another_directory(self):
         link = self.root / 'abs-bin' / 'c3c'
         link.parent.mkdir()

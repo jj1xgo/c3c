@@ -821,6 +821,8 @@ if [[ "\$1" == "compose" ]]; then
   n=\$(( \$(cat "$root/compose-calls" 2>/dev/null || echo 0) + 1 ))
   printf '%s\n' "\$n" > "$root/compose-calls"
   env > "$root/compose-env"; env > "$root/compose-env.\$n"
+  # #308: 改行を含む値を見分けるため、最後の呼び出しの環境を NUL 区切りでも残す。
+  env -0 > "$root/compose-env0"
   printf '%s\n' "\$@" >> "$root/compose-args"; printf '%s\n' "\$@" > "$root/compose-args.\$n"
   # Claude の project 設定ゲートの検査用コンテナ（#163）: 対象の設定なし（count 0）の protocol を返す。
   if [[ "\${CC_CLAUDE_START_MODE:-}" == preflight ]]; then
@@ -856,7 +858,7 @@ CURL
 # CLAUDE_CONFIG_DIR・SECRETS_DIR 等が export されていても実環境へ波及させない）。
 # 引数は KEY=VALUE でランチャーへ渡す環境変数。結果は out（出力）と rc（終了コード）。
 launcher_sandbox_reset_records() {
-  rm -f "$root/compose-env" "$root/compose-args" "$root/compose-calls" "$root"/compose-env.* "$root"/compose-args.* "$root/curl-calls" "$root/pull-calls"
+  rm -f "$root/compose-env" "$root/compose-env0" "$root/compose-args" "$root/compose-calls" "$root"/compose-env.* "$root"/compose-args.* "$root/curl-calls" "$root/pull-calls"
 }
 
 run_launcher() {
@@ -1188,6 +1190,7 @@ run_launcher_tests() {
   run_env_file_launcher_tests
   run_clean_ledger_launcher_tests
   run_missing_directory_launcher_tests
+  run_ledger_newline_launcher_tests
   run_allowed_ports_tests
   check "許可ドメインの入力検証とDNS解決前の拒否" bash "${SCRIPT_DIR}/tests/test-allowed-domains.sh"
   check "DNS 応答の除外・継続・エラー処理" bash "${SCRIPT_DIR}/tests/test-refresh-domains.sh"
@@ -1218,7 +1221,7 @@ run_clean_ledger_launcher_tests() {
       "${SCRIPT_DIR}/c3c" --clean "$proj" 2>&1) && rc=0 || rc=$?
     printf '%s\n' "$root/other project" "$root/last-project" > "$root/expected-ledger"
     check "umask $mask: clean 後の台帳は600、対象行だけ除去（rc=$rc）" \
-      bash -c '[ "$1" -eq 0 ] && [ "$(stat -c %a "$2")" = 600 ] && cmp -s "$2" "$3" && [ ! -e "$2.tmp" ]' _ "$rc" "$ledger" "$root/expected-ledger"
+      bash -c '[ "$1" -eq 0 ] && [ "$(stat -c %a "$2")" = 600 ] && cmp -s "$2" "$3" && [ ! -e "$2.tmp" ] && [[ "$4" != *"改行が含まれるため"* ]]' _ "$rc" "$ledger" "$root/expected-ledger" "$out"
     printf '%s\n' "$out" >> "$LOG_FILE"
   done
 
@@ -1475,6 +1478,133 @@ SHIM
     printf '%s\n' "$out" >> "$LOG_FILE"
   done
   proj="$original_proj"
+  launcher_sandbox_cleanup
+}
+
+# パスに改行があっても起動台帳とほかのプロジェクトを巻き込まず、末尾の改行を落として改行の無い
+# 同名のディレクトリと取り違えない（#308）。grep -F は改行を複数の語として扱い、コマンド置換は
+# 末尾の改行を落とす。c3c を呼ぶ直前に毎回 podman-args を消す（shim は追記するため）。
+# shellcheck disable=SC2016
+run_ledger_newline_launcher_tests() {
+  local root bin home proj out rc before_ctx ledger d n1 na nc nl n4 n5 fn got
+  local rmi_awk='p=="rmi" && $0==img {f=1} {p=$0} END {exit !f}'
+  launcher_sandbox_init
+  ledger="$home/.local/state/c3c/projects"
+  mkdir -p "$(dirname "$ledger")" "$home/.local/state/c3c/mcp-approvals"
+  log "## パスに改行があるときの起動台帳と識別（#308）"
+  mv "$bin/podman" "$bin/base-podman"
+  cat > "$bin/podman" <<'SHIM'
+#!/bin/bash
+printf '%s\n' "$@" >> "$HOME/podman-args"
+exec "$(dirname "$0")/base-podman" "$@"
+SHIM
+  chmod +x "$bin/podman"
+
+  # T1: 途中に改行がある実在パスの --clean は台帳に触れず、自分のイメージは清掃する。
+  d="$root/one"$'\n'"$root/two"
+  mkdir -p "$d"
+  printf '%s\n' "$root/one" "$root/two" "$root/keep" > "$ledger"
+  chmod 600 "$ledger"
+  cp "$ledger" "$root/ledger-t1"
+  rm -f "$home/podman-args"
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" --clean "$d" 2>&1) && rc=0 || rc=$?
+  n1=$(sed -n 's/^PROJECT: //p' <<<"$out")
+  check "改行を含む実在パスの clean は台帳に触れない（#308）" \
+    bash -c '[ "$1" -eq 0 ] && cmp -s "$2" "$3" && [[ "$4" == *"WARNING: 対象のパスに改行が含まれるため、起動台帳（1 行に 1 つのパス）には触れずに飛ばします"* ]] && ! compgen -G "$2.tmp*" >/dev/null' \
+    _ "$rc" "$ledger" "$root/ledger-t1" "$out"
+  check "改行を含む実在パスの clean も自分のイメージは清掃する（#308）" \
+    bash -c '[ -n "$1" ] && awk -v img="localhost/${1}_claude-auth-workspace" "$2" "$3" && grep -qxF prune "$3"' \
+    _ "$n1" "$rmi_awk" "$home/podman-args"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  { echo "rc=$rc"; diff "$root/ledger-t1" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
+
+  # T1b: 標準エラー出力が閉じていても、WARNING の書き込みの失敗で清掃を止めない。
+  cp "$root/ledger-t1" "$ledger"
+  rm -f "$home/podman-args"
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" --clean "$d" 2>&-) && rc=0 || rc=$?
+  check "標準エラー出力が閉じていても改行を含む実在パスの clean は最後まで進む（#308）" \
+    bash -c '[ "$1" -eq 0 ] && grep -qxF prune "$2" && cmp -s "$3" "$4"' \
+    _ "$rc" "$home/podman-args" "$ledger" "$root/ledger-t1"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  { echo "rc=$rc"; diff "$root/ledger-t1" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
+
+  # T2: 途中に改行がある実在パスの通常起動は台帳に記録しない（割って書かない）。
+  printf '%s\n' "$root/keep" > "$ledger"
+  chmod 600 "$ledger"
+  cp "$ledger" "$root/ledger-t2"
+  rm -f "$home/podman-args"
+  proj="$d"; run_launcher
+  check "改行を含む実在パスの通常起動は台帳に記録しない（#308）" \
+    bash -c '[ "$1" -eq 0 ] && cmp -s "$2" "$3" && [[ "$4" == *"WARNING: 対象のパスに改行が含まれるため、起動台帳（1 行に 1 つのパス）に記録しません。"* ]]' \
+    _ "$rc" "$ledger" "$root/ledger-t2" "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  { echo "rc=$rc"; diff "$root/ledger-t2" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
+
+  # T2b: 通常起動の全体は台帳の後のほかの出力で止まるので、記録の関数だけを抜き出して確かめる。
+  cp "$root/ledger-t2" "$ledger"
+  fn=$(sed -n '/^record_project_in_ledger()/,/^}/p' "${SCRIPT_DIR}/c3c")
+  check "T2b: record_project_in_ledger() を抽出できる" [ -n "$fn" ]
+  got=$(bash -euo pipefail -c "$fn"'
+CC_STATE_DIR="$1"; CC_LEDGER_FILE="$1/projects"; WORKING_DIR="$2"
+record_project_in_ledger 2>&-; echo reached' _ "$(dirname "$ledger")" "$d") || true
+  check "標準エラー出力が閉じていても改行を含むパスの台帳の記録は止まらずに戻る（#308）" \
+    bash -c '[ "$1" = reached ] && cmp -s "$2" "$3"' _ "$got" "$ledger" "$root/ledger-t2"
+  { echo "got=$got"; diff "$root/ledger-t2" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
+
+  # T3: 名前の末尾が改行のディレクトリを、改行の無い同名（a）と取り違えない。
+  mkdir -p "$root/a/.c3c" "$root/a"$'\n'
+  rm -f "$home/podman-args"
+  proj="$root/a"; run_launcher
+  na=$(sed -n 's/^PROJECT: //p' <<<"$out")
+  check "末尾改行の対照: 改行の無い同名の通常起動は台帳に記録し WARNING を出さない（#308）" \
+    bash -c '[ "$1" -eq 0 ] && [ -n "$2" ] && grep -qxF -- "$3" "$4" && [[ "$5" != *"改行が含まれるため"* ]]' \
+    _ "$rc" "$na" "$root/a" "$ledger" "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  printf '承認記録\n' > "$home/.local/state/c3c/mcp-approvals/$na"
+  cp "$ledger" "$root/ledger-t3"
+  rm -f "$home/podman-args"
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" --clean "$root/a"$'\n' 2>&1) && rc=0 || rc=$?
+  nc=$(sed -n 's/^PROJECT: //p' <<<"$out")
+  check "末尾が改行のディレクトリを改行の無い同名と取り違えて清掃しない（#308）" \
+    bash -c '[ "$1" -eq 0 ] && [ -n "$2" ] && [ "$2" != "$3" ] && awk -v img="localhost/${2}_claude-auth-workspace" "$4" "$5" && ! grep -qxF "localhost/${3}_claude-auth-workspace" "$5" && [ -f "$6/$3" ] && cmp -s "$7" "$8"' \
+    _ "$rc" "$nc" "$na" "$rmi_awk" "$home/podman-args" "$home/.local/state/c3c/mcp-approvals" "$ledger" "$root/ledger-t3"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  { echo "rc=$rc na=$na nc=$nc"; diff "$root/ledger-t3" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
+  rm -f "$home/podman-args"
+  proj="$root/a"$'\n'; run_launcher
+  nl=$(sed -n 's/^PROJECT: //p' <<<"$out")
+  check "末尾が改行のディレクトリで通常起動しても改行の無い同名にならない（#308）" \
+    bash -c '[ "$1" -eq 0 ] && [ "$2" != "$3" ] && [ "$2" = "$4" ] && cmp -s "$5" "$6" && { mapfile -d "" -t e < "$7"; for x in "${e[@]}"; do [[ "$x" == "CONTEXT=$8" ]] && exit 0; done; exit 1; }' \
+    _ "$rc" "$nl" "$na" "$nc" "$ledger" "$root/ledger-t3" "$root/compose-env0" "$root/a"$'\n'
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  { echo "rc=$rc nl=$nl"; diff "$root/ledger-t3" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
+
+  # T4: 末尾が改行のディレクトリの中から . で起動する（$PWD の末尾の改行を落とさない）。
+  launcher_sandbox_reset_records
+  rm -f "$home/podman-args"
+  out=$(cd "$root/a"$'\n' && env -i HOME="$home" PATH="$bin:$PATH" PWD="$PWD" "${SCRIPT_DIR}/c3c" . 2>&1) && rc=0 || rc=$?
+  n4=$(sed -n 's/^PROJECT: //p' <<<"$out")
+  check "末尾が改行のディレクトリの中から . で起動しても改行の無い同名にならない（#308）" \
+    bash -c '[ "$1" -eq 0 ] && [ "$2" != "$3" ] && [ "$2" = "$4" ]' _ "$rc" "$n4" "$na" "$nc"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+
+  # T5: 通常起動の CDPATH（回帰）。cd が標準出力に出す行を識別に混ぜない。
+  mkdir -p "$root/elsewhere"
+  launcher_sandbox_reset_records
+  rm -f "$home/podman-args"
+  out=$(cd "$root/elsewhere" && env -i HOME="$home" PATH="$bin:$PATH" CDPATH="$root" "${SCRIPT_DIR}/c3c" a 2>&1) && rc=0 || rc=$?
+  n5=$(sed -n 's/^PROJECT: //p' <<<"$out")
+  check "CDPATH で探した相対の名前は絶対パスで起動したときと同じ識別になる（#308）" \
+    bash -c '[ "$1" -eq 0 ] && [ "$2" = "$3" ]' _ "$rc" "$n5" "$na"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+
+  # T6: --check <dir> も末尾が改行のディレクトリを改行の無い同名として診断しない（a にだけ .c3c がある）。
+  # rc は見ない（イメージ診断のヘルパーが改行を含むパスを拒否して非 0 になる）。
+  rm -f "$home/podman-args"
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" --check "$root/a"$'\n' 2>&1) || true
+  check "末尾が改行のディレクトリを check で改行の無い同名として診断しない（#308）" \
+    bash -c '[[ "$1" == *"[INFO] 設定ディレクトリ: なし"* && "$1" != *"[OK]   設定ディレクトリ:"* ]]' _ "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
   launcher_sandbox_cleanup
 }
 

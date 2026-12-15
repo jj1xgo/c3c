@@ -1191,6 +1191,7 @@ run_launcher_tests() {
   run_clean_ledger_launcher_tests
   run_missing_directory_launcher_tests
   run_ledger_newline_launcher_tests
+  run_resolve_newline_launcher_tests
   run_allowed_ports_tests
   check "許可ドメインの入力検証とDNS解決前の拒否" bash "${SCRIPT_DIR}/tests/test-allowed-domains.sh"
   check "DNS 応答の除外・継続・エラー処理" bash "${SCRIPT_DIR}/tests/test-refresh-domains.sh"
@@ -1651,6 +1652,138 @@ echo "armed=$armed"' _ "$ledger" "$d" "$root/no-build-context" "$root/one" "$roo
   out=$(env -i HOME="$home" PATH="$bin:$PATH" BASH_ENV="$root/lower-pwd.sh" "${SCRIPT_DIR}/c3c" --check "$root/Mixed" 2>&1) || true
   check "BASH_ENV で PWD に小文字の属性が付いていても check は同じディレクトリを診断する（#308）" \
     bash -c '[[ "$1" == *"[INFO] 設定ディレクトリ: なし"* && "$1" != *"[FAIL] ディレクトリを開けません"* ]]' _ "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  launcher_sandbox_cleanup
+}
+# 実体の解決で名前の末尾の改行を落とさない（#315）。$(cd … && pwd -P) は末尾の改行を落とし、名前の末尾が改行の
+# ディレクトリを改行の無い同名として扱っていた。重なりの WARNING を正しく出し、CLAUDE_CONFIG_DIR・CODEX_DIR の
+# 実体の名前の制御文字を止めることを確かめる。WARNING の有無を見るケースは、rc 0 と「結果: FAIL」が無いことと、
+# ガードに届いた印を併せて見る（手前で止まって WARNING が無いのを通さないため）。
+# shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェルの中で評価する
+run_resolve_newline_launcher_tests() {
+  local root bin home proj out rc before_ctx v tag NL=$'\n'
+  local ro_warn='読み取り専用保護はこの経路には効きません'
+  local cntrl='の実体の名前に制御文字が含まれます'
+  launcher_sandbox_init
+  log "## 実体の解決で名前の末尾の改行を落とさない（#315）"
+  # 通常起動の rc と、compose に渡した値（$2 の変数）をログに残す（直す前に別のディレクトリを渡したことを見るため）。
+  resolve_newline_log_compose() {
+    echo "$1 rc=$rc" >> "$LOG_FILE"
+    if [[ -e "$root/compose-env0" ]]; then
+      tr '\0' '\n' < "$root/compose-env0" | grep -a -A1 "^$2=" >> "$LOG_FILE" || true
+    fi
+  }
+
+  # R1: ~/.claude の実体が末尾改行のディレクトリの下にあるとき、その末尾改行のディレクトリの rw マウントを見逃さない。
+  mkdir -p "$root/b$NL/x" "$root/cfg1"
+  ln -s "$root/b$NL/x" "$root/cfg1/.claude"
+  printf '{}\n' > "$root/cfg1/.claude.json"
+  run_launcher_check CLAUDE_CONFIG_DIR="$root/cfg1" EXTRA_MOUNT="$root/b$NL"
+  # shellcheck disable=SC2088  # 試験の名前の文字列で、~ を展開しない
+  check "~/.claude の実体が末尾改行のディレクトリの下なら重なりを警告する（#315）" \
+    bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"結果: FAIL"* && "$2" == *"$3"* ]]' _ "$rc" "$out" "$ro_warn"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  run_launcher CLAUDE_CONFIG_DIR="$root/cfg1" EXTRA_MOUNT="$root/b$NL"
+  check "通常起動も末尾改行の重なりを警告して起動を続ける（#315）" \
+    bash -c '[ "$1" -eq 0 ] && [[ "$2" == *"$3"* ]] && [ -e "$4" ]' _ "$rc" "$out" "$ro_warn" "$root/compose-env"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+
+  # R1b: 末尾改行のディレクトリを、改行の無い同名（~/.claude の実体を含む）として重ねない。
+  mkdir -p "$root/b2/x" "$root/b2$NL" "$root/cfg1b"
+  ln -s "$root/b2/x" "$root/cfg1b/.claude"
+  printf '{}\n' > "$root/cfg1b/.claude.json"
+  run_launcher_check CLAUDE_CONFIG_DIR="$root/cfg1b" EXTRA_MOUNT="$root/b2$NL"
+  check "末尾改行のディレクトリを改行の無い同名として ~/.claude と重ねない（#315）" \
+    bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"結果: FAIL"* && "$2" == *"$3"* && "$2" == *"$4"* && "$2" != *"$5"* ]]' \
+    _ "$rc" "$out" '[INFO] ~/.claude 読み取り専用保護: 13 項目（基点 ' '/cfg1b/.claude）' "$ro_warn"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  run_launcher_check CLAUDE_CONFIG_DIR="$root/cfg1b" EXTRA_MOUNT="$root/b2"
+  check "対照: 改行の無い同名は ~/.claude と重なりを警告する（#315）" \
+    bash -c '[[ "$1" == *"$2"* ]]' _ "$out" "$ro_warn"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+
+  # R2: 末尾改行のディレクトリを、改行の無い同名の AGENTS_DIR として重ねない（綴りに改行と、symlink の先だけに改行）。
+  mkdir -p "$root/ag" "$root/ag$NL"
+  ln -s "$root/ag$NL" "$root/agl"
+  for v in "$root/ag$NL" "$root/agl"; do
+    run_launcher_check AGENTS_DIR="$root/ag" EXTRA_MOUNT="$v"
+    check "末尾改行のディレクトリを改行の無い同名として AGENTS_DIR と重ねない: $(printf %q "${v##*/}")（#315）" \
+      bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"結果: FAIL"* && "$2" == *"$3"* && "$2" == *"$4"* && "$2" != *"$5"* ]]' \
+      _ "$rc" "$out" '[OK]   AGENTS_DIR: ' '/ag -> /home/node/.agents (ro)' 'WARNING: AGENTS_DIR='
+    printf '%s\n' "$out" >> "$LOG_FILE"
+  done
+  run_launcher_check AGENTS_DIR="$root/ag" EXTRA_MOUNT="$root"
+  check "対照: AGENTS_DIR を含む rw マウントは警告する（#315）" \
+    bash -c '[[ "$1" == *"WARNING: AGENTS_DIR="* ]]' _ "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  run_launcher AGENTS_DIR="$root/ag" EXTRA_MOUNT="$root/ag$NL"
+  check "通常起動も末尾改行の同名を AGENTS_DIR と重ねずに起動する（#315）" \
+    bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"WARNING: AGENTS_DIR="* ]] && [ -e "$3" ]' _ "$rc" "$out" "$root/compose-env"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  run_launcher AGENTS_DIR="$root/ag" EXTRA_MOUNT="$root"
+  check "対照: 通常起動は AGENTS_DIR の重なりを警告して起動を続ける（#315）" \
+    bash -c '[ "$1" -eq 0 ] && [[ "$2" == *"WARNING: AGENTS_DIR="* ]] && [ -e "$3" ]' _ "$rc" "$out" "$root/compose-env"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+
+  # R3: 保護する側の実体（~/.claude）の末尾の改行を落として、改行の無い同名と重ねない。
+  mkdir -p "$root/t3$NL" "$root/t3" "$root/cfg3"
+  ln -s "$root/t3$NL" "$root/cfg3/.claude"
+  printf '{}\n' > "$root/cfg3/.claude.json"
+  run_launcher_check CLAUDE_CONFIG_DIR="$root/cfg3" EXTRA_MOUNT="$root/t3"
+  # shellcheck disable=SC2088  # 試験の名前の文字列で、~ を展開しない
+  check "~/.claude の実体の末尾の改行を落として改行の無い同名と重ねない（#315）" \
+    bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"結果: FAIL"* && "$2" == *"$3"* && "$2" == *"$4"* && "$2" != *"$5"* ]]' \
+    _ "$rc" "$out" '[INFO] ~/.claude 読み取り専用保護: 13 項目（基点 ' '/cfg3/.claude）' "$ro_warn"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  run_launcher_check CLAUDE_CONFIG_DIR="$root/cfg3" EXTRA_MOUNT="$root/t3$NL"
+  check "対照: ~/.claude の実体と同じ末尾改行のディレクトリは重なりを警告する（#315）" \
+    bash -c '[[ "$1" == *"$2"* ]]' _ "$out" "$ro_warn"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+
+  # R4: CLAUDE_CONFIG_DIR の実体の名前に制御文字（a: 末尾の改行、b: symlink の先の末尾の改行、c: 途中の改行）。
+  mkdir -p "$root/c$NL/.claude" "$root/c" "$root/m$NL/y/.claude"
+  printf '{}\n' | tee "$root/c$NL/.claude.json" "$root/c/.claude.json" "$root/m$NL/y/.claude.json" >/dev/null
+  ln -s "$root/c$NL" "$root/cl"
+  for tag in a b c; do
+    case "$tag" in a) v="$root/c$NL" ;; b) v="$root/cl" ;; c) v="$root/m$NL/y" ;; esac
+    run_launcher CLAUDE_CONFIG_DIR="$v"
+    resolve_newline_log_compose "R4$tag" CLAUDE_CONFIG_DIR
+    check "実体の名前に制御文字がある CLAUDE_CONFIG_DIR を止める: $tag（#315）" \
+      bash -c '[ "$1" -ne 0 ] && [[ "$2" == *"CLAUDE_CONFIG_DIR="* && "$2" == *"$3"* ]] && [ ! -e "$4" ] && [ ! -e "$5" ]' \
+      _ "$rc" "$out" "$cntrl" "$root/compose-env" "$root/c/.claude"
+    printf '%s\n' "$out" >> "$LOG_FILE"
+    run_launcher_check CLAUDE_CONFIG_DIR="$v"
+    check "--check も制御文字がある CLAUDE_CONFIG_DIR を FAIL にする: $tag（#315）" \
+      bash -c '[ "$1" -ne 0 ] && [[ "$2" == *"$3"* && "$2" == *"結果: FAIL"* ]]' _ "$rc" "$out" "$cntrl"
+    printf '%s\n' "$out" >> "$LOG_FILE"
+  done
+
+  # R5: CODEX_DIR の実体の名前に制御文字（a: 末尾の改行、b: symlink の先の末尾の改行、c: 途中の改行）。
+  mkdir -p "$root/cx$NL" "$root/cx" "$root/n$NL/z"
+  chmod 700 "$root/cx$NL" "$root/cx" "$root/n$NL/z"
+  ln -s "$root/cx$NL" "$root/cxl"
+  for tag in a b c; do
+    case "$tag" in a) v="$root/cx$NL" ;; b) v="$root/cxl" ;; c) v="$root/n$NL/z" ;; esac
+    run_launcher CODEX_DIR="$v"
+    resolve_newline_log_compose "R5$tag" CODEX_DIR
+    check "実体の名前に制御文字がある CODEX_DIR を止める: $tag（#315）" \
+      bash -c '[ "$1" -ne 0 ] && [[ "$2" == *"CODEX_DIR="* && "$2" == *"$3"* ]] && [ ! -e "$4" ]' \
+      _ "$rc" "$out" "$cntrl" "$root/compose-env"
+    printf '%s\n' "$out" >> "$LOG_FILE"
+    run_launcher_check CODEX_DIR="$v"
+    check "--check も制御文字がある CODEX_DIR を FAIL にする: $tag（#315）" \
+      bash -c '[ "$1" -ne 0 ] && [[ "$2" == *"$3"* && "$2" == *"結果: FAIL"* ]]' _ "$rc" "$out" "$cntrl"
+    printf '%s\n' "$out" >> "$LOG_FILE"
+  done
+
+  # R6: CODEX_DIR の v21 の行き先（論理的な解決の先）が末尾改行の同名のとき、行き先の違いを見逃さない。
+  # 実体は $root/p、v21 の論理的な先は $root/p⏎。
+  mkdir -p "$root/p$NL" "$root/p/z"
+  chmod 700 "$root/p$NL" "$root/p/z"
+  ln -s "$root/p/z" "$root/p$NL/lnk"
+  run_launcher_check CODEX_DIR="$root/p$NL/lnk/.."
+  check "CODEX_DIR の v21 の行き先が末尾改行の同名なら違いを警告する（#315）" \
+    bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"結果: FAIL"* && "$2" == *"の symlink の後の .. は、v22 から"* ]]' _ "$rc" "$out"
   printf '%s\n' "$out" >> "$LOG_FILE"
   launcher_sandbox_cleanup
 }

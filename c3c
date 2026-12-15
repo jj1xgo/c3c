@@ -57,6 +57,25 @@ export -n \
   v_layout v_managed v_mode value vbi_kind vbi_path vbi_rc vbi_target want warn warn_prefix wd what word y
 trap 'exit 1' INT
 
+# 記録の書き換え（台帳・承認の記録）の subshell の前後で使う（#309）。subshell は HUP・INT・TERM を無視して
+# 書き終えるが、本体が HUP・TERM ですぐ死ぬと、本体が終わった後に subshell の mv が遅れて終わり、その間に
+# 走らせた別の c3c の変更（削除など）を取り消しうる。そこで書き換えの間だけ本体に trap を掛ける。bash は
+# 前面の子（subshell）が終わってから trap を走らせるので、本体は書き終えた後に 129・143 で止まる（INT は
+# 冒頭の trap 'exit 1' INT と同じく書き終えた後に 1）。trap の中は prepare_launch_identity() と同じく先頭で
+# 無視にしてから exit する（端末を閉じたときの 2 回目の HUP で死なない）。本体に掛けるのは無視でなく trap
+# なので、子へは既定の処理として渡り、無視は漏れない。掛けてから戻すまでの間に subshell 以外の処理をはさまない。
+# 戻す先が既定（trap -）でよいのは、本起動の trap（prepare_launch_identity()）より前でしか呼ばず、その時点で
+# 本体に HUP・TERM の trap が無いため。後で呼ぶようにするなら戻し方を見直す。無視した状態で起動された信号
+# （nohup の下の HUP など）には trap が掛からず、今までどおり止まらない。
+defer_hup_term() {
+  trap 'trap "" HUP INT TERM; exit 129' HUP
+  trap 'trap "" HUP INT TERM; exit 143' TERM
+}
+
+restore_hup_term() {
+  trap - HUP TERM
+}
+
 # 入口は通常ファイル `c3c` だけ（旧 `claude-container` は削除済み）。呼出名では分岐せず、
 # 旧名の外部 symlink から呼ばれても同じ parser・dir 省略を使う。
 # 起動の種類を決めるフラグ（引数解析が 1 にする）。
@@ -451,12 +470,16 @@ clean_project() {
   if [[ -f "$CC_LEDGER_FILE" ]]; then
     echo "起動台帳から $WORKING_DIR を削除します: $CC_LEDGER_FILE"
     # 一時台帳は毎回別名・生成時から所有者のみ。旧版の固定 .tmp は再利用しない。
-    # trap はこのサブシェルだけに閉じ、失敗時も今回作ったファイルだけを後始末する。
+    # EXIT の trap と信号の無視はこのサブシェルだけに閉じ、失敗時も今回作ったファイルだけを後始末する。
     # || の左側では errexit に頼れないため、失敗する処理は個別に確認する。
+    # 本体の HUP・TERM は書き換えの間だけ defer_hup_term で trap にし、終わったらすぐ戻す（#309）。
+    local rc=0
+    defer_hup_term
     (
       umask 077
       # 書き換えの途中の信号で一時ファイルを置き場に残さない（#306。#301 と同じ）。無視はこの subshell の中だけ。
-      # INT は本体の trap 'exit 1' INT が書き終えた後に止め、HUP・TERM では本体がすぐ止まり、ここが書き終える。
+      # INT は本体の trap 'exit 1' INT が、HUP・TERM でも本体は defer_hup_term の trap で、ここが書き終えた後に
+      # 止まる（#309）。
       trap '' HUP INT TERM
       ledger_tmp=$(mktemp "$CC_LEDGER_FILE.tmp.XXXXXX") || {
         echo "ERROR: 起動台帳の一時ファイルを作成できません。元の台帳は変更していません: $CC_LEDGER_FILE" >&2
@@ -486,7 +509,9 @@ clean_project() {
         echo "ERROR: 起動台帳を置き換えられません: $CC_LEDGER_FILE" >&2
         exit 1
       fi
-    ) || return 1
+    ) || rc=$?
+    restore_hup_term
+    (( rc == 0 )) || return 1
   fi
   echo "dangling イメージを整理しています..."
   podman image prune -f

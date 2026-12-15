@@ -102,6 +102,55 @@ class ClaudeProjectLaunchCase(LaunchCase):
         fake.chmod(0o755)
         return out
 
+    def record_launcher_alive_after_mv(self, match_cwd=None, match_dest=None):
+        """移し先（最後の引数）が match_dest と等しいか、cwd が */match_cwd のときだけ、0.5 秒待ってから本物の mv を
+        実行し、成功した直後に自分のプロセスグループの先頭（= launcher。run_launcher が setsid・start_new_session で
+        先頭にする）が生きているか（/proc/<pgid>/stat が読めて状態が Z でない）を alive / dead で 1 行書く mv を置く
+        （#309。本体が書き換えの終わりを待ってから止まるかを見る。試験の親は出力のパイプが閉じるまで launcher を
+        回収しないので、kill -0 ではゾンビも生きて見える）。PATH に足すディレクトリと、書く先を返す。"""
+        real = shlex.quote(shutil.which('mv'))
+        fake_bin = self.root / 'fake-mv-alive'
+        fake_bin.mkdir(exist_ok=True)
+        state = self.root / 'mv-launcher-state'
+        state.write_text('')
+        conds = []
+        if match_dest is not None:
+            conds.append(f'[ "$last" = {shlex.quote(match_dest)} ]')
+        if match_cwd is not None:
+            conds.append(f'case "$(pwd)" in */{match_cwd}) true ;; *) false ;; esac')
+        fake = fake_bin / 'mv'
+        fake.write_text('#!/bin/sh\n'
+                        'for last; do :; done\n'
+                        f'if ! {{ {" || ".join(conds) or "false"}; }}; then exec {real} "$@"; fi\n'
+                        'sleep 0.5\n'
+                        f'{real} "$@" || exit $?\n'
+                        'set -- $(cat /proc/$$/stat)\n'
+                        's=dead\n'
+                        'if [ -r "/proc/$5/stat" ]; then set -- $(cat "/proc/$5/stat"); [ "$3" = Z ] || s=alive; fi\n'
+                        f'echo "$s" >> {shlex.quote(str(state))}\n')
+        fake.chmod(0o755)
+        return str(fake_bin), state
+
+    def signal_group_in(self, wrapped, match_args_prefix, signame, extra_check=''):
+        """偽の wrapped（podman か od）を置き、PATH に足すディレクトリを返す。引数の先頭が match_args_prefix（空なら
+        常に）に当たり、extra_check（sh の条件式。空なら常に真）が真のときだけ、自分では signame を無視にしてから
+        自分のプロセスグループ（launcher を含む）へ signame を送る。どの呼び出しでも最後に本物（podman は
+        self.bin の fake podman）を exec する（#309。書き換えの後に trap を戻したかを見る）。"""
+        real = shlex.quote(str(self.bin / 'podman') if wrapped == 'podman' else shutil.which(wrapped))
+        fake_bin = self.root / ('fake-' + wrapped + '-' + signame)
+        fake_bin.mkdir(exist_ok=True)
+        lines = ['#!/bin/sh', 'hit=1']
+        if match_args_prefix:
+            prefix = shlex.quote(match_args_prefix)
+            lines.append(f'case "$*" in {prefix}|{prefix}" "*) ;; *) hit=0 ;; esac')
+        check = extra_check or 'true'
+        lines.append(f"if [ $hit = 1 ] && {check}; then trap '' {signame}; kill -s {signame} 0; fi")
+        lines.append(f'exec {real} "$@"')
+        fake = fake_bin / wrapped
+        fake.write_text('\n'.join(lines) + '\n')
+        fake.chmod(0o755)
+        return str(fake_bin)
+
     def assert_record_survives_group_signal(self, directory_name, record, check_content):
         # 信号ごとに、書き込みの途中（一時ファイルを作った直後）で launcher のグループに送る。記録は書き終わり、
         # 一時ファイルは残らず、本起動へ進まない。INT は本体の trap が書き終えた後に rc 1 で止める。
@@ -899,9 +948,9 @@ class LedgerCleanSignalTests(ClaudeProjectLaunchCase):
     def test_ledger_rewrite_survives_group_signal(self):
         # 書き換えの途中（一時ファイルを作った直後）で launcher のグループに HUP・TERM・INT が届いても、台帳の
         # 書き換えは終わり（対象の行だけが消え、600 のまま）、一時ファイルは残らず、その後のイメージの整理へ進まない。
-        # INT は本体の trap 'exit 1' INT が書き終えた後に rc 1 で止める。HUP・TERM では本体はその信号で終わる
-        # （trap で exit するのでない）。本体と subshell の終わる順は見ない（run_launcher は subshell が受け継いだ
-        # 出力のパイプが閉じるまで待つ。#305）。
+        # INT は本体の trap 'exit 1' INT が書き終えた後に rc 1 で止める。HUP・TERM でも本体は mv が終わった後に
+        # 129・143 で終わる（#309）。順は mv の直後の launcher の状態で見る（run_launcher は subshell が受け継いだ
+        # 出力のパイプが閉じるまで待つので、rc だけでは順が分からない。#305）。
         bits = {'HUP': 1 << 0, 'INT': 1 << 1, 'TERM': 1 << 14}
         ledger = self.ledger()
         for sig in ('HUP', 'TERM', 'INT'):
@@ -912,15 +961,31 @@ class LedgerCleanSignalTests(ClaudeProjectLaunchCase):
                 for left in ledger.parent.glob('projects.tmp.*'):
                     left.unlink()
                 expected = self.write_ledger()
-                path = self.signal_group_in_ledger_mktemp(sig)
+                mv_dir, state = self.record_launcher_alive_after_mv(match_dest=str(ledger))
+                path = mv_dir + ':' + self.signal_group_in_ledger_mktemp(sig)
                 result = self.run_launcher('--clean', str(self.proj), env_extra={'PATH': path})
                 # 先に一時ファイルを見る（直す前の失敗が、残ったことで出るように）
                 self.assertEqual(list(ledger.parent.glob('projects.tmp.*')), [], result.stderr)
                 self.assertEqual(ledger.read_text(), expected)
                 self.assertEqual(stat.S_IMODE(ledger.stat().st_mode), 0o600)
                 self.assertEqual(self.prune_calls(), [])
-                expected_rc = {'HUP': -signal.SIGHUP, 'TERM': -signal.SIGTERM, 'INT': 1}[sig]
-                self.assertEqual(result.returncode, expected_rc, result.stderr)
+                self.assertEqual(state.read_text().split(), ['alive'], result.stderr)
+                self.assertEqual(result.returncode, {'HUP': 129, 'TERM': 143, 'INT': 1}[sig], result.stderr)
+
+    def test_hup_term_restored_after_ledger_rewrite(self):
+        # #309: 書き換えの後（podman image prune の途中）の HUP・TERM では、今までどおり launcher がすぐ死ぬ
+        # （書き換えの間だけ掛けた trap を戻した）。
+        bits = {'HUP': 1 << 0, 'TERM': 1 << 14}
+        for sig in ('HUP', 'TERM'):
+            with self.subTest(sig=sig):
+                if self.own_sigign() & bits[sig]:
+                    self.skipTest(f'試験のプロセスが {sig} を無視している（受け継ぐと launcher が止まらない）')
+                expected = self.write_ledger()
+                wrapper = self.signal_group_in('podman', 'image prune', sig)
+                result = self.run_launcher('--clean', str(self.proj),
+                                           env_extra={'PATH': wrapper + ':' + self.env['PATH']})
+                self.assertEqual(self.ledger().read_text(), expected)
+                self.assertEqual(result.returncode, -getattr(signal, 'SIG' + sig), result.stderr)
 
     def test_ledger_rewrite_does_not_leak_signal_ignore(self):
         # 書き換えの間の信号の無視は subshell の中だけ。書き換えた後のイメージの整理（fake podman の image prune）が、

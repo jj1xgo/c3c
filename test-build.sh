@@ -1486,7 +1486,7 @@ SHIM
 # 末尾の改行を落とす。c3c を呼ぶ直前に毎回 podman-args を消す（shim は追記するため）。
 # shellcheck disable=SC2016
 run_ledger_newline_launcher_tests() {
-  local root bin home proj out rc before_ctx ledger d n1 na nc nl n4 n5 fn got
+  local root bin home proj out rc before_ctx ledger d n1 na nc nl n4 n5 nm nb fn got
   local rmi_awk='p=="rmi" && $0==img {f=1} {p=$0} END {exit !f}'
   launcher_sandbox_init
   ledger="$home/.local/state/c3c/projects"
@@ -1579,7 +1579,7 @@ record_project_in_ledger 2>&-; echo reached' _ "$(dirname "$ledger")" "$d") || t
   printf '%s\n' "$out" >> "$LOG_FILE"
   { echo "rc=$rc nl=$nl"; diff "$root/ledger-t3" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
 
-  # T4: 末尾が改行のディレクトリの中から . で起動する（$PWD の末尾の改行を落とさない）。
+  # T4: 末尾が改行のディレクトリの中から . で起動する（pwd -L の出力の末尾の改行を落とさない）。
   launcher_sandbox_reset_records
   rm -f "$home/podman-args"
   out=$(cd "$root/a"$'\n' && env -i HOME="$home" PATH="$bin:$PATH" PWD="$PWD" "${SCRIPT_DIR}/c3c" . 2>&1) && rc=0 || rc=$?
@@ -1604,6 +1604,53 @@ record_project_in_ledger 2>&-; echo reached' _ "$(dirname "$ledger")" "$d") || t
   out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" --check "$root/a"$'\n' 2>&1) || true
   check "末尾が改行のディレクトリを check で改行の無い同名として診断しない（#308）" \
     bash -c '[[ "$1" == *"[INFO] 設定ディレクトリ: なし"* && "$1" != *"[OK]   設定ディレクトリ:"* ]]' _ "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+
+  # T1c: 台帳が無いときは、改行を含むパスの --clean でも台帳の WARNING を出さない（飛ばすものが無い）。
+  rm -f "$ledger" "$home/podman-args"
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" --clean "$d" 2>&1) && rc=0 || rc=$?
+  check "台帳が無いときは改行を含むパスの clean でも台帳の WARNING を出さない（#308）" \
+    bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"改行が含まれるため"* ]] && [ ! -e "$3" ]' _ "$rc" "$out" "$ledger"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+
+  # T7: 台帳の有無を確かめた直後に、並んで動く通常起動が台帳を作っても、改行を含むパスで台帳を書き換えない
+  # （#308 の PR 前レビュー Sol C1）。clean_project() を抜き出し、DEBUG trap で、台帳に触れる最初の
+  # コマンドの次のコマンドの前に台帳を作る（ほかの清掃はダミーの関数にする）。
+  fn=$(sed -n '/^clean_project()/,/^}/p' "${SCRIPT_DIR}/c3c")
+  check "T7: clean_project() を抽出できる" [ -n "$fn" ]
+  rm -f "$ledger"
+  got=$(bash -euo pipefail -c "$fn"'
+podman() { :; }; clean_state_entry() { :; }; defer_hup_term() { :; }; restore_hup_term() { :; }
+CC_LEDGER_FILE="$1"; WORKING_DIR="$2"; IMAGE_NAME=img; PROJECT_NAME=p; BUILD_CONTEXT_DIR="$3"
+MCP_APPROVAL_RECORD=x; CLAUDE_PROJECT_APPROVAL_RECORD=x; LAUNCH_IDENTITY_DIR=x
+l1="$4"; l2="$5"; l3="$6"
+armed=0
+set -T
+trap '"'"'if [[ $armed == 1 ]]; then armed=2; printf "%s\n" "$l1" "$l2" "$l3" > "$CC_LEDGER_FILE"; elif [[ $armed == 0 && $BASH_COMMAND == *CC_LEDGER_FILE* ]]; then armed=1; fi'"'"' DEBUG
+clean_project >/dev/null 2>&1
+trap - DEBUG
+echo "armed=$armed"' _ "$ledger" "$d" "$root/no-build-context" "$root/one" "$root/two" "$root/keep") || true
+  printf '%s\n' "$root/one" "$root/two" "$root/keep" > "$root/ledger-t7"
+  check "台帳の確認の直後に台帳ができても改行を含むパスで台帳を書き換えない（#308）" \
+    bash -c '[ "$1" = armed=2 ] && cmp -s "$2" "$3"' _ "$got" "$ledger" "$root/ledger-t7"
+  { echo "got=$got"; diff "$root/ledger-t7" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
+
+  # T8: 起動の前（BASH_ENV）に PWD へ変数の属性（declare -l）が付いていても、cd の後の論理パスを
+  # pwd -L で取り、大文字を含むパスを別の綴りにしない（#308 の PR 前レビュー Sol I1）。
+  mkdir -p "$root/Mixed"
+  printf 'declare -l PWD\n' > "$root/lower-pwd.sh"
+  proj="$root/Mixed"; run_launcher
+  nm=$(sed -n 's/^PROJECT: //p' <<<"$out")
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  launcher_sandbox_reset_records
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" BASH_ENV="$root/lower-pwd.sh" "${SCRIPT_DIR}/c3c" "$root/Mixed" 2>&1) && rc=0 || rc=$?
+  nb=$(sed -n 's/^PROJECT: //p' <<<"$out")
+  check "BASH_ENV で PWD に小文字の属性が付いていても通常起動の識別は変わらない（#308）" \
+    bash -c '[ "$1" -eq 0 ] && [ -n "$2" ] && [ "$2" = "$3" ]' _ "$rc" "$nb" "$nm"
+  { printf '%s\n' "$out"; echo "rc=$rc nm=$nm nb=$nb"; } >> "$LOG_FILE"
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" BASH_ENV="$root/lower-pwd.sh" "${SCRIPT_DIR}/c3c" --check "$root/Mixed" 2>&1) || true
+  check "BASH_ENV で PWD に小文字の属性が付いていても check は同じディレクトリを診断する（#308）" \
+    bash -c '[[ "$1" == *"[INFO] 設定ディレクトリ: なし"* && "$1" != *"[FAIL] ディレクトリを開けません"* ]]' _ "$out"
   printf '%s\n' "$out" >> "$LOG_FILE"
   launcher_sandbox_cleanup
 }

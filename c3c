@@ -494,8 +494,12 @@ clean_project() {
   # 台帳は 1 行に 1 つのパス。grep -F は改行を複数の語として扱い、改行を含むパスでは別のプロジェクトの
   # 行まで消すので、台帳には触れずに飛ばす（#308）。ほかの清掃は行い、終了コードは変えない。
   # 標準エラー出力が閉じていても set -e で止めない（|| true）。defer_hup_term は呼ばない。
-  if [[ -f "$CC_LEDGER_FILE" && "$WORKING_DIR" == *$'\n'* ]]; then
-    echo "WARNING: 対象のパスに改行が含まれるため、起動台帳（1 行に 1 つのパス）には触れずに飛ばします: $CC_LEDGER_FILE" >&2 || true
+  # 改行の有無を先に分け、台帳の有無はそれぞれの枝で 1 回だけ見る（有無を見た直後に並んで動く通常起動が
+  # 台帳を作っても、改行を含むパスで書き換えの枝に入らない）。WARNING は台帳があるときだけ出す。
+  if [[ "$WORKING_DIR" == *$'\n'* ]]; then
+    if [[ -f "$CC_LEDGER_FILE" ]]; then
+      echo "WARNING: 対象のパスに改行が含まれるため、起動台帳（1 行に 1 つのパス）には触れずに飛ばします: $CC_LEDGER_FILE" >&2 || true
+    fi
   elif [[ -f "$CC_LEDGER_FILE" ]]; then
     echo "起動台帳から $WORKING_DIR を削除します: $CC_LEDGER_FILE"
     # 一時台帳は毎回別名・生成時から所有者のみ。旧版の固定 .tmp は再利用しない。
@@ -554,18 +558,19 @@ clean_project() {
 # cwd が削除済みで環境にも PWD が無いと bash は PWD を初期化しない（空の PWD は空のまま保持する）。
 # PWD が無いか空のときに相対引数を
 # "/<引数>" に組み立てると台帳の別エントリに一致しうるため、候補を作らず止める（#110）。
-# cwd が削除済みだと bash は cd . / .. を成功させ、$PWD（pwd -L と同じ値）が「.」「..」をそのまま
-# 返す。絶対パスでない解決結果は幽霊名（「.」の sha256 由来）で清掃・台帳記録が走るため、進めずに止める（#122）。
-# 実在するディレクトリの解決は、末尾の改行を落とさない（#308。--check の正規化と同じ番兵。$PWD は cd の
-# 後の論理パスで pwd -L と同じ値）。コマンド置換が末尾の改行を落とすと、名前の末尾が改行のディレクトリを
-# 改行の無い同名のディレクトリと取り違える。
+# cwd が削除済みだと bash は cd . / .. を成功させ、pwd -L が「.」「..」をそのまま返す。絶対パス
+# でない解決結果は幽霊名（「.」の sha256 由来）で清掃・台帳記録が走るため、進めずに止める（#122）。
+# 実在するディレクトリの解決は、末尾の改行を落とさない（#308）。コマンド置換が末尾の改行を落とすと、名前の
+# 末尾が改行のディレクトリを改行の無い同名のディレクトリと取り違えるので、pwd -L の出力の後に番兵を付け、
+# pwd -L が付ける改行 1 つと番兵だけを外す（home_mount_forms() と同じ形）。$PWD は使わない（起動の前
+# 〈BASH_ENV など〉に declare -l などの属性が付いていると、cd の後の値が実際の綴りと変わる）。
 resolve_project_directory() {
   local input="$1" candidate
   if [[ -z "$input" ]]; then
     guard_fail "ERROR: ディレクトリに空文字は指定できません。対象のパスを指定してください。"
   fi
-  if WORKING_DIR=$(cd -- "$input" >/dev/null 2>&1 && printf '%s.' "$PWD"); then
-    WORKING_DIR=${WORKING_DIR%.}
+  if WORKING_DIR=$(cd -- "$input" >/dev/null 2>&1 && pwd -L && printf .); then
+    WORKING_DIR=${WORKING_DIR%$'\n.'}
     if [[ "$WORKING_DIR" != /* ]]; then
       guard_fail "ERROR: 現在のディレクトリを特定できないため、相対パスでは対象を解決できません: $input" \
         "対象のディレクトリを絶対パスで指定してください。"
@@ -3255,16 +3260,16 @@ check_one_project() {
   readonly CHECK_MODE
   local dir="$1" from_ledger="$2"
 
-  # 末尾の改行を落とさない（#308。--check の正規化と同じ番兵。$PWD は cd の後の論理パスで pwd -L と同じ値）。
-  if ! WORKING_DIR=$(cd -- "$dir" >/dev/null 2>&1 && printf '%s.' "$PWD"); then
+  # 末尾の改行を落とさない（#308。resolve_project_directory() と同じく pwd -L の出力に番兵を付け、$PWD は使わない）。
+  if ! WORKING_DIR=$(cd -- "$dir" >/dev/null 2>&1 && pwd -L && printf .); then
     echo "[FAIL] ディレクトリを開けません: $dir"
     if [[ "$from_ledger" -eq 1 ]]; then
       echo "  (起動台帳に記録があります。存在・種別・アクセス権を確認してください。欠落パスのイメージは --check --clean-missing で検査して清掃できます。台帳は保持します: $dir)"
     fi
     return 20
   fi
-  WORKING_DIR=${WORKING_DIR%.}
-  # cwd が削除済みだと cd . / .. が成功し $PWD（pwd -L と同じ値）が「.」「..」を返す（#122）。幽霊名で診断しない。
+  WORKING_DIR=${WORKING_DIR%$'\n.'}
+  # cwd が削除済みだと cd . / .. が成功し pwd -L が「.」「..」を返す（#122）。幽霊名で診断しない。
   if [[ "$WORKING_DIR" != /* ]]; then
     echo "[FAIL] 現在のディレクトリを特定できないため、相対パスでは対象を解決できません: $dir"
     echo "  (対象のディレクトリを絶対パスで指定してください)"

@@ -25,8 +25,8 @@
 | 3 | 1 と同じ関数の、保護する側の実体（`cfg_real`） | 1 の比較のもう片方 | `<基点>/.claude` が名前の末尾が改行のディレクトリへの symlink のとき（コードの形から。再現は計画で） |
 | 4 | `resolve_claude_config_base()` の基点（`CLAUDE_CONFIG_DIR`） | export して compose の bind source、`mkdir -p`、13 項目の検査 | `CLAUDE_CONFIG_DIR=…/c⏎` が `…/c` になる（今回は `…/c/.claude.json` が無く止まった。`…/c` があれば別のディレクトリをつなぐ） |
 | 5 | `guard_codex_dir()` の実体（`codex_dir_real`） | export して compose の rw の bind source、`-ef` の検査 | コードの形から（4 と同じ形）。再現は計画で |
-| 6 | `guard_codex_dir()` の論理的な解決の先（`codex_dir_logical`） | v21 との行き先の違いの WARNING | 5 を直すと、6 だけ落ちて食い違いの誤った WARNING になりうる |
-| 7 | 起動スクリプトの置き場（`RUN_DIR`） | compose ファイルなど同梱のファイルの置き場 | コードの形から。名前の末尾が改行のディレクトリに置いた c3c が、改行の無い同名のディレクトリのファイルを使う |
+| 6 | `guard_codex_dir()` の論理的な解決の先（`codex_dir_logical`） | v21 との行き先の違いの WARNING | 論理的な解決の先の末尾の改行を落とすと、改行の無い同名の実体と同じに見えて、v21 との行き先の違いの WARNING を出さない（見逃し。5 で実体の制御文字を止めるので、実体の側に改行は残らない）。再現は計画で |
+| 7 | 起動スクリプトの置き場（`RUN_DIR`） | compose ファイルなど同梱のファイルの置き場 | コードの形から。名前の末尾が改行のディレクトリに置いた c3c が、改行の無い同名のディレクトリのファイルを使う。前段の `dirname` の受け 2 か所（`resolve_launcher_path()` の相対リンクの枝と、本文の `launcher_dir`）も同じく末尾の改行を落とすので一緒に直す |
 
 compose（podman-compose 1.6.0）の `config` は、改行を含む bind source を文字列のまま保った（`CONTEXT` と同じ）。
 
@@ -37,9 +37,10 @@ compose（podman-compose 1.6.0）の `config` は、改行を含む bind source 
 
 ## 決めたこと
 
-1. 1・2・3・6・7 は、`pwd -P` の出力の後に番兵を付けて取り、`pwd -P` が付ける改行 1 つと番兵だけを外す（`x=$(… && pwd -P && printf .) && x=${x%$'\n.'}`。`home_mount_forms()` と同じ形）。`$PWD` は使わない（#316）。
+1. 1・2・3・6 は、`pwd -P` の出力の後に番兵を付けて取り、`pwd -P` が付ける改行 1 つと番兵だけを外す（`x=$(… && pwd -P && printf .) && x=${x%$'\n.'}`。`home_mount_forms()` と同じ形）。`$PWD` は使わない（#316）。
 2. 4・5 は 1 と同じ形で取り、その実体の名前に制御文字があれば `guard_fail` で止める（通常起動と `--check` の両方）。名前の途中に改行がある値（今は通る）も断る。
 3. 7 の解決の失敗は、今の「起動スクリプトの実体を解決できません」のまま。
+4. 7 は 1 と同じ形で（前段の `dirname` の受けも番兵を付けて）改行を保って解決した後、実体の名前に制御文字があれば明示のエラーで止める（どのモードでも）。改行を保った置き場は、同梱の `empty.gitconfig` の bind の検査とビルドのキャッシュの読み方で割れるため（計画レビューの Claude と Sol の C1、Sol の I1）。
 
 ## やらないこと
 
@@ -59,3 +60,8 @@ compose（podman-compose 1.6.0）の `config` は、改行を含む bind source 
 - エラーの文言。
 - README・`docs/development-invariants.md` を直す要否（不変条件の 45 行目付近の `SHARED_MOUNT`・`AGENTS_DIR` の記述に並べるか）。
 - 区分の確定（境界の見込み）。
+
+## 承認の後の追記
+
+- 決めたこと 4 は、計画レビューの C1 を受けて jj1xgo が 2026-12-16 に会話（AskUserQuestion）で選んだ（捨てた案は「gitconfig の検査に任せる」）。それに合わせて決めたこと 1 から 7 を外した。
+- 表の 6 の行（落ちた値の使い道と再現）と 7 の行（前段の `dirname` の受け 2 か所）の直しは、Claude Opus 5.5 が計画づくりで訂正・追加したもので、jj1xgo の決定ではない。

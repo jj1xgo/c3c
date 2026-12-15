@@ -59,10 +59,10 @@ export -n \
   fallback fetch_rc file files fixed form forms_rc found fp fp_desc fp_json from_ledger from_ledger_flags \
   gh_meta grep_rc grep_status hash home home_target hops host_codex_home host_home i id \
   identity_store image_args image_check_tmp image_desc image_exists_rc image_json image_rc img_desc info \
-  info_prefix inner input item key kind label launcher_path layout ledger_fd ledger_tmp leftover leftover_bytes \
-  legacy_path line link links mcp_config mcp_confirm mid mine n name new new_path next nf_key node_value \
-  normalized now old origin_text other other_real out outer override own p pair part parts pass path phase pin_file \
-  preference_store project project_confirm project_count project_err project_hash project_out project_rc \
+  info_prefix inner input item key kind label launcher_dir launcher_path layout ledger_fd ledger_tmp leftover \
+  leftover_bytes legacy_path line link links mcp_config mcp_confirm mid mine n name new new_path next nf_key \
+  node_value normalized now old origin_text other other_real out outer override own p pair part parts pass path phase \
+  pin_file preference_store project project_confirm project_count project_err project_hash project_out project_rc \
   protected protected_mids q_new q_old rand rc real real_home real_relative recorded recorded_base_image \
   recorded_hash recorded_ref ref relative removed_setting_rc repo resolve_rc resolved rest ro_source ro_spelled \
   ro_target run_rc rw_source rw_spelled rw_target secret_file secret_file_perm secrets_dir_perm shown sibling snapshot \
@@ -343,6 +343,8 @@ fi
 # プロジェクトのディレクトリの解決は README の案内どおり CDPATH を探す）。
 # cd は -P で辿り、ディレクトリの symlink を .. で抜けるパス（link/../c3c）でも、bash が開いた実ファイルの親にする。
 # 末尾の /. は、dirname が - のとき cd が OLDPWD を選ばないため（#299 の PR 前レビュー）。
+# dirname は単独の代入で受け、失敗したときと空を返したときは止める（/. を付けると空でも cd -P -- /. が成功し、
+# RUN_DIR が / になるため。#299 の PR 後レビュー）。
 resolve_launcher_path() {
   local target="$1" link hops=0
   while [[ -L "$target" ]]; do
@@ -361,11 +363,12 @@ resolve_launcher_path() {
   printf '%s\n' "$target"
 }
 if ! launcher_path=$(resolve_launcher_path "$0") \
-    || ! RUN_DIR=$(CDPATH='' cd -P -- "$(dirname -- "$launcher_path")/." >/dev/null 2>&1 && pwd -P); then
+    || ! launcher_dir=$(dirname -- "$launcher_path") || [[ -z "$launcher_dir" ]] \
+    || ! RUN_DIR=$(CDPATH='' cd -P -- "$launcher_dir/." >/dev/null 2>&1 && pwd -P); then
   echo "ERROR: 起動スクリプトの実体を解決できません: $0（symlink のリンク先と権限を確認してください）。" >&2
   exit 1
 fi
-unset launcher_path
+unset launcher_path launcher_dir
 # readonly は代入と別文にする（readonly VAR="$( ... )" はコマンド置換の失敗を握り潰し、
 # set -e にも if ! にも伝わらないため fail-closed が無言で壊れる。#39）
 readonly RUN_DIR

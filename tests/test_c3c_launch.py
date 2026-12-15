@@ -480,6 +480,31 @@ class EntryResolutionTests(LaunchCase):
             with self.subTest(entry=entry):
                 self.assert_run_dir(self.run_entry(entry, str(self.proj), cwd=self.root, command_prefix=('bash', '--')))
 
+    def test_dirname_failure_is_an_explicit_error(self):
+        # dirname が無いか空を返すと、c3c の置き場所を決めずに明示エラーで止まる（PR 後レビューの Sol I1。#299）。
+        # 空の出力に /. を付けた cd -P -- /. が成功して、RUN_DIR を / にしない。
+        nodirname = self.root / 'nodirname'
+        nodirname.mkdir()
+        for directory in ('/usr/bin', '/bin', '/usr/local/bin'):
+            if not os.path.isdir(directory):
+                continue
+            for name in os.listdir(directory):
+                if name == 'dirname' or os.path.lexists(nodirname / name):
+                    continue
+                (nodirname / name).symlink_to(os.path.join(directory, name))
+        empty = self.root / 'empty-dirname'
+        empty.mkdir()
+        (empty / 'dirname').write_text('#!/bin/sh\nexit 0\n')
+        (empty / 'dirname').chmod(0o755)
+        for label, path in (('無い', str(self.bin) + ':' + str(nodirname)),
+                            ('空を返す', str(empty) + ':' + self.env['PATH'])):
+            with self.subTest(dirname=label):
+                result = self.run_entry(self.launcher, str(self.proj), env_extra={'PATH': path})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('起動スクリプトの実体を解決できません', result.stderr)
+                self.assertNotIn('RUN DIR:', result.stdout)
+                self.assertEqual(self.calls, [])
+
     def test_absolute_symlink_from_another_directory(self):
         link = self.root / 'abs-bin' / 'c3c'
         link.parent.mkdir()

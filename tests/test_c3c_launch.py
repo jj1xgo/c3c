@@ -1803,10 +1803,11 @@ class MainRunNameTests(LaunchCase):
         # 親が SHELLOPTS・BASHOPTS を export していても、c3c は冒頭で既定で切れている設定を切り、BASHOPTS の export も
         # 外す（#299）。受け継いだ起動の podman の呼び出し（引数・環境の名前・値）が、普段の起動と同じことを確かめる。
         # 受け継がせる項目は c3c の本文から作らず、bash の既定から作る（直す前の c3c でも同じ入力になる）。
-        secrets = self.root / 'secrets'
-        secrets.mkdir(mode=0o700)
+        # SECRETS_DIR には中身の無いディレクトリを渡す（failglob で空の glob が止まらないことを見る）。
+        empty_store = self.root / 'empty-store'
+        empty_store.mkdir(mode=0o700)
         with (self.conf / 'env').open('a') as out:
-            out.write(f'SECRETS_DIR={secrets}\n')
+            out.write('SECRETS_DIR=' + str(empty_store) + '\n')
         (self.root / 'plink').symlink_to(self.proj)
         set_items, shopt_items = expected_reset_lists()
         shopt_known = sorted(set(shopt_items) & bash_option_defaults()[3])

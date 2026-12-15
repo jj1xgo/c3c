@@ -3,6 +3,14 @@
 - 作成: 2026-12-15、Claude Opus 5.5（`claude-opus-5-5`）
 - jj1xgo が 2026-12-15 に方式（下の「方式の検討」の A）を選び、同日この設計を承認した（まとめての承認。個々の「計画者の判断」は Claude Opus 5.5 が足したもの）。
 - この文書で「jj1xgo が決めた」と書いた項は、2026-12-15 の会話で jj1xgo が選んだもの。「計画者の判断」と書いた項は Claude Opus 5.5 が決めたもので、承認者が直せる。
+- 計画レビューの後、jj1xgo が 2026-12-15 に 2 点を改めた（下の「計画レビューの後に改めた点」）。本文の該当する行には印を付けた。
+
+## 計画レビューの後に改めた点
+
+計画レビュー（Claude・GPT-6.2 Sol・GPT-6.3 Astra）の指摘を受け、jj1xgo が 2026-12-15 に AskUserQuestion で選んだ。
+
+- **CDPATH**: プロジェクトのディレクトリの解決（起動・`--clean`・`--check`）は変えず、今の動き（シェルの `cd` と同じく `CDPATH` を探す）のまま残す。README 98 行目が、`CDPATH` で起動したプロジェクトの清掃を案内していて、今の動きを前提にしているため（この設計はそれを見落としていた）。代わりに、c3c 自身の置き場所の解決（`RUN_DIR` を決める `cd`）だけ `CDPATH` を断つ。`docs/development-invariants.md` の「実ファイルの親を基点にする」に、相対パスで起動したときに反するため（Astra が見つけた）。
+- **BASHOPTS**: 親が export した `BASHOPTS` の export を、`SHELLOPTS`（#291）と同じく外し、子に渡さない。外さないと、`shopt -u` で書き換わった値が子に渡り、子の環境が「親が `BASHOPTS` を export していない起動」と違ってしまうため（3 本のレビューがそろって挙げた）。
 
 ## 目的と理由
 
@@ -29,7 +37,8 @@
 ## ゴール
 
 - 親が `SHELLOPTS`・`BASHOPTS` を export していても、下の「切らない設定」を除き、c3c の動きが、親がそれらを export していない起動と同じになる。
-- 親が `CDPATH` を export していても、プロジェクトのディレクトリの解決が変わらない。
+- ~~親が `CDPATH` を export していても、プロジェクトのディレクトリの解決が変わらない。~~ → 改めた: 親が `CDPATH` を export していても、c3c の置き場所が実ファイルの親になる。
+- 親が `BASHOPTS` を export していても、子に渡る環境が、親がそれを export していない起動と同じになる（改めた点で足した）。
 
 ## ゴールでないもの
 
@@ -59,7 +68,8 @@
   - `set +o` で: `emacs`・`errtrace`・`functrace`・`histexpand`・`history`・`keyword`・`monitor`・`noclobber`・`noglob`・`nolog`・`notify`・`physical`・`privileged`・`vi`。
   - `shopt -u` で、bash 5.3.15 の既定で切れている項目のうち、`compat31`〜`compat44` と読み取り専用の `login_shell`・`restricted_shell` を除く全部（`array_expand_once`・`assoc_expand_once`・`autocd`・`bash_source_fullpath`・`cdable_vars`・`cdspell`・`checkhash`・`checkjobs`・`direxpand`・`dirspell`・`dotglob`・`execfail`・`expand_aliases`・`extdebug`・`extglob`・`failglob`・`globstar`・`gnu_errfmt`・`histappend`・`histreedit`・`histverify`・`huponexit`・`inherit_errexit`・`lastpipe`・`lithist`・`localvar_inherit`・`localvar_unset`・`mailwarn`・`no_empty_cmd_completion`・`nocaseglob`・`nocasematch`・`noexpand_translation`・`nullglob`・`progcomp_alias`・`shift_verbose`・`varredir_close`・`xpg_echo`）。
   - 一時的な写しの c3c で、この 2 つの文を `set +a` の直後に置き、上の表の 7 つと `compat44` を受け継がせた起動の試験（228 件）がすべて通り、空の `SECRETS_DIR` と `failglob` の `--check` も止まらないことを確かめた（2026-12-15）。
-- **c3c**: `resolve_project_directory()` の `cd -- "$input"` を `CDPATH='' cd -- "$input"` にする（ほかの `cd` と同じ形）。
+- ~~**c3c**: `resolve_project_directory()` の `cd -- "$input"` を `CDPATH='' cd -- "$input"` にする（ほかの `cd` と同じ形）。~~ → 改めた: `RUN_DIR` を決める `cd` に `CDPATH=''` を付ける。
+- **c3c**: `export -n SHELLOPTS` の直後に `export -n BASHOPTS` を置く（改めた点で足した）。
 - **c3c**: #298 で `>|` にした 2 箇所（承認の記録の一時ファイル）はそのまま残す（計画者の判断。冒頭で切れば要らないが、変えると #298 のレビューの範囲を開き直すため。残すかは計画レビューで決め直してよい）。
 - **試験**:
   - 一覧の一致: c3c の 2 つの文に並ぶ項目と、試験を走らせる bash の既定で切れている項目（`env -i bash --norc --noprofile -c 'set -o; shopt'` から作る）から「切らない設定」を除いたものが、一致することを確かめる。bash を上げて項目が増えると落ち、足すか切らない設定に入れるかを決め直す。

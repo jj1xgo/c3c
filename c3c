@@ -1362,9 +1362,10 @@ claude_project_record_content() {
 
 # 置き場（mcp-approvals/claude-project）には state_dir_enter() で symlink を辿らずに入り、記録は入った先の一時ファイルから
 # mv -fT で置き換える（#284。-T を外さない: 記録の位置がディレクトリへの symlink でも、その中へ移さない）。書き込みの間は
-# 信号を無視する（#301）。
+# 信号を無視する（#301）。本体の HUP・TERM は書き込みの間だけ defer_hup_term で trap にし、書き終えた後に止まる（#309）。
 write_claude_project_record() {
-  local hash="$1" tmp
+  local hash="$1" tmp rc=0
+  defer_hup_term
   (
     umask 077
     mkdir -p -- "$CC_STATE_DIR" || exit 1
@@ -1373,7 +1374,8 @@ write_claude_project_record() {
       exit 1
     }
     # 一時ファイルを作ってから置き換えるまでは HUP・INT・TERM を無視する（#301。途中で止まって一時ファイルを置き場に残さない）。
-    # 無視はこの subshell の中だけ。INT は本体の trap が書き終えた後に起動を止める。
+    # 無視はこの subshell の中だけ。INT は本体の trap 'exit 1' INT が、HUP・TERM でも本体は defer_hup_term の trap で、
+    # ここが書き終えた後に起動を止める（#309）。
     trap '' HUP INT TERM
     tmp=$(mktemp ./.tmp.XXXXXX) || exit 1
     trap 'rm -f -- "$tmp"' EXIT
@@ -1381,10 +1383,12 @@ write_claude_project_record() {
     claude_project_record_content "$hash" >| "$tmp" || exit 1
     mv -fT -- "$tmp" "./$PROJECT_NAME.json" || exit 1
     trap - EXIT
-  ) || {
+  ) || rc=$?
+  restore_hup_term
+  if (( rc != 0 )); then
     echo "ERROR: Claude project 設定の承認記録を書けません: $CLAUDE_PROJECT_APPROVAL_RECORD。起動を中止します" >&2
     exit 1
-  }
+  fi
 }
 
 CLAUDE_PROJECT_PREFLIGHT_TMP=""
@@ -2822,9 +2826,11 @@ compute_mcp_state() {
 
 # MCP の承認記録を書く（#284）。置き場（mcp-approvals）には state_dir_enter() で symlink を辿らずに入り、記録は入った先の
 # 一時ファイルから mv -fT で置き換える（記録のファイルが symlink でも printf > で辿って書かない。-T を外さない: 記録の位置が
-# ディレクトリへの symlink でも、その中へ移さない）。書き込みの間は信号を無視する（#301）。書けなければ起動を止める。
+# ディレクトリへの symlink でも、その中へ移さない）。書き込みの間は信号を無視する（#301）。本体の HUP・TERM は書き込みの
+# 間だけ defer_hup_term で trap にし、書き終えた後に止まる（#309）。書けなければ起動を止める。
 write_mcp_approval_record() {
-  local hash="$1" tmp
+  local hash="$1" tmp rc=0
+  defer_hup_term
   (
     umask 077
     mkdir -p -- "$CC_STATE_DIR" || exit 1
@@ -2833,7 +2839,8 @@ write_mcp_approval_record() {
       exit 1
     }
     # 一時ファイルを作ってから置き換えるまでは HUP・INT・TERM を無視する（#301。途中で止まって一時ファイルを置き場に残さない）。
-    # 無視はこの subshell の中だけ。INT は本体の trap が書き終えた後に起動を止める。
+    # 無視はこの subshell の中だけ。INT は本体の trap 'exit 1' INT が、HUP・TERM でも本体は defer_hup_term の trap で、
+    # ここが書き終えた後に起動を止める（#309）。
     trap '' HUP INT TERM
     tmp=$(mktemp ./.tmp.XXXXXX) || exit 1
     trap 'rm -f -- "$tmp"' EXIT
@@ -2841,10 +2848,12 @@ write_mcp_approval_record() {
     printf '%s' "$hash" >| "$tmp" || exit 1
     mv -fT -- "$tmp" "./$PROJECT_NAME" || exit 1
     trap - EXIT
-  ) || {
+  ) || rc=$?
+  restore_hup_term
+  if (( rc != 0 )); then
     echo "ERROR: MCP の承認記録を書けません: $MCP_APPROVAL_RECORD。起動を中止します" >&2
     exit 1
-  }
+  fi
 }
 
 # MCP監査ゲートのTOFU（Trust On First Use）＋変更検知（#28）。

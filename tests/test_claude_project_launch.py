@@ -153,7 +153,8 @@ class ClaudeProjectLaunchCase(LaunchCase):
 
     def assert_record_survives_group_signal(self, directory_name, record, check_content):
         # 信号ごとに、書き込みの途中（一時ファイルを作った直後）で launcher のグループに送る。記録は書き終わり、
-        # 一時ファイルは残らず、本起動へ進まない。INT は本体の trap が書き終えた後に rc 1 で止める。
+        # 一時ファイルは残らず、本起動へ進まない。INT は本体の trap が書き終えた後に rc 1 で、HUP・TERM も本体が
+        # 書き終えた後に 129・143 で止める（#309。順は mv の直後の launcher の状態で見る）。
         bits = {'HUP': 1 << 0, 'INT': 1 << 1, 'TERM': 1 << 14}
         for sig in ('HUP', 'TERM', 'INT'):
             with self.subTest(sig=sig):
@@ -164,17 +165,31 @@ class ClaudeProjectLaunchCase(LaunchCase):
                     for left in record.parent.glob('.tmp.*'):
                         left.unlink()
                 record.unlink(missing_ok=True)
-                path = self.signal_group_in_mktemp(directory_name, sig)
+                mv_dir, state = self.record_launcher_alive_after_mv(match_cwd=directory_name)
+                path = mv_dir + ':' + self.signal_group_in_mktemp(directory_name, sig)
                 result = self.launch(tty=True, answer='y', env_extra={'PATH': path})
                 # 先に一時ファイルを見る（直す前の失敗が、残ったことで出るように）
                 self.assertEqual(list(record.parent.glob('.tmp.*')), [], result.stderr)
                 check_content(record.read_text())
                 self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
                 self.assertEqual(self.main_runs(), [])
-                if sig == 'INT':
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                else:
-                    self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(state.read_text().split(), ['alive'], result.stderr)
+                self.assertEqual(result.returncode, {'HUP': 129, 'TERM': 143, 'INT': 1}[sig], result.stderr)
+
+    def assert_hup_term_restored_after_record_write(self, record, check_content):
+        # #309: 記録を書いた後（本起動の trap を掛ける前の choose_main_run_name() の od）の HUP・TERM では、今までどおり
+        # launcher がすぐ死ぬ（書き込みの間だけ掛けた trap を戻した）。記録は書かれ、本起動へ進まない。
+        bits = {'HUP': 1 << 0, 'TERM': 1 << 14}
+        for sig in ('HUP', 'TERM'):
+            with self.subTest(sig=sig):
+                if self.own_sigign() & bits[sig]:
+                    self.skipTest(f'試験のプロセスが {sig} を無視している（受け継ぐと launcher が止まらない）')
+                record.unlink(missing_ok=True)
+                wrapper = self.signal_group_in('od', '', sig, extra_check=f'[ -f {shlex.quote(str(record))} ]')
+                result = self.launch(tty=True, answer='y', env_extra={'PATH': wrapper + ':' + self.env['PATH']})
+                check_content(record.read_text())
+                self.assertEqual(self.main_runs(), [])
+                self.assertEqual(result.returncode, -getattr(signal, 'SIG' + sig), result.stderr)
 
 
 class GateSelectionTests(ClaudeProjectLaunchCase):
@@ -427,6 +442,11 @@ class ApprovalTests(ClaudeProjectLaunchCase):
         def check(text):
             self.assertEqual(json.loads(text), {'protocol_version': 1, 'hash': HASH_A})
         self.assert_record_survives_group_signal('claude-project', self.claude_record(), check)
+
+    def test_hup_term_restored_after_claude_record_write(self):
+        def check(text):
+            self.assertEqual(json.loads(text), {'protocol_version': 1, 'hash': HASH_A})
+        self.assert_hup_term_restored_after_record_write(self.claude_record(), check)
 
     def test_claude_record_write_does_not_leak_signal_ignore(self):
         # #301: Claude の記録を書いた後、prepare_launch_identity() が trap を掛け直す前に走る子（choose_main_run_name()
@@ -765,6 +785,14 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
         def check(text):
             self.assertRegex(text, r'\A[0-9a-f]{64}\Z')
         self.assert_record_survives_group_signal('mcp-approvals', self.store / self.project_name(), check)
+
+    def test_hup_term_restored_after_mcp_record_write(self):
+        # MCP の記録だけを書く（use_mcp() は Claude の記録を count=0 で書かせない）。
+        self.use_mcp()
+
+        def check(text):
+            self.assertRegex(text, r'\A[0-9a-f]{64}\Z')
+        self.assert_hup_term_restored_after_record_write(self.store / self.project_name(), check)
 
     def test_signal_ignore_does_not_leak_to_later_commands(self):
         # #301: 書き込みの間の信号の無視は subshell の中だけ。書いた後に動く検査用コンテナと本起動（どちらも fake

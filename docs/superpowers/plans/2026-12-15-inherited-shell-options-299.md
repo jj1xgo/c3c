@@ -282,3 +282,4 @@ PR の head の SHA で CI（ubuntu-24.04。`lint とビルド不要のテスト
 
 区分: 境界（c3c 本体の冒頭と `docs/development-invariants.md` の不変条件を変え、`--bypass` の ID の検査と `SECRETS_DIR` の検査の動きに関わる）
 推奨実装: Opus（セキュリティ境界の不変条件に触れるため、グローバル指示の「Opus を推す条件」に当たる。Sonnet は、手順が具体的なので実装はできる見込みだが、境界の条件で外した。Codex は c3c の運用で専らレビュアー）
+実装: Opus（このセッションで続ける。jj1xgo 指定、2026-12-15）

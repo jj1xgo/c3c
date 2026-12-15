@@ -229,3 +229,4 @@ PR 前レビューの初回の結果を `~/.agents/skills/review-data/SKILL.md` 
 
 区分: 境界（`docs/development-invariants.md` 30 行目の起動台帳の書き換え〈`clean_project()`〉と 31 行目のディレクトリ解決を変え、プロジェクトの識別〈承認の記録・イメージ・清掃の対象の鍵〉を変える。`--clean` の削除の対象に関わる）
 推奨実装: Opus（セキュリティ境界の不変条件と、取り返しのつかない削除の対象に触れるため、グローバル指示の「Opus を推す条件」に当たる。Sonnet は手順が具体的なので実装はできる見込みだが、境界の条件で外した。Codex は c3c の運用で専らレビュアー）
+実装: Opus（claude-opus-5-5、計画を書いたこのセッションがそのまま、executing-plans で。jj1xgo 指定、2026-12-15 AskUserQuestion）

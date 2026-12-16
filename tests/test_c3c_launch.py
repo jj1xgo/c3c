@@ -1936,7 +1936,9 @@ class InheritedPwdAttributeTests(LaunchCase):
     def test_pwd_attributes_stop_before_podman(self):
         for text in ('declare -l PWD', 'declare -u PWD', 'declare -c PWD', 'declare -i PWD',
                      'declare -n PWD=HOME', 'declare -n PWD=NOPE', 'declare -a PWD', 'declare -A PWD',
-                     'readonly PWD', 'declare -la PWD', 'readonly BASH_REMATCH\ndeclare -l PWD'):
+                     'readonly PWD', 'declare -la PWD', 'readonly BASH_REMATCH\ndeclare -l PWD',
+                     # PWD が無く属性だけがある形と、参照先の無い nameref（cd が PWD を書けず、PWD が無いまま進む）。
+                     'unset PWD\ndeclare -l PWD', 'unset PWD\nreadonly PWD', 'unset PWD\ndeclare -n PWD'):
             with self.subTest(text=text):
                 before = self.snapshot(self.home)
                 self.assert_stopped(self.run_c3c(self.proj, env_extra=self.bash_env(text)), before)
@@ -1952,13 +1954,27 @@ class InheritedPwdAttributeTests(LaunchCase):
     def test_pwd_attributes_leave_help_and_usage_errors(self):
         help_result = self.run_c3c('--help', env_extra=self.bash_env('declare -l PWD'))
         self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertEqual(help_result.stdout.splitlines()[0], '使い方: c3c [オプション] [<ディレクトリ>]')
         self.assertNotIn(self.MESSAGE, help_result.stderr)
-        bad = self.run_c3c('--bogus', env_extra=self.bash_env('declare -l PWD'))
-        self.assertEqual(bad.returncode, 2, bad.stderr)
-        self.assertNotIn(self.MESSAGE, bad.stderr)
-        # BASH_REMATCH を readonly にされても、判定は =~ を使わないので --help は変わらない。
-        rematch = self.run_c3c('--help', env_extra=self.bash_env('readonly BASH_REMATCH'))
-        self.assertEqual(rematch.returncode, 0, rematch.stderr)
+        # 引数の解析の誤りと、解析の後の併用・個数の検査（判定はこれらの後に置く）は、終了コード 2 のまま。
+        for args in (('--bogus',), (str(self.proj), str(self.proj)), ('--bypass', '--clean'), ('--clean', '--check')):
+            with self.subTest(args=args):
+                bad = self.run_c3c(*args, env_extra=self.bash_env('declare -l PWD'))
+                self.assertEqual(bad.returncode, 2, bad.stderr)
+                self.assertNotIn(self.MESSAGE, bad.stderr)
+
+    def test_pwd_attributes_stop_when_trace_goes_to_stdout(self):
+        # BASH_ENV が xtrace を標準出力に向けても（コマンド置換に混ざる形）、属性を見落とさない（PR 前レビュー Sol I1）。
+        before = self.snapshot(self.home)
+        env = self.bash_env('declare -l PWD\nBASH_XTRACEFD=1\nPS4="x "\nset -x')
+        self.assert_stopped(self.run_c3c(self.proj, env_extra=env), before)
+
+    def test_pwd_attributes_stop_without_free_file_descriptors(self):
+        # ファイル記述子が足りずコマンド置換が失敗しても、属性を見落とさない（PR 前レビュー Astra I1）。上限 5 は、
+        # パイプ（2 つ）は作れず、>&2 の複製（1 つ）はできる数（4 では文を出す echo も失敗する）。
+        before = self.snapshot(self.home)
+        env = self.bash_env('declare -l PWD\nulimit -Sn 5')
+        self.assert_stopped(self.run_c3c(self.proj, env_extra=env), before)
 
     def test_pwd_without_value_attributes_launch(self):
         for text in ('declare -x PWD', 'declare -t PWD', 'declare -t +x PWD', 'declare +x PWD', 'unset PWD'):

@@ -339,14 +339,21 @@ fi
 # 後の $PWD の綴りを変え（SHARED_MOUNT・AGENTS_DIR・HOME_MOUNT の実体、--check の正規化、.c3c の照合が別の綴りになる）、
 # -n（nameref）は本体のシェルの cd が参照先の変数（例 HOME）を書き換え、-i・-r は cd を失敗させる。export（x）と
 # trace（t）は値も cd も変えないので許す。それ以外の属性（bash が後で足すものも）は止める。引数の解析の後に置くのは、
-# --help と引数の誤り（終了コード 2）が最初の cd より前に終わり、属性の影響を受けないため。属性は declare -p の
-# 出力の欄から読む（${PWD@a} は nameref のとき参照先の属性を返す）。=~ は使わない（BASH_REMATCH を readonly にされると
-# 判定が壊れる）。PWD が無い（declare -p が失敗する）ときは属性なしとして進み、出力が declare - で始まらないときは
-# 欄が declare になって止まる。guard_fail にしないのは、--check の集計より前の、モード共通の前段処理のため。
-pwd_attrs=$(declare -p PWD 2>/dev/null) || pwd_attrs='declare -- PWD'
-pwd_attrs=${pwd_attrs#declare -}
-pwd_attrs=${pwd_attrs%% *}
-if [[ $pwd_attrs == *[!xt-]* ]]; then
+# --help と引数の誤り（終了コード 2）が最初の cd より前に終わり、属性の影響を受けないため。属性はコマンド置換を使わずに
+# ${PWD@a} で読む（$(declare -p PWD) は、BASH_ENV が xtrace を標準出力に向けると出力にトレースが混ざり、ファイル記述子が
+# 足りないと置換が失敗して、どちらも属性を見落とす）。${PWD@a} は nameref のとき参照先の属性を返すので、nameref は
+# [[ -R ]] で先に見る。PWD が無いとき ${PWD@a} は set -u で止まるので、その 1 行だけ外す（PWD が無く属性だけがある形も
+# 読める）。PWD が無く属性も読めないときは、参照先の無い nameref（-R も ${PWD@a} も見えず、cd が PWD を書けないまま進む）
+# かを subshell の cd で見分け、cd が PWD を書けなければ止める（subshell を作れないときも止める側に倒れる）。=~ は使わない
+# （BASH_REMATCH を readonly にされると判定が壊れる）。guard_fail にしないのは、--check の集計より前の、モード共通の前段
+# 処理のため。
+set +u
+pwd_attrs=${PWD@a}
+set -u
+if [[ -R PWD ]] || { [[ ! -v PWD && -z $pwd_attrs ]] && ! (cd / && [[ -v PWD ]]) 2>/dev/null; }; then
+  pwd_attrs=n
+fi
+if [[ $pwd_attrs == *[!xt]* ]]; then
   echo "ERROR: 起動の前（BASH_ENV など）に、変数 PWD に属性が付いています（declare -${pwd_attrs}）。PWD に属性があると、c3c は作業ディレクトリやマウント元のパスを正しく扱えません。" >&2
   echo "属性を付けている設定（BASH_ENV のファイルなど）から PWD の declare・readonly を外してから起動してください。" >&2
   exit 1

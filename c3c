@@ -346,8 +346,9 @@ fi
 # nameref は ${PWD@a} より先に [[ -R ]] で見て、nameref なら ${PWD@a} を読まない（#316 の PR 後レビュー）。PWD が無いとき
 # ${PWD@a} は set -u で止まるので、その 1 行だけ外す（PWD が無く属性だけがある形も読める）。PWD が無く属性も読めないときは、
 # 参照先の無い nameref（-R も ${PWD@a} も見えず、cd が PWD を書けないまま進む）かを subshell の cd / で見分ける。cd / が
-# 成功して PWD が無ければ nameref として止め、cd / 自体が失敗したとき（readonly OLDPWD など）と subshell を作れないときは、
-# nameref とは言わずに別の文で止める（止める側に倒れる）。=~ は使わない（BASH_REMATCH を readonly にされると判定が壊れる）。
+# 成功して PWD が無ければ nameref として止め、cd / 自体が失敗したとき（readonly OLDPWD など）は nameref とは言わずに別の
+# 文で止める。subshell を作れないとき（fork の失敗）は、bash 自身のエラーでスクリプトごと終わる（止める側に倒れる。所定の
+# 文と終了コード 1 にはならない）。=~ は使わない（BASH_REMATCH を readonly にされると判定が壊れる）。
 # guard_fail にしないのは、--check の集計より前の、モード共通の前段処理のため。
 if [[ -R PWD ]]; then
   pwd_attrs=n

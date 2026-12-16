@@ -1636,16 +1636,26 @@ echo "armed=$armed"' _ "$ledger" "$d" "$root/no-build-context" "$root/one" "$roo
     bash -c '[ "$1" = armed=2 ] && cmp -s "$2" "$3"' _ "$got" "$ledger" "$root/ledger-t7"
   { echo "got=$got"; diff "$root/ledger-t7" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
 
-  # T8: 起動の前（BASH_ENV）に PWD に属性が付いていたら、最初の cd より前に止まる（#316。#308 の T8 は
-  # 起動できることを見ていた）。
+  # T8: 起動の前（BASH_ENV）に PWD に属性が付いていたら、通常の出力の前に止まる（#316。#308 の T8 は
+  # 起動できることを見ていた）。-l は判定を後ろへ動かしても同じ結果になるので、最初の cd より前にあることは
+  # readonly PWD（cd を失敗させる）で見る（#316 の PR 後レビュー Sol M2・Astra M1）。
   mkdir -p "$root/Mixed"
   printf 'declare -l PWD\n' > "$root/lower-pwd.sh"
   out=$(env -i HOME="$home" PATH="$bin:$PATH" BASH_ENV="$root/lower-pwd.sh" "${SCRIPT_DIR}/c3c" "$root/Mixed" 2>&1) && rc=0 || rc=$?
-  check "BASH_ENV で PWD に小文字の属性が付いていると通常起動は最初の cd より前に止まる（#316）" \
+  check "BASH_ENV で PWD に小文字の属性が付いていると通常起動は通常の出力の前に止まる（#316）" \
     bash -c '[ "$1" -eq 1 ] && [[ "$2" == *"ERROR: 起動の前（BASH_ENV など）に、変数 PWD に属性が付いています"* ]] && ! grep -q "^PROJECT: " <<<"$2"' _ "$rc" "$out"
   { printf '%s\n' "$out"; echo "rc=$rc"; } >> "$LOG_FILE"
   out=$(env -i HOME="$home" PATH="$bin:$PATH" BASH_ENV="$root/lower-pwd.sh" "${SCRIPT_DIR}/c3c" --check "$root/Mixed" 2>&1) && rc=0 || rc=$?
-  check "BASH_ENV で PWD に小文字の属性が付いていると check も最初の cd より前に止まる（#316）" \
+  check "BASH_ENV で PWD に小文字の属性が付いていると check も診断の前に止まる（#316）" \
+    bash -c '[ "$1" -eq 1 ] && [[ "$2" == *"ERROR: 起動の前（BASH_ENV など）に、変数 PWD に属性が付いています"* && "$2" != *"[INFO] 設定ディレクトリ"* ]]' _ "$rc" "$out"
+  { printf '%s\n' "$out"; echo "rc=$rc"; } >> "$LOG_FILE"
+  printf 'readonly PWD\n' > "$root/readonly-pwd.sh"
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" BASH_ENV="$root/readonly-pwd.sh" "${SCRIPT_DIR}/c3c" "$root/Mixed" 2>&1) && rc=0 || rc=$?
+  check "BASH_ENV で PWD が readonly だと通常起動は最初の cd より前に止まる（#316）" \
+    bash -c '[ "$1" -eq 1 ] && [[ "$2" == *"ERROR: 起動の前（BASH_ENV など）に、変数 PWD に属性が付いています"* ]] && ! grep -q "^PROJECT: " <<<"$2"' _ "$rc" "$out"
+  { printf '%s\n' "$out"; echo "rc=$rc"; } >> "$LOG_FILE"
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" BASH_ENV="$root/readonly-pwd.sh" "${SCRIPT_DIR}/c3c" --check "$root/Mixed" 2>&1) && rc=0 || rc=$?
+  check "BASH_ENV で PWD が readonly だと check も最初の cd より前に止まる（#316）" \
     bash -c '[ "$1" -eq 1 ] && [[ "$2" == *"ERROR: 起動の前（BASH_ENV など）に、変数 PWD に属性が付いています"* && "$2" != *"[INFO] 設定ディレクトリ"* ]]' _ "$rc" "$out"
   { printf '%s\n' "$out"; echo "rc=$rc"; } >> "$LOG_FILE"
   launcher_sandbox_cleanup

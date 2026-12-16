@@ -1920,6 +1920,8 @@ class InheritedPwdAttributeTests(LaunchCase):
 
     MESSAGE = 'ERROR: 起動の前（BASH_ENV など）に、変数 PWD に属性が付いています'
     HINT = '属性を付けている設定（BASH_ENV のファイルなど）から PWD の declare・readonly を外してから起動してください。'
+    PROBE_MESSAGE = 'ERROR: 起動の前（BASH_ENV など）に変数 PWD が消され、cd が PWD を書けるかを確かめられませんでした'
+    PROBE_HINT = '起動の前の設定（BASH_ENV のファイルなど）から、PWD・OLDPWD に付けた unset・declare・readonly を外してから起動してください。'
 
     def bash_env(self, text):
         path = self.root / 'pwd-attr.sh'
@@ -1944,6 +1946,34 @@ class InheritedPwdAttributeTests(LaunchCase):
                 self.assert_stopped(self.run_c3c(self.proj, env_extra=self.bash_env(text)), before)
         # 属性の欄をそのまま出す（-l の例。bash は PWD を export するので x も付く）。
         self.assertIn('（declare -xl）', self.run_c3c(self.proj, env_extra=self.bash_env('declare -l PWD')).stderr)
+
+    def test_pwd_nameref_to_array_element_stops_without_evaluating_subscript(self):
+        # 配列の要素を指す nameref は、属性を読む前に nameref と見て止める（PR 後レビュー Sol I1・Astra I1。属性を先に
+        # 読むと添字が評価され、bad array subscript や division by 0 で所定の文の前に終わり、添字の副作用も起きた）。
+        for text in ('declare -n PWD="dirs[-1]"', 'declare -a items=(foo)\ndeclare -n PWD="items[1/0]"'):
+            with self.subTest(text=text):
+                before = self.snapshot(self.home)
+                result = self.run_c3c(self.proj, env_extra=self.bash_env(text))
+                self.assert_stopped(result, before)
+                self.assertIn('（declare -n）', result.stderr)
+        # 添字の副作用（idx++）が判定で起きない。終わるときの idx を EXIT の trap で出す。
+        before = self.snapshot(self.home)
+        env = self.bash_env('idx=0\ndirs=(a b c)\ndeclare -n PWD="dirs[idx++]"\ntrap \'echo "idx=$idx" >&2\' EXIT')
+        result = self.run_c3c(self.proj, env_extra=env)
+        self.assert_stopped(result, before)
+        self.assertIn('idx=0', result.stderr.splitlines())
+
+    def test_pwd_probe_failure_is_not_reported_as_nameref(self):
+        # PWD が無く、確かめの cd / が別の理由で失敗したとき（readonly OLDPWD）は止めるが、nameref とは言わない
+        # （PR 後レビュー Sol M1）。
+        before = self.snapshot(self.home)
+        result = self.run_c3c(self.proj, env_extra=self.bash_env('unset PWD\nreadonly OLDPWD'))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(self.PROBE_MESSAGE, result.stderr)
+        self.assertIn(self.PROBE_HINT, result.stderr)
+        self.assertNotIn(self.MESSAGE, result.stderr)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.snapshot(self.home), before)
 
     def test_pwd_attributes_stop_every_mode(self):
         for args in (('--check', str(self.proj)), ('--clean', str(self.proj)), ('-b', str(self.proj))):

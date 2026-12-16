@@ -77,12 +77,26 @@ check_public_host_paths() {
   # [c] と [-] は、この式を公開の文書に引用しても自分に当たらないようにするため。意味は変わらない。
   # shellcheck disable=SC2088 # 検査する式なので ~ を展開しない
   local re='~/Projects/[[:alnum:]]|~/bin/[c]3c|~/obsidian[-]vault'
-  local fd pid f rc
+  local fd pid f rc dir rest unknown=0
   local -a files=() st=()
   # $(...) で受けると NUL が落ちるので、fd で読み、git の終了コードは wait で取る。
   exec {fd}< <(git ls-files -z -co --exclude-standard --deduplicate -- docs/superpowers/)
   pid=$!
   while IFS= read -r -d '' -u "$fd" f; do
+    # 親を上から 1 つずつ見る。[[ -L ]] は末尾しか見ないので、symlink の親を辿らないためと、
+    # 検索できない親の下を「消えた」と取り違えないため。
+    dir="" rest=$f
+    while [[ "$rest" == */* ]]; do
+      dir+=${rest%%/*}
+      rest=${rest#*/}
+      [[ ! -L "$dir" && -d "$dir" ]] || continue 2
+      if [[ ! -x "$dir" ]]; then
+        echo "ERROR: ファイルの種類を確かめられません（親を検索できません）: $f" >&2
+        unknown=1
+        continue 2
+      fi
+      dir+=/
+    done
     if [[ -f "$f" && ! -L "$f" ]]; then
       files+=("$f")
     fi
@@ -92,12 +106,17 @@ check_public_host_paths() {
     echo "ERROR: docs/superpowers/ のファイルを git ls-files で集められません" >&2
     return 1
   fi
+  ((unknown == 0)) || return 1
   ((${#files[@]})) || return 0
   # 当たった行は変数に取らない（行の中の NUL が落ちる）。
   grep -anHE -- "$re" "${files[@]}" |
     sed 's/^\([^:]*:[0-9][0-9]*\):/\1: /; s/^/ERROR: 公開の文書（docs\/superpowers\/）に保守者のホストのパスがあります: /' >&2
   st=("${PIPESTATUS[@]}")
   rc=${st[0]}
+  if ((st[1] != 0)); then
+    echo "ERROR: docs/superpowers/ の検査結果の整形に失敗しました" >&2
+    return 1
+  fi
   case "$rc" in
     0) return 1 ;;
     1) return 0 ;;

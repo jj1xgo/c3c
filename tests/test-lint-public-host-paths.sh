@@ -4,8 +4,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/home" "$tmp/fake"
+trap 'chmod -R u+rwX "$tmp"; rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/home" "$tmp/fake" "$tmp/fakesed"
 
 {
   printf '#!/bin/bash\nset -uo pipefail\n'
@@ -15,6 +15,8 @@ mkdir -p "$tmp/home" "$tmp/fake"
 
 printf '#!/bin/bash\nexit 2\n' > "$tmp/fake/grep"
 chmod +x "$tmp/fake/grep"
+printf '#!/bin/bash\nexit 2\n' > "$tmp/fakesed/sed"
+chmod +x "$tmp/fakesed/sed"
 
 # shellcheck disable=SC2088 # 検査する文字列として ~ を展開しないまま組み立てる
 p='~/Pro''jects/c3c'
@@ -95,6 +97,35 @@ new_repo
 printf '%s\n' "$p" > "$R/README.md"; ln -s ../../../README.md "$(plans)/link.md"
 add_all; run_harness
 check symlink_skip 'rc_is 0 && err_empty'
+
+new_repo
+printf 'ok\n' > "$(plans)/a.md"; add_all
+mkdir "$R/outside"; printf '%s\n' "$p" > "$R/outside/a.md"
+rm -r "$(plans)"; ln -s ../../outside "$(plans)"
+run_harness
+check parent_symlink_skip 'rc_is 0 && err_empty'
+
+new_repo
+mkdir "$(plans)/sub"; printf 'ok\n' > "$(plans)/sub/a.md"; add_all; rm -r "$(plans)/sub"
+printf 'x\n' > "$(plans)/sub"
+run_harness
+check parent_replaced_by_file 'rc_is 0 && err_empty'
+
+# root は権限の有無に関わらず読めるので、この形は作れない。
+if [[ "$(id -u)" -eq 0 ]]; then
+  echo "skip - parent_unsearchable（root）"
+else
+  new_repo
+  printf '%s\n' "$p" > "$(plans)/a.md"; add_all
+  chmod a-x "$(plans)"
+  run_harness
+  chmod u+x "$(plans)"
+  check parent_unsearchable 'rc_is 1 && err_has "種類を確かめられません"'
+fi
+
+new_repo
+printf 'ok\n' > "$(plans)/a.md"; add_all; run_harness "$tmp/fakesed"
+check sed_error 'rc_is 1 && err_has "整形に失敗"'
 
 new_repo
 printf 'ok\n' > "$(plans)/gone.md"; add_all; rm "$(plans)/gone.md"

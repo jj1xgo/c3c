@@ -387,6 +387,7 @@ fi
 # dirname と pwd -P の出力には番兵を付け、名前の末尾の改行を落とさない（落とすと改行の無い同名のディレクトリを
 # 基点にする。#315）。番兵の前が空（dirname の出力が空）なら止める。置き場の実体の名前に制御文字があれば止める
 # （改行を保った置き場は、同梱の empty.gitconfig の bind の検査とビルドのキャッシュの読み方で割れるため。#315）。
+# エラーはパスを %q で見せる（#322）。
 resolve_launcher_path() {
   local target="$1" link dir hops=0
   while [[ -L "$target" ]]; do
@@ -414,7 +415,7 @@ if ! launcher_path=$(resolve_launcher_path "$0") \
 fi
 RUN_DIR=${RUN_DIR%$'\n.'}
 if [[ "$RUN_DIR" =~ [[:cntrl:]] ]]; then
-  echo "ERROR: c3c の置き場 $RUN_DIR の実体の名前に制御文字が含まれます。c3c の checkout を制御文字の無い名前のディレクトリに置いてください。" >&2
+  printf 'ERROR: c3c の置き場 %q の実体の名前に制御文字が含まれます。c3c の checkout を制御文字の無い名前のディレクトリに置いてください。\n' "$RUN_DIR" >&2
   exit 1
 fi
 unset launcher_path launcher_dir

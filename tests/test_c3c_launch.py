@@ -575,6 +575,9 @@ class EntryResolutionTests(LaunchCase):
         self.assertIn('制御文字が含まれます', result.stderr)
         self.assertNotIn('RUN DIR:', result.stdout)
         self.assertEqual(self.calls, [])
+        real = os.path.realpath(self.root)
+        self.assertIn(f"c3c の置き場 $'{real}/runner\\n' の実体の名前", result.stderr)
+        self.assertNotIn(f'{real}/runner\n', result.stderr)
 
     def test_relative_symlink_in_directory_with_trailing_newline(self):
         # 相対リンクの親の名前の末尾の改行を落とさない（#315）。改行の無い lb は作らないので、落とすと解決できない。

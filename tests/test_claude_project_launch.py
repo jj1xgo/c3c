@@ -786,6 +786,26 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
         self.assertFalse(record.is_symlink())
         self.assertTrue(record.is_file())
 
+    def test_claude_record_leaf_file_symlink_is_replaced_not_followed(self):
+        # 記録の位置を、今の承認と一致しない中身を持つ外の通常のファイルへの symlink にする（#303）。
+        # 承認の確認が出て、リンク先へ書かずに、リンクを記録の通常のファイルで置き換える。
+        target = self.root / 'target'
+        target.write_text(json.dumps({'protocol_version': 1, 'hash': HASH_B}, separators=(',', ':')) + '\n')
+        target.chmod(0o644)
+        before = target.read_text()
+        record = self.claude_record()
+        record.parent.mkdir(parents=True)
+        record.symlink_to(target)
+        result = self.launch(tty=True, answer='y')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--- .claude/settings.json ---', result.stderr)
+        self.assertEqual(target.read_text(), before)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+        self.assertFalse(record.is_symlink())
+        self.assertTrue(record.is_file())
+        self.assertEqual(record.read_text(), '{"protocol_version":1,"hash":"%s"}\n' % HASH_A)
+        self.assertEqual(stat.S_IMODE(record.lstat().st_mode), 0o600)
+
     def test_clean_does_not_follow_claude_store_symlink(self):
         for part in ('mcp-approvals', 'claude-project'):
             with self.subTest(part=part):

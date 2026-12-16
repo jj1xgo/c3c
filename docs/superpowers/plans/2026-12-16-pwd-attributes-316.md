@@ -192,6 +192,7 @@ README の「バージョニング」節（946〜950 行目）の基準に照ら
 
 区分: 境界（SHARED_MOUNT・AGENTS_DIR・HOME_MOUNT のマウント元の解決と `.c3c` の照合の前提を変え、`docs/development-invariants.md` の不変条件に項を足すため。計画・PR 前・PR 後の 3 段で二重レビュー）
 推奨実装: Opus（判定順の 1〜5 には当たらず 6 の既定は Sonnet だが、マウント元の解決の前提というセキュリティ境界を含むので Opus を推す条件に当たる。Codex は c3c では専らレビュアー〈2026-11-06 jj1xgo の方針〉。手順は具体的なので Sonnet でも書ける見込みだが、境界の条件で外した）。実行方法は executing-plans（Task が 2 つで直列、1 セッションに収まる）。
+実装: Opus（jj1xgo 指定、2026-12-16。計画を書いたこのセッションの claude-opus-5-5 が executing-plans で続ける）
 
 ## 計画レビューの記録
 

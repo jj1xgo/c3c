@@ -161,7 +161,7 @@ git commit -m "fix: #315 実体の解決で名前の末尾の改行を落とさ�
 
 - [ ] **Step 2: PR 前の二重レビュー（区分が境界のため）**
 
-Claude 側は `claude-review` skill（`~/.agents/skills/claude-review/SKILL.md`）、Codex 側は `codex-review` skill（`~/.agents/skills/codex-review/SKILL.md`。`--provider openai -m gpt-6.2-sol`）で、基点 b6bf9e2 から Step 1 で控えた SHA までの差分を見てもらう。起動の順は Claude → Codex で続けて background で起動する。依頼文に Review Focus の 5 つを入れる。
+Claude 側は `claude-review` skill、Codex 側は `codex-review` skill（`--provider openai -m gpt-6.2-sol`）で、基点 b6bf9e2 から Step 1 で控えた SHA までの差分を見てもらう。起動の順は Claude → Codex で続けて background で起動する。依頼文に Review Focus の 5 つを入れる。
 
 - [ ] **Step 3: レビューの受け取りと直し**
 
@@ -171,7 +171,7 @@ Critical・Important を直し（Task 1 の Step 3〜5 と同じ確かめ）、`
 
 - [ ] **Step 4: 記録**
 
-PR 前レビューの初回の結果を `~/.agents/skills/review-data/SKILL.md` の手順で表に書き、台帳 `~/obsidian-vault/knowledge/モデル別の実績-本運用-2026-12.md` に所要（秒）・巡数・有効な指摘・見落としと、Claude と Codex の 5 時間枠と週枠の残量（%。Claude Code は `/usage`、Codex は `/status` と status line。取れなければ「未取得」、Codex の 5 時間枠が出ていなければ「5h 枠なし（表示なし）」）を事実だけ書く（グローバル指示「モデルと実装者の使い分け」）。
+PR 前レビューの初回の結果を review-data skill の手順で表に書き、vault の台帳（本運用の 2026-12 の分）に所要（秒）・巡数・有効な指摘・見落としと、Claude と Codex の 5 時間枠と週枠の残量（%。Claude Code は `/usage`、Codex は `/status` と status line。取れなければ「未取得」、Codex の 5 時間枠が出ていなければ「5h 枠なし（表示なし）」）を事実だけ書く（グローバル指示「モデルと実装者の使い分け」）。
 
 - [ ] **Step 5: push と PR**
 

@@ -46,10 +46,13 @@ record = {'args': args, 'stdin': stdin,
                                                   'CLAUDE_PROJECT_APPROVAL_FILE', 'CC_CLAUDE_PERMISSION_MODE', 'C3C_IMAGE_REF',
                                                   'C3C_LAUNCH_IDENTITY_FILE')}}
 # #301: 呼ばれた時点で無視している信号（/proc/self/status の SigIgn）。承認の記録を書く間の無視が漏れていないかを見る。
+# #321: SigBlk（ブロックしている信号）も残す。
 with open('/proc/self/status') as handle:
     for line in handle:
         if line.startswith('SigIgn:'):
             record['sigign'] = int(line.split(':', 1)[1].strip(), 16)
+        if line.startswith('SigBlk:'):
+            record['sigblk'] = int(line.split(':', 1)[1].strip(), 16)
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
 is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
@@ -197,7 +200,8 @@ def unblock_signals():
     """launcher を起こす子で、信号のブロックを外す（#305）。ブロックは fork と exec を通して受け継がれ、bash も
     起動時に外さない（SIGCHLD だけは外す）。そのため、試験のプロセスが HUP・INT・TERM をブロックしていると、
     グループに送った信号が launcher に届かず、正しい実装でも信号の試験が落ちる。端末から普通に起動したときと
-    同じく、何もブロックしない状態にする。fork した子は保留中の信号を受け継がない。"""
+    同じく、何もブロックしない状態にする。fork した子は保留中の信号を受け継がない。
+    tty の側では `setsid()` と `TIOCSCTTY` の後に呼ぶ（外してから `setsid()` までに、親のプロセスグループへの信号を受けないため。#321）。"""
     signal.pthread_sigmask(signal.SIG_SETMASK, [])
 
 
@@ -264,9 +268,9 @@ class LaunchCase(unittest.TestCase):
             master, slave = pty.openpty()
 
             def preexec():
-                unblock_signals()
                 os.setsid()
                 fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+                unblock_signals()
 
             proc = subprocess.Popen(command, cwd=cwd or self.root, env=env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -478,6 +482,21 @@ class LaunchIdentityPreflightTests(LaunchCase):
                 doc = self.main_identity(result)
                 self.assertEqual(doc['project_config_sha256'], expected[1])
                 self.assertNotIn('起動の途中で変わりました', result.stderr)
+
+
+class UnblockSignalsTests(LaunchCase):
+    """#321: HUP・INT・TERM をブロックした親から起こしても、launcher の子は何もブロックしていない。"""
+
+    def test_child_blocks_no_signals(self):
+        old = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+        self.addCleanup(signal.pthread_sigmask, signal.SIG_SETMASK, old)
+        for tty in (False, True):
+            with self.subTest(tty=tty):
+                result = self.run_launcher(str(self.proj), tty=tty)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(self.main_runs()), 1, result.stdout + result.stderr)
+                self.assertEqual([c.get('sigblk') for c in self.calls], [0] * len(self.calls),
+                                 [c['args'] for c in self.calls])
 
 
 if __name__ == '__main__':

@@ -104,7 +104,7 @@ c3c は v21 で、同じ外側の境界の中で Claude Code か Codex CLI の�
 見えかたの例:
 
 ```
-$ c3c codex ~/Projects/foo
+$ c3c codex ~/work/foo
 ERROR: c3c v22 で CLI の選択（claude / codex のサブコマンド、--agent、--read-only）を外しました。
   コンテナの中で Codex を対話で起動する機能はありません。Codex の対話はホストで起動してください。
   Claude のセッションから codex exec で呼ぶ使い方は残っています（README「Codex CLI をセカンドオピニオンとして使う」）。

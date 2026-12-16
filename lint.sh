@@ -1,5 +1,5 @@
 #!/bin/bash
-# 集約 lint target: bash -n + shellcheck + podman compose config + Python の構文 + Python の静的な検査（ruff の F 系）+ Markdown のアンカーをまとめて実行する。
+# 集約 lint target: bash -n + shellcheck + podman compose config + Python の構文 + Python の静的な検査（ruff の F 系）+ Markdown のアンカー + 公開の文書のホストのパスをまとめて実行する。
 # 対象の bash スクリプトは git ls-files（追跡済み + 未追跡。gitignore 対象は除く）+
 # shebang 判定で動的に決定する
 # （ハードコードのファイルリストを持たない — 追加/削除時のリスト同期漏れを構造的に防ぐ）。
@@ -67,6 +67,64 @@ collect_py_files() {
   shopt -s nullglob dotglob
   py_files=(./*.py tests/*.py)
   shopt -u nullglob dotglob
+}
+
+# 公開の計画と設計（docs/superpowers/）の追跡済み・未追跡の通常のファイルに、保守者のホストの置き場の
+# パスが無いか確かめる（#324）。試験（tests/test-lint-public-host-paths.sh）が `sed` で
+# `^check_public_host_paths()` から行頭の `}` までを抜き出すので、開始と終了の行の形を変えず、
+# 中に行頭の `}` を置かない。
+check_public_host_paths() {
+  # [c] と [-] は、この式を公開の文書に引用しても自分に当たらないようにするため。意味は変わらない。
+  # shellcheck disable=SC2088 # 検査する式なので ~ を展開しない
+  local re='~/Projects/[[:alnum:]]|~/bin/[c]3c|~/obsidian[-]vault'
+  local fd pid f rc dir rest unknown=0
+  local -a files=() st=()
+  # $(...) で受けると NUL が落ちるので、fd で読み、git の終了コードは wait で取る。
+  exec {fd}< <(git ls-files -z -co --exclude-standard --deduplicate -- docs/superpowers/)
+  pid=$!
+  while IFS= read -r -d '' -u "$fd" f; do
+    # 親を上から 1 つずつ見る。[[ -L ]] は末尾しか見ないので、symlink の親を辿らないためと、
+    # 検索できない親の下を「消えた」と取り違えないため。
+    dir="" rest=$f
+    while [[ "$rest" == */* ]]; do
+      dir+=${rest%%/*}
+      rest=${rest#*/}
+      [[ ! -L "$dir" && -d "$dir" ]] || continue 2
+      if [[ ! -x "$dir" ]]; then
+        echo "ERROR: ファイルの種類を確かめられません（親を検索できません）: $f" >&2
+        unknown=1
+        continue 2
+      fi
+      dir+=/
+    done
+    if [[ -f "$f" && ! -L "$f" ]]; then
+      files+=("$f")
+    fi
+  done
+  exec {fd}<&-
+  if ! wait "$pid"; then
+    echo "ERROR: docs/superpowers/ のファイルを git ls-files で集められません" >&2
+    return 1
+  fi
+  ((unknown == 0)) || return 1
+  ((${#files[@]})) || return 0
+  # 当たった行は変数に取らない（行の中の NUL が落ちる）。
+  grep -anHE -- "$re" "${files[@]}" |
+    sed 's/^\([^:]*:[0-9][0-9]*\):/\1: /; s/^/ERROR: 公開の文書（docs\/superpowers\/）に保守者のホストのパスがあります: /' >&2
+  st=("${PIPESTATUS[@]}")
+  rc=${st[0]}
+  if ((st[1] != 0)); then
+    echo "ERROR: docs/superpowers/ の検査結果の整形に失敗しました" >&2
+    return 1
+  fi
+  case "$rc" in
+    0) return 1 ;;
+    1) return 0 ;;
+    *)
+      echo "ERROR: docs/superpowers/ のファイルを読めません" >&2
+      return 1
+      ;;
+  esac
 }
 
 status=0
@@ -409,6 +467,7 @@ run_ruff_check "$ci_ruff_version" "${py_files[@]}" || status=1
 
 # Markdown のリンクのアンカー（#見出し）が、リンク先の見出しに当たるか確かめる（tests/md-anchors.py）。
 python3 -I tests/md-anchors.py --git || status=1
+check_public_host_paths || status=1
 
 if [ "$status" -eq 0 ]; then
   echo "lint OK"

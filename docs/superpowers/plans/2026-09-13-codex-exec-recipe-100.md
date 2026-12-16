@@ -174,7 +174,7 @@
 - この repo 自身の `.claude-container.d/codex-version.txt`（`latest`）。`.mcp.json` が無いので実害は無い。
 - tag と Release。文書のみの変更なので、付けるかどうかは持ち主の判断。
 - `allowed-domains.txt` への `auth.openai.com` 追加の要否。知見ノートに記述があるが今回は未検証。
-- #98（plugin の cache-miss）と #99（`@~/obsidian-vault` の解決）。別機構なので別計画。
+- #98（plugin の cache-miss）と #99（`@~/vault` の解決）。別機構なので別計画。
 
 ## コミットと PR
 

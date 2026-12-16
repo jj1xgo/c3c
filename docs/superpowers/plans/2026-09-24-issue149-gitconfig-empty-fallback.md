@@ -10,7 +10,7 @@
 
 **Spec:** Issue #149（対応案 1）。設計は本計画の Global Constraints を正とする。
 
-**作業場所:** worktree `~/Projects/worktrees/c3c-issue149`、ブランチ `fix/issue149-gitconfig-fallback`（origin/main b83f7f8 起点）。本計画の commit もこのブランチに置く。
+**作業場所:** worktree `<worktrees>/c3c-issue149`、ブランチ `fix/issue149-gitconfig-fallback`（origin/main b83f7f8 起点）。本計画の commit もこのブランチに置く。
 
 ## 背景（実測済みの事実）
 

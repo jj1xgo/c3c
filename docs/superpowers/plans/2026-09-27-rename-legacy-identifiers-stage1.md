@@ -1232,5 +1232,5 @@ Expected: `io.c3c.asset-hash`・`io.c3c.base-image`・`io.c3c.ipv6-support`・`i
 - 同 × 旧キー `CLAUDE_CONTAINER_NO_FIREWALL=1`: 改名を勧める `WARNING` が出て、コンテナ内の `curl -sI https://example.com` が `HTTP/2 200`。
 - 秘密: コンテナ内で `~/.config/c3c/secrets` と `~/.config/claude-container/secrets` に同じファイル名が見えた。
 - `-b` 後の新イメージ × 旧 launcher（v15.0.0 の worktree）× 旧キー: 旧 state を空から作り直して project 設定ゲートの確認が出た（spec どおり）。ドリフトの `WARNING`。新イメージの entrypoint が「エグレスファイアウォールは無効です（C3C_NO_FIREWALL=1）」と表示し、コンテナ内の curl が `HTTP/2 200`。
-- 片付け: `.c3c/env` の一時行を削除、作り直された旧 state を削除、worktree を削除。新 launcher の `c3c --check ~/Projects/findsummits` が PASS 1・WARN 0・FAIL 0（ドリフトと旧 state の警告なし、台帳は `~/.local/state/c3c/projects`）。
+- 片付け: `.c3c/env` の一時行を削除、作り直された旧 state を削除、worktree を削除。新 launcher の `c3c --check "$findsummits"`（findsummits の checkout のパス） が PASS 1・WARN 0・FAIL 0（ドリフトと旧 state の警告なし、台帳は `~/.local/state/c3c/projects`）。
 - not run: `C3C_IPV6=1` の実機確認（findsummits は IPv6 を使っていない。IPv6 は launcher テストと entrypoint テストで確認）。

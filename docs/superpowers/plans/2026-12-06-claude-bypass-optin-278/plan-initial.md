@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-06-claude-bypass-optin-design.md`（commit 0848185、jj1xgo が承認）
 
-**作業場所:** worktree `<worktree>`（ブランチ `claude-bypass-optin`）。`~/Projects/c3c` の checkout は切り替えない（ほかのプロジェクトの起動に使うため）。実機の確かめも、この worktree の `./c3c` を直接呼ぶ。
+**作業場所:** worktree `<worktree>`（ブランチ `claude-bypass-optin`）。`<checkout>` は切り替えない（ほかのプロジェクトの起動に使うため）。実機の確かめも、この worktree の `./c3c` を直接呼ぶ。
 
 **REQUIRED SUB-SKILL:** Use superpowers:test-driven-development（コードを変える計画なので、Task 1 の前に読み込む）
 
@@ -126,7 +126,7 @@
 
 この worktree の `./c3c` で、テスト用の小さなプロジェクト（例: scratchpad に `git init` した空のフォルダ。Task の中で場所を決める）を使う。画面の表示を見る手順は jj1xgo に頼み、結果を記録する。確かめられなかったものは `not run` と理由を書く。
 
-- [ ] **Step 1: 旧イメージ**: テスト用のプロジェクトに、変更前の c3c（`main` の checkout の `~/Projects/c3c/c3c -b claude <dir>`）でイメージを作ってすぐ終了する。イメージ名はプロジェクトのパスで決まるので、worktree の c3c からも同じイメージを使う。そのうえで、worktree の `./c3c claude --bypass <dir>` が ERROR で止まる。`./c3c --check <dir>` と `--bypass` 無しの起動がドリフトの WARNING を出す。
+- [ ] **Step 1: 旧イメージ**: テスト用のプロジェクトに、変更前の c3c（`main` の checkout の `"$checkout/c3c" -b claude <dir>`。`checkout` は main の c3c の checkout のパス）でイメージを作ってすぐ終了する。イメージ名はプロジェクトのパスで決まるので、worktree の c3c からも同じイメージを使う。そのうえで、worktree の `./c3c claude --bypass <dir>` が ERROR で止まる。`./c3c --check <dir>` と `--bypass` 無しの起動がドリフトの WARNING を出す。
 - [ ] **Step 2: 再ビルド**: `./c3c -b claude --bypass <dir>` で起動する。別の端末で `podman top <container> pid,args` を取り、`claude --permission-mode bypassPermissions` が出ること。画面の下の permission mode の表示が bypass であること（jj1xgo が見る）。
 - [ ] **Step 3: 既定**: `./c3c claude <dir>` で `claude --permission-mode auto` と auto の表示。
 - [ ] **Step 4: 注入**: `<dir>/.c3c/env` に `CC_CLAUDE_PERMISSION_MODE=bypass` を書き、シェルでも export して `--bypass` 無しで起動し、argv が auto のまま。書いた行は後で消す。

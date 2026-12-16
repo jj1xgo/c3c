@@ -18,7 +18,7 @@
 
 **REQUIRED SUB-SKILL:** Use superpowers:test-driven-development（コードを変える計画。Task 1 の前に 1 回読み込む）
 
-- 作業場所: worktree `.claude/worktrees/ledger-newline-308`（c3c の checkout からの相対。ブランチ `worktree-ledger-newline-308`、基点 3f2a434）。`~/Projects/c3c` の checkout を切り替えない（`~/bin/c3c` がそこを指す）。
+- 作業場所: worktree `.claude/worktrees/ledger-newline-308`（c3c の checkout からの相対。ブランチ `worktree-ledger-newline-308`、基点 3f2a434）。`<checkout>` を切り替えない（`<launcher>` がそこを指す）。
 - `c3c` を変える前に `docs/development-invariants.md` の 28 行目（state directory。通常起動は台帳の記録で新しい state を作る）と 30 行目（起動台帳と `clean_project()` の書き換え）を読む。
 - WARNING の文（逐語。どちらも標準エラー出力へ。パスそのものは出さない〈改行で表示が割れるため〉）:
   - `--clean`: `WARNING: 対象のパスに改行が含まれるため、起動台帳（1 行に 1 つのパス）には触れずに飛ばします: $CC_LEDGER_FILE`

@@ -21,6 +21,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import termios
@@ -60,6 +61,11 @@ record = {'args': args, 'stdin': stdin,
                                                   'name', 'SHELLOPTS', 'TZ', 'HISTSIZE', 'HISTFILESIZE', 'IGNOREEOF',
                                                   'C3C_TEST_PARENT_EXPORT')},
           'env_keys': sorted(os.environ)}
+# #321: 呼ばれた時点でブロックしている信号（/proc/self/status の SigBlk）。
+with open('/proc/self/status') as handle:
+    for line in handle:
+        if line.startswith('SigBlk:'):
+            record['sigblk'] = int(line.split(':', 1)[1].strip(), 16)
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
 is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
@@ -383,9 +389,9 @@ class LaunchCase(unittest.TestCase):
             master, slave = pty.openpty()
 
             def preexec():
-                unblock_signals()
                 os.setsid()
                 fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+                unblock_signals()
 
             proc = subprocess.Popen(command, cwd=cwd or self.root, env=env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -447,6 +453,19 @@ class LaunchCase(unittest.TestCase):
         (run,) = self.main_runs()
         self.assertEqual(run['env']['CONTEXT'], str(context or self.proj))
         return run
+
+
+class UnblockSignalsTests(LaunchCase):
+    """#321: HUP・INT・TERM をブロックした親から起こしても、launcher の子は何もブロックしていない。"""
+
+    def test_child_blocks_no_signals(self):
+        old = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+        self.addCleanup(signal.pthread_sigmask, signal.SIG_SETMASK, old)
+        for tty in (False, True):
+            with self.subTest(tty=tty):
+                self.assert_single_run(self.run_c3c(str(self.proj), tty=tty))
+                self.assertEqual([c.get('sigblk') for c in self.calls], [0] * len(self.calls),
+                                 [c['args'] for c in self.calls])
 
 
 class EntryResolutionTests(LaunchCase):

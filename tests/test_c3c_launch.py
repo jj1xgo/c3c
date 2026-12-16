@@ -1910,6 +1910,110 @@ class MainRunNameTests(LaunchCase):
                 self.assertEqual(self.state.get('containers', {}), state.get('containers', {}))
 
 
+class InheritedPwdAttributeTests(LaunchCase):
+    """起動の前（BASH_ENV など）に PWD に付いた属性で止める（#316）。
+
+    -l・-u・-c は cd の後の $PWD の綴りを変え、-n は cd が参照先の変数を書き換え、-i・-r は cd を失敗させる。
+    c3c は引数の検査の後、最初の cd より前に、export（x）と trace（t）以外の属性があれば止める。
+    --help と引数の誤りは引数の解析の中で終わり、属性の影響を受けないので今のまま。
+    """
+
+    MESSAGE = 'ERROR: 起動の前（BASH_ENV など）に、変数 PWD に属性が付いています'
+    HINT = '属性を付けている設定（BASH_ENV のファイルなど）から PWD の declare・readonly を外してから起動してください。'
+    PROBE_MESSAGE = 'ERROR: 起動の前（BASH_ENV など）に変数 PWD が消され、cd が PWD を書けるかを確かめられませんでした'
+    PROBE_HINT = '起動の前の設定（BASH_ENV のファイルなど）から、PWD・OLDPWD に付けた unset・declare・readonly を外してから起動してください。'
+
+    def bash_env(self, text):
+        path = self.root / 'pwd-attr.sh'
+        path.write_text(text + '\n')
+        return {'BASH_ENV': str(path)}
+
+    def assert_stopped(self, result, before):
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(self.MESSAGE, result.stderr)
+        self.assertIn(self.HINT, result.stderr)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.snapshot(self.home), before)
+
+    def test_pwd_attributes_stop_before_podman(self):
+        for text in ('declare -l PWD', 'declare -u PWD', 'declare -c PWD', 'declare -i PWD',
+                     'declare -n PWD=HOME', 'declare -n PWD=NOPE', 'declare -a PWD', 'declare -A PWD',
+                     'readonly PWD', 'declare -la PWD', 'readonly BASH_REMATCH\ndeclare -l PWD',
+                     # PWD が無く属性だけがある形と、参照先の無い nameref（cd が PWD を書けず、PWD が無いまま進む）。
+                     'unset PWD\ndeclare -l PWD', 'unset PWD\nreadonly PWD', 'unset PWD\ndeclare -n PWD'):
+            with self.subTest(text=text):
+                before = self.snapshot(self.home)
+                self.assert_stopped(self.run_c3c(self.proj, env_extra=self.bash_env(text)), before)
+        # 属性の欄をそのまま出す（-l の例。bash は PWD を export するので x も付く）。
+        self.assertIn('（declare -xl）', self.run_c3c(self.proj, env_extra=self.bash_env('declare -l PWD')).stderr)
+
+    def test_pwd_nameref_to_array_element_stops_without_evaluating_subscript(self):
+        # 配列の要素を指す nameref は、属性を読む前に nameref と見て止める（PR 後レビュー Sol I1・Astra I1。属性を先に
+        # 読むと添字が評価され、bad array subscript や division by 0 で所定の文の前に終わり、添字の副作用も起きた）。
+        for text in ('declare -n PWD="dirs[-1]"', 'declare -a items=(foo)\ndeclare -n PWD="items[1/0]"'):
+            with self.subTest(text=text):
+                before = self.snapshot(self.home)
+                result = self.run_c3c(self.proj, env_extra=self.bash_env(text))
+                self.assert_stopped(result, before)
+                self.assertIn('（declare -n）', result.stderr)
+        # 添字の副作用（idx++）が判定で起きない。終わるときの idx を EXIT の trap で出す。
+        before = self.snapshot(self.home)
+        env = self.bash_env('idx=0\ndirs=(a b c)\ndeclare -n PWD="dirs[idx++]"\ntrap \'echo "idx=$idx" >&2\' EXIT')
+        result = self.run_c3c(self.proj, env_extra=env)
+        self.assert_stopped(result, before)
+        self.assertIn('idx=0', result.stderr.splitlines())
+
+    def test_pwd_probe_failure_is_not_reported_as_nameref(self):
+        # PWD が無く、確かめの cd / が別の理由で失敗したとき（readonly OLDPWD）は止めるが、nameref とは言わない
+        # （PR 後レビュー Sol M1）。
+        before = self.snapshot(self.home)
+        result = self.run_c3c(self.proj, env_extra=self.bash_env('unset PWD\nreadonly OLDPWD'))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(self.PROBE_MESSAGE, result.stderr)
+        self.assertIn(self.PROBE_HINT, result.stderr)
+        self.assertNotIn(self.MESSAGE, result.stderr)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.snapshot(self.home), before)
+
+    def test_pwd_attributes_stop_every_mode(self):
+        for args in (('--check', str(self.proj)), ('--clean', str(self.proj)), ('-b', str(self.proj))):
+            with self.subTest(args=args):
+                before = self.snapshot(self.home)
+                self.assert_stopped(self.run_c3c(*args, env_extra=self.bash_env('declare -l PWD')), before)
+
+    def test_pwd_attributes_leave_help_and_usage_errors(self):
+        help_result = self.run_c3c('--help', env_extra=self.bash_env('declare -l PWD'))
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertEqual(help_result.stdout.splitlines()[0], '使い方: c3c [オプション] [<ディレクトリ>]')
+        self.assertNotIn(self.MESSAGE, help_result.stderr)
+        # 引数の解析の誤りと、解析の後の併用・個数の検査（判定はこれらの後に置く）は、終了コード 2 のまま。
+        for args in (('--bogus',), (str(self.proj), str(self.proj)), ('--bypass', '--clean'), ('--clean', '--check')):
+            with self.subTest(args=args):
+                bad = self.run_c3c(*args, env_extra=self.bash_env('declare -l PWD'))
+                self.assertEqual(bad.returncode, 2, bad.stderr)
+                self.assertNotIn(self.MESSAGE, bad.stderr)
+
+    def test_pwd_attributes_stop_when_trace_goes_to_stdout(self):
+        # BASH_ENV が xtrace を標準出力に向けても（コマンド置換に混ざる形）、属性を見落とさない（PR 前レビュー Sol I1）。
+        before = self.snapshot(self.home)
+        env = self.bash_env('declare -l PWD\nBASH_XTRACEFD=1\nPS4="x "\nset -x')
+        self.assert_stopped(self.run_c3c(self.proj, env_extra=env), before)
+
+    def test_pwd_attributes_stop_without_free_file_descriptors(self):
+        # ファイル記述子が足りずコマンド置換が失敗しても、属性を見落とさない（PR 前レビュー Astra I1）。上限 5 は、
+        # パイプ（2 つ）は作れず、>&2 の複製（1 つ）はできる数（4 では文を出す echo も失敗する）。
+        before = self.snapshot(self.home)
+        env = self.bash_env('declare -l PWD\nulimit -Sn 5')
+        self.assert_stopped(self.run_c3c(self.proj, env_extra=env), before)
+
+    def test_pwd_without_value_attributes_launch(self):
+        for text in ('declare -x PWD', 'declare -t PWD', 'declare -t +x PWD', 'declare +x PWD', 'unset PWD'):
+            with self.subTest(text=text):
+                result = self.run_c3c(self.proj, env_extra=self.bash_env(text))
+                self.assert_single_run(result)
+                self.assertNotIn(self.MESSAGE, result.stderr)
+
+
 class LaunchFilesMixin:
     def identity_dir(self, path=None):
         return self.state_dir / 'launch-identity' / self.project_name(path)

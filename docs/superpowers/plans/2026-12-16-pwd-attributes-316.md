@@ -19,13 +19,18 @@
 - 判定の置き場所（jj1xgo が 2026-12-16 に AskUserQuestion で「引数の解析の後」を選んだ）: 設計は「`--help` を含む全モードで止める。置き場の解決の `cd` がすべてのモードの前に走るため」としたが、引数の解析（`parse_cli_args`。`--help` の `exit 0` と引数の誤りの `exit 2` を含む）は最初の `cd` より前に終わる（Claude I1 で分かった。計画者が 293・372 行目で確かめた）。冒頭に置くと、影響を受けていない `--help` を止め、引数の誤りの終了コードを 2 から 1 に変えるので、引数の検査の後に置く。
 - 切り出しの形（計画者の判断。Sol C1）: `[[ … =~ … ]]` は `BASH_REMATCH` に書くので、`BASH_ENV` が `readonly BASH_REMATCH` にすると判定が壊れる。変数とパラメータ展開で切り出す。属性の欄が読めない出力は止める側に倒れる（Claude M4）。
 
+## PR 前のレビューの後に改めた点（2026-12-16）
+
+- 属性の読み方（計画者の判断。PR 前のレビューの Sol I1・Astra I1）: 下の Global Constraints の判定（`$(declare -p PWD)` から属性の欄を切り出す逐語の形）は、コマンド置換で読むので、`BASH_ENV` が xtrace を標準出力に向けると（`BASH_XTRACEFD=1`、`set -x`）出力にトレースが混ざって欄が `xx` になり、ファイル記述子が足りないと置換が失敗して「属性なし」の枝に入り、どちらも `declare -l PWD` を見落とした（再現した）。「出力が `declare -` で始まらないときは止まる」という説明も、空の出力や `x` だけの語では成り立たなかった。実装（2577dec）はコマンド置換を使わず、`${PWD@a}` で読む。nameref は先に `[[ -R PWD ]]` で見て `n` とし、`PWD` が無く属性も読めないときは subshell の `cd /` で参照先の無い nameref かを見分ける。`${PWD@a}` は `PWD` が無いと `set -u` で止まるので、その 1 行だけ `set +u` にする。止める属性・許す属性（`x`・`t`）・`PWD` が無いときに進むこと・エラーの文は変えない。設計の追記と `docs/development-invariants.md` の #316 の項が今の形の正本で、下の Global Constraints の判定の段落は計画の承認時の記録として残す（→ 改めた）。
+- 試験の追加: `test_pwd_attributes_stop_when_trace_goes_to_stdout`（Expected: `declare -l PWD`・`BASH_XTRACEFD=1`・`PS4="x "`・`set -x` の `BASH_ENV` で、rc 1、2 行の文、podman を呼ばず HOME を書かない）、`test_pwd_attributes_stop_without_free_file_descriptors`（Expected: `declare -l PWD` と `ulimit -Sn 5` で同じ。上限 4 では文を出す `echo` も失敗する）。止まる形に `unset PWD` の後の `declare -l PWD`・`readonly PWD`・`declare -n PWD` を足した。R4 の試験は usage の 1 行目と、引数の検査（位置引数 2 つ、`--bypass --clean`、`--clean --check`）の終了コード 2 も見る。
+
 ## Global Constraints
 
 **REQUIRED SUB-SKILL:** Use superpowers:test-driven-development（コードを変える計画。Task 1 の前に 1 回読み込む）
 
 - 作業場所: worktree `.claude/worktrees/pwd-attrs-316`（c3c の checkout からの相対。ブランチ `worktree-pwd-attrs-316`、基点 5506ec7）。普段の checkout を切り替えない。実装者は、この計画の承認の範囲でこのブランチに commit してよい。push は jj1xgo に確かめてから。
 - `c3c` を変える前に `docs/development-invariants.md` の 17〜20 行目（#291・#299・#292 の受け継いだ状態を断つ項）、30 行目（起動可否を判定するガードは `guard_*` 関数）、31 行目（ディレクトリ解決で `$PWD` を使わない、#308）、38 行目（`c3c` 入口と終了コード）を読む。
-- 判定（逐語）。置き場所は、`c3c` の #118 の併用の検査（`echo "ERROR: --clean-missing は --check と併用してください。…" >&2` と `exit 2` の `fi`）の直後、`# 自身の実体の親ディレクトリ（アセットの基点）。` のコメントより前:
+- 判定（逐語。→ 改めた: 上の「PR 前のレビューの後に改めた点」）。置き場所は、`c3c` の #118 の併用の検査（`echo "ERROR: --clean-missing は --check と併用してください。…" >&2` と `exit 2` の `fi`）の直後、`# 自身の実体の親ディレクトリ（アセットの基点）。` のコメントより前:
 
   ```bash
   pwd_attrs=$(declare -p PWD 2>/dev/null) || pwd_attrs='declare -- PWD'
@@ -53,6 +58,7 @@
 - R3 属性の組み合わせ（`declare -la PWD`）、nameref の先が無い変数（`declare -n PWD=NOPE`）、`readonly BASH_REMATCH` と `declare -l PWD` の組も止まる → `test_pwd_attributes_stop_before_podman`。
 - R4 `--help` は属性があっても終了コード 0 で usage を出し、未知のオプションは終了コード 2 のまま → `test_pwd_attributes_leave_help_and_usage_errors`。
 - R5 止まるまでに podman を呼ばず、HOME の下（台帳・記録）を書かない。全モードで → 2 つの止まる試験で `self.calls` と `snapshot(self.home)` を見る。
+- R6（PR 前のレビューで足した）xtrace を標準出力に向けた `BASH_ENV` と、ファイル記述子の不足でも見落とさない → `test_pwd_attributes_stop_when_trace_goes_to_stdout`・`test_pwd_attributes_stop_without_free_file_descriptors`。
 
 ---
 

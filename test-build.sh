@@ -1487,7 +1487,7 @@ SHIM
 # 末尾の改行を落とす。c3c を呼ぶ直前に毎回 podman-args を消す（shim は追記するため）。
 # shellcheck disable=SC2016
 run_ledger_newline_launcher_tests() {
-  local root bin home proj out rc before_ctx ledger d n1 na nc nl n4 n5 nm nb fn got
+  local root bin home proj out rc before_ctx ledger d n1 na nc nl n4 n5 fn got
   local rmi_awk='p=="rmi" && $0==img {f=1} {p=$0} END {exit !f}'
   launcher_sandbox_init
   ledger="$home/.local/state/c3c/projects"
@@ -1636,23 +1636,18 @@ echo "armed=$armed"' _ "$ledger" "$d" "$root/no-build-context" "$root/one" "$roo
     bash -c '[ "$1" = armed=2 ] && cmp -s "$2" "$3"' _ "$got" "$ledger" "$root/ledger-t7"
   { echo "got=$got"; diff "$root/ledger-t7" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
 
-  # T8: 起動の前（BASH_ENV）に PWD へ変数の属性（declare -l）が付いていても、cd の後の論理パスを
-  # pwd -L で取り、大文字を含むパスを別の綴りにしない（#308 の PR 前レビュー Sol I1）。
+  # T8: 起動の前（BASH_ENV）に PWD に属性が付いていたら、最初の cd より前に止まる（#316。#308 の T8 は
+  # 起動できることを見ていた）。
   mkdir -p "$root/Mixed"
   printf 'declare -l PWD\n' > "$root/lower-pwd.sh"
-  proj="$root/Mixed"; run_launcher
-  nm=$(sed -n 's/^PROJECT: //p' <<<"$out")
-  printf '%s\n' "$out" >> "$LOG_FILE"
-  launcher_sandbox_reset_records
   out=$(env -i HOME="$home" PATH="$bin:$PATH" BASH_ENV="$root/lower-pwd.sh" "${SCRIPT_DIR}/c3c" "$root/Mixed" 2>&1) && rc=0 || rc=$?
-  nb=$(sed -n 's/^PROJECT: //p' <<<"$out")
-  check "BASH_ENV で PWD に小文字の属性が付いていても通常起動の識別は変わらない（#308）" \
-    bash -c '[ "$1" -eq 0 ] && [ -n "$2" ] && [ "$2" = "$3" ]' _ "$rc" "$nb" "$nm"
-  { printf '%s\n' "$out"; echo "rc=$rc nm=$nm nb=$nb"; } >> "$LOG_FILE"
-  out=$(env -i HOME="$home" PATH="$bin:$PATH" BASH_ENV="$root/lower-pwd.sh" "${SCRIPT_DIR}/c3c" --check "$root/Mixed" 2>&1) || true
-  check "BASH_ENV で PWD に小文字の属性が付いていても check は同じディレクトリを診断する（#308）" \
-    bash -c '[[ "$1" == *"[INFO] 設定ディレクトリ: なし"* && "$1" != *"[FAIL] ディレクトリを開けません"* ]]' _ "$out"
-  printf '%s\n' "$out" >> "$LOG_FILE"
+  check "BASH_ENV で PWD に小文字の属性が付いていると通常起動は最初の cd より前に止まる（#316）" \
+    bash -c '[ "$1" -eq 1 ] && [[ "$2" == *"ERROR: 起動の前（BASH_ENV など）に、変数 PWD に属性が付いています"* ]] && ! grep -q "^PROJECT: " <<<"$2"' _ "$rc" "$out"
+  { printf '%s\n' "$out"; echo "rc=$rc"; } >> "$LOG_FILE"
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" BASH_ENV="$root/lower-pwd.sh" "${SCRIPT_DIR}/c3c" --check "$root/Mixed" 2>&1) && rc=0 || rc=$?
+  check "BASH_ENV で PWD に小文字の属性が付いていると check も最初の cd より前に止まる（#316）" \
+    bash -c '[ "$1" -eq 1 ] && [[ "$2" == *"ERROR: 起動の前（BASH_ENV など）に、変数 PWD に属性が付いています"* && "$2" != *"[INFO] 設定ディレクトリ"* ]]' _ "$rc" "$out"
+  { printf '%s\n' "$out"; echo "rc=$rc"; } >> "$LOG_FILE"
   launcher_sandbox_cleanup
 }
 # 実体の解決で名前の末尾の改行を落とさない（#315）。$(cd … && pwd -P) は末尾の改行を落とし、名前の末尾が改行の

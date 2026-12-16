@@ -1910,6 +1910,64 @@ class MainRunNameTests(LaunchCase):
                 self.assertEqual(self.state.get('containers', {}), state.get('containers', {}))
 
 
+class InheritedPwdAttributeTests(LaunchCase):
+    """起動の前（BASH_ENV など）に PWD に付いた属性で止める（#316）。
+
+    -l・-u・-c は cd の後の $PWD の綴りを変え、-n は cd が参照先の変数を書き換え、-i・-r は cd を失敗させる。
+    c3c は引数の検査の後、最初の cd より前に、export（x）と trace（t）以外の属性があれば止める。
+    --help と引数の誤りは引数の解析の中で終わり、属性の影響を受けないので今のまま。
+    """
+
+    MESSAGE = 'ERROR: 起動の前（BASH_ENV など）に、変数 PWD に属性が付いています'
+    HINT = '属性を付けている設定（BASH_ENV のファイルなど）から PWD の declare・readonly を外してから起動してください。'
+
+    def bash_env(self, text):
+        path = self.root / 'pwd-attr.sh'
+        path.write_text(text + '\n')
+        return {'BASH_ENV': str(path)}
+
+    def assert_stopped(self, result, before):
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(self.MESSAGE, result.stderr)
+        self.assertIn(self.HINT, result.stderr)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.snapshot(self.home), before)
+
+    def test_pwd_attributes_stop_before_podman(self):
+        for text in ('declare -l PWD', 'declare -u PWD', 'declare -c PWD', 'declare -i PWD',
+                     'declare -n PWD=HOME', 'declare -n PWD=NOPE', 'declare -a PWD', 'declare -A PWD',
+                     'readonly PWD', 'declare -la PWD', 'readonly BASH_REMATCH\ndeclare -l PWD'):
+            with self.subTest(text=text):
+                before = self.snapshot(self.home)
+                self.assert_stopped(self.run_c3c(self.proj, env_extra=self.bash_env(text)), before)
+        # 属性の欄をそのまま出す（-l の例。bash は PWD を export するので x も付く）。
+        self.assertIn('（declare -xl）', self.run_c3c(self.proj, env_extra=self.bash_env('declare -l PWD')).stderr)
+
+    def test_pwd_attributes_stop_every_mode(self):
+        for args in (('--check', str(self.proj)), ('--clean', str(self.proj)), ('-b', str(self.proj))):
+            with self.subTest(args=args):
+                before = self.snapshot(self.home)
+                self.assert_stopped(self.run_c3c(*args, env_extra=self.bash_env('declare -l PWD')), before)
+
+    def test_pwd_attributes_leave_help_and_usage_errors(self):
+        help_result = self.run_c3c('--help', env_extra=self.bash_env('declare -l PWD'))
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertNotIn(self.MESSAGE, help_result.stderr)
+        bad = self.run_c3c('--bogus', env_extra=self.bash_env('declare -l PWD'))
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+        self.assertNotIn(self.MESSAGE, bad.stderr)
+        # BASH_REMATCH を readonly にされても、判定は =~ を使わないので --help は変わらない。
+        rematch = self.run_c3c('--help', env_extra=self.bash_env('readonly BASH_REMATCH'))
+        self.assertEqual(rematch.returncode, 0, rematch.stderr)
+
+    def test_pwd_without_value_attributes_launch(self):
+        for text in ('declare -x PWD', 'declare -t PWD', 'declare -t +x PWD', 'declare +x PWD', 'unset PWD'):
+            with self.subTest(text=text):
+                result = self.run_c3c(self.proj, env_extra=self.bash_env(text))
+                self.assert_single_run(result)
+                self.assertNotIn(self.MESSAGE, result.stderr)
+
+
 class LaunchFilesMixin:
     def identity_dir(self, path=None):
         return self.state_dir / 'launch-identity' / self.project_name(path)

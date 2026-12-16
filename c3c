@@ -63,7 +63,7 @@ export -n \
   leftover_bytes legacy_path line link links mcp_config mcp_confirm mid mine n name new new_path next nf_key \
   node_value normalized now old origin_text other other_real out outer override own p pair part parts pass path phase \
   pin_file preference_store project project_confirm project_count project_err project_hash project_out project_rc \
-  protected protected_mids q_new q_old rand rc real real_home real_relative recorded recorded_base_image \
+  protected protected_mids pwd_attrs q_new q_old rand rc real real_home real_relative recorded recorded_base_image \
   recorded_hash recorded_ref ref relative removed_setting_rc repo resolve_rc resolved rest ro_source ro_spelled \
   ro_target run_rc rw_source rw_spelled rw_target secret_file secret_file_perm secrets_dir_perm shown sibling snapshot \
   source source_path spelled stamp stdio_json summary_lines support tail target targets tmp unresolved usage v \
@@ -333,6 +333,23 @@ if [[ $CLEAN -eq 1 && ( $CHECK -eq 1 || $CLEAN_MISSING -eq 1 ) ]] \
     || [[ $CLEAN_MISSING -eq 1 && $CHECK -ne 1 ]]; then
   echo "ERROR: --clean-missing は --check と併用してください。--clean とは併用できません。" >&2
   exit 2
+fi
+
+# 起動の前（BASH_ENV など）に変数 PWD に属性が付いていたら、最初の cd より前に止める（#316）。-l・-u・-c は cd の
+# 後の $PWD の綴りを変え（SHARED_MOUNT・AGENTS_DIR・HOME_MOUNT の実体、--check の正規化、.c3c の照合が別の綴りになる）、
+# -n（nameref）は本体のシェルの cd が参照先の変数（例 HOME）を書き換え、-i・-r は cd を失敗させる。export（x）と
+# trace（t）は値も cd も変えないので許す。それ以外の属性（bash が後で足すものも）は止める。引数の解析の後に置くのは、
+# --help と引数の誤り（終了コード 2）が最初の cd より前に終わり、属性の影響を受けないため。属性は declare -p の
+# 出力の欄から読む（${PWD@a} は nameref のとき参照先の属性を返す）。=~ は使わない（BASH_REMATCH を readonly にされると
+# 判定が壊れる）。PWD が無い（declare -p が失敗する）ときは属性なしとして進み、出力が declare - で始まらないときは
+# 欄が declare になって止まる。guard_fail にしないのは、--check の集計より前の、モード共通の前段処理のため。
+pwd_attrs=$(declare -p PWD 2>/dev/null) || pwd_attrs='declare -- PWD'
+pwd_attrs=${pwd_attrs#declare -}
+pwd_attrs=${pwd_attrs%% *}
+if [[ $pwd_attrs == *[!xt-]* ]]; then
+  echo "ERROR: 起動の前（BASH_ENV など）に、変数 PWD に属性が付いています（declare -${pwd_attrs}）。PWD に属性があると、c3c は作業ディレクトリやマウント元のパスを正しく扱えません。" >&2
+  echo "属性を付けている設定（BASH_ENV のファイルなど）から PWD の declare・readonly を外してから起動してください。" >&2
+  exit 1
 fi
 
 # 自身の実体の親ディレクトリ（アセットの基点）。symlink インストール（絶対・相対・多段、PATH 経由、

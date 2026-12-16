@@ -387,6 +387,7 @@ fi
 # dirname と pwd -P の出力には番兵を付け、名前の末尾の改行を落とさない（落とすと改行の無い同名のディレクトリを
 # 基点にする。#315）。番兵の前が空（dirname の出力が空）なら止める。置き場の実体の名前に制御文字があれば止める
 # （改行を保った置き場は、同梱の empty.gitconfig の bind の検査とビルドのキャッシュの読み方で割れるため。#315）。
+# エラーはパスを %q で見せる（#322）。
 resolve_launcher_path() {
   local target="$1" link dir hops=0
   while [[ -L "$target" ]]; do
@@ -414,7 +415,7 @@ if ! launcher_path=$(resolve_launcher_path "$0") \
 fi
 RUN_DIR=${RUN_DIR%$'\n.'}
 if [[ "$RUN_DIR" =~ [[:cntrl:]] ]]; then
-  echo "ERROR: c3c の置き場 $RUN_DIR の実体の名前に制御文字が含まれます。c3c の checkout を制御文字の無い名前のディレクトリに置いてください。" >&2
+  printf 'ERROR: c3c の置き場 %q の実体の名前に制御文字が含まれます。c3c の checkout を制御文字の無い名前のディレクトリに置いてください。\n' "$RUN_DIR" >&2
   exit 1
 fi
 unset launcher_path launcher_dir
@@ -1746,12 +1747,15 @@ validate_claude_config_ro_path() {
 # 通常ファイルへの symlink は通す（:ro 保護の 13 項目と違い、もともと rw の共有で、ホストの dotfile
 # 管理で symlink にしている構成を壊さないため）。基点が解決できないときは何も言わずに通し、
 # 診断は prepare_claude_config_ro() に任せる。{} の自動作成はしない。
+# 壊れた symlink の診断はリンク先を %q で見せる（#322）。
 guard_claude_json() {
   local f
   resolve_claude_config_base || return 0
   f="$CLAUDE_CONFIG_BASE_REAL/.claude.json"
   if [[ -L "$f" && ! -e "$f" ]]; then
-    guard_fail "ERROR: $f は壊れた symlink です（リンク先 $(readlink -- "$f") を辿れません。存在しないかループしています）。リンク先を直すか、実ファイルに置き換えてください。起動を中止します。" || return 1
+    # リンク先は番兵で末尾の改行を保ち、%q で 1 語にして見せる（制御文字を端末に効かせない。#322）。
+    # readlink が失敗したらリンク先を出さない。起動の前に readonly にされうる変数に代入しないよう、位置引数で受ける。
+    guard_fail "ERROR: $f は壊れた symlink です（リンク先$(set -- "$(readlink -- "$f" && printf .)" && [[ "$1" == *$'\n.' ]] && printf ' %q ' "${1%$'\n.'}")を辿れません。存在しないかループしています）。リンク先を直すか、実ファイルに置き換えてください。起動を中止します。" || return 1
   elif [[ ! -e "$f" && ! -L "$f" ]]; then
     guard_fail "ERROR: $f がありません。ホストで Claude Code に一度ログインすると作られます。起動を中止します。" || return 1
   elif [[ -L "$f" && -d "$f" ]]; then

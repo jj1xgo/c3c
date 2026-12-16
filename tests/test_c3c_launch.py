@@ -468,6 +468,42 @@ class UnblockSignalsTests(LaunchCase):
                                  [c['args'] for c in self.calls])
 
 
+class ClaudeJsonDiagnosticTests(LaunchCase):
+    """#322: 基点の .claude.json が壊れた symlink のとき、診断はリンク先を printf %q の形で見せる。"""
+
+    def break_claude_json(self, target):
+        claude_json = self.home / '.claude.json'
+        claude_json.unlink()
+        claude_json.symlink_to(target)
+
+    def test_broken_link_target_is_shown_quoted(self):
+        for target, shown in (('missing-target.json', 'missing-target.json'),
+                              ('missing\n', "$'missing\\n'"),
+                              ('a b.json', 'a\\ b.json'),
+                              ('\x1b[31mx', "$'\\E[31mx'")):
+            with self.subTest(target=target):
+                self.break_claude_json(target)
+                result = self.run_c3c(str(self.proj))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f'は壊れた symlink です（リンク先 {shown} を辿れません', result.stderr)
+                self.assertNotIn('\x1b', result.stderr)
+                self.assert_no_containers()
+
+    def test_unreadable_link_target_is_not_shown(self):
+        # readlink が .claude.json で失敗したら、リンク先を出さずに同じ診断で止まる（ほかの readlink は本物を呼ぶ）。
+        self.break_claude_json('missing-target.json')
+        fake = self.root / 'fake-readlink'
+        fake.mkdir()
+        real = shutil.which('readlink', path=os.environ['PATH'])
+        (fake / 'readlink').write_text('#!/bin/sh\ncase "$2" in */.claude.json) exit 1 ;; esac\n'
+                                       f'exec {shlex.quote(real)} "$@"\n')
+        (fake / 'readlink').chmod(0o755)
+        result = self.run_c3c(str(self.proj), env_extra={'PATH': str(fake) + ':' + self.env['PATH']})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('は壊れた symlink です（リンク先を辿れません', result.stderr)
+        self.assert_no_containers()
+
+
 class EntryResolutionTests(LaunchCase):
     """c3c を symlink インストールから呼んでも新 parser と正しいアセット基点になる（計画 §8-1）。"""
 
@@ -526,6 +562,36 @@ class EntryResolutionTests(LaunchCase):
                 self.assertNotIn('RUN DIR:', result.stdout)
                 self.assertEqual(self.calls, [])
 
+    def test_relative_link_dirname_failure_is_an_explicit_error(self):
+        # #322: 相対リンクを辿るループの中で dirname が失敗するか空を返すと、明示エラーで止まる。cwd から見た同じ相対
+        # パスに囮の置き場を置き、判定が無いと cwd を基点に解決して囮に進む形にする。偽の dirname はそのリンクの名前の
+        # ときだけ振る舞いを変え、後ろの dirname（実ファイルの親を取るもの）には本物を呼ばせる。fail-after-output は、
+        # 番兵の形の出力（.\n.）を出してから失敗するので、終了状態の判定（|| return 1）だけが止める。empty は形の判定
+        # （[[ … ]]）だけが止める。
+        link = self.root / 'links' / 'c3c'
+        link.parent.mkdir()
+        link.symlink_to(Path('..') / 'runner' / 'c3c')
+        cwd = self.root / 'work' / 'sub'
+        cwd.mkdir(parents=True)
+        decoy = self.root / 'work' / 'runner'
+        decoy.mkdir()
+        copy_tree_keeping_symlinks(REPO, decoy)
+        real = shutil.which('dirname', path=os.environ['PATH'])
+        for label, action in (('fail', 'exit 1'), ('empty', 'exit 0'),
+                              ('fail-after-output', "printf '.\\n.\\n'; exit 1")):
+            with self.subTest(dirname=label):
+                fake = self.root / f'fake-dirname-{label}'
+                fake.mkdir()
+                (fake / 'dirname').write_text(f'#!/bin/sh\nif [ "$2" = {shlex.quote(str(link))} ]; then {action}; fi\n'
+                                              f'exec {shlex.quote(real)} "$@"\n')
+                (fake / 'dirname').chmod(0o755)
+                result = self.run_entry(link, str(self.proj), cwd=cwd,
+                                        env_extra={'PATH': str(fake) + ':' + self.env['PATH']})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('起動スクリプトの実体を解決できません', result.stderr)
+                self.assertNotIn('RUN DIR:', result.stdout)
+                self.assertEqual(self.calls, [])
+
     def test_launcher_dir_with_control_character_is_an_explicit_error(self):
         # c3c の置き場の実体の名前に制御文字があれば、明示エラーで止まる（#315）。置き場の末尾の改行を落として、
         # 改行の無い同名の置き場（self.runner）のファイルを使わない。改行を保った置き場は、同梱の empty.gitconfig の
@@ -539,6 +605,9 @@ class EntryResolutionTests(LaunchCase):
         self.assertIn('制御文字が含まれます', result.stderr)
         self.assertNotIn('RUN DIR:', result.stdout)
         self.assertEqual(self.calls, [])
+        real = os.path.realpath(self.root)
+        self.assertIn(f"c3c の置き場 $'{real}/runner\\n' の実体の名前", result.stderr)
+        self.assertNotIn(f'{real}/runner\n', result.stderr)
 
     def test_relative_symlink_in_directory_with_trailing_newline(self):
         # 相対リンクの親の名前の末尾の改行を落とさない（#315）。改行の無い lb は作らないので、落とすと解決できない。

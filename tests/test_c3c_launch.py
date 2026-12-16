@@ -562,6 +562,36 @@ class EntryResolutionTests(LaunchCase):
                 self.assertNotIn('RUN DIR:', result.stdout)
                 self.assertEqual(self.calls, [])
 
+    def test_relative_link_dirname_failure_is_an_explicit_error(self):
+        # #322: 相対リンクを辿るループの中で dirname が失敗するか空を返すと、明示エラーで止まる。cwd から見た同じ相対
+        # パスに囮の置き場を置き、判定が無いと cwd を基点に解決して囮に進む形にする。偽の dirname はそのリンクの名前の
+        # ときだけ振る舞いを変え、後ろの dirname（実ファイルの親を取るもの）には本物を呼ばせる。fail-after-output は、
+        # 番兵の形の出力（.\n.）を出してから失敗するので、終了状態の判定（|| return 1）だけが止める。empty は形の判定
+        # （[[ … ]]）だけが止める。
+        link = self.root / 'links' / 'c3c'
+        link.parent.mkdir()
+        link.symlink_to(Path('..') / 'runner' / 'c3c')
+        cwd = self.root / 'work' / 'sub'
+        cwd.mkdir(parents=True)
+        decoy = self.root / 'work' / 'runner'
+        decoy.mkdir()
+        copy_tree_keeping_symlinks(REPO, decoy)
+        real = shutil.which('dirname', path=os.environ['PATH'])
+        for label, action in (('fail', 'exit 1'), ('empty', 'exit 0'),
+                              ('fail-after-output', "printf '.\\n.\\n'; exit 1")):
+            with self.subTest(dirname=label):
+                fake = self.root / f'fake-dirname-{label}'
+                fake.mkdir()
+                (fake / 'dirname').write_text(f'#!/bin/sh\nif [ "$2" = {shlex.quote(str(link))} ]; then {action}; fi\n'
+                                              f'exec {shlex.quote(real)} "$@"\n')
+                (fake / 'dirname').chmod(0o755)
+                result = self.run_entry(link, str(self.proj), cwd=cwd,
+                                        env_extra={'PATH': str(fake) + ':' + self.env['PATH']})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('起動スクリプトの実体を解決できません', result.stderr)
+                self.assertNotIn('RUN DIR:', result.stdout)
+                self.assertEqual(self.calls, [])
+
     def test_launcher_dir_with_control_character_is_an_explicit_error(self):
         # c3c の置き場の実体の名前に制御文字があれば、明示エラーで止まる（#315）。置き場の末尾の改行を落として、
         # 改行の無い同名の置き場（self.runner）のファイルを使わない。改行を保った置き場は、同梱の empty.gitconfig の

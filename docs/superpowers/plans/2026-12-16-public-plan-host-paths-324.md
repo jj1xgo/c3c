@@ -40,7 +40,7 @@
 ## Review Focus
 
 1. 計画の写しを置いたばかりで、まだ `git add` していないファイル → 検査される（`untracked_hit`）。
-2. 名前の頭や中に空白を含むファイル、複数のファイル → 2 つ目以降も、名前を崩さずに検査される（`space_in_name`・`multi_file`）。
+2. 名前の末尾や中に空白を含むファイル、複数のファイル → 2 つ目以降も、名前を崩さずに検査される（`space_in_name`・`multi_file`）。
 3. この計画のように正規表現を引用した文書 → 当たらない（`regex_self_quote`）。
 4. `docs/superpowers/` の中から外のファイルを指す symlink → 辿らない（`symlink_skip`）。
 5. git のリポジトリの外で走らせた、grep が読めない → 黙って通さず ERROR で落ちる（`not_git`・`grep_error`）。
@@ -83,7 +83,7 @@ Expected: `lint_rc=0`、最後の行が `lint OK`。`$base_out` のパスを Ste
 | `outside_skip` | `README.md`（`docs/superpowers/` の外）に 1 つの形 | rc 0 |
 | `symlink_skip` | 1 つの形を含む `README.md` を指す symlink を `docs/superpowers/plans/link.md` に置いて追跡 | rc 0、stderr 空 |
 | `deleted_tracked` | 当たりの無いファイルを `git add` してから `rm` | rc 0、stderr 空 |
-| `space_in_name` | 名前が ` lead.md`（頭に空白）と `a b.md` のファイルにそれぞれ 1 つの形 | rc 1、` lead.md:1:` と `a b.md:1:` の ERROR |
+| `space_in_name` | 名前が `tail.md `（末尾に空白）と `a b.md` のファイルにそれぞれ 1 つの形 | rc 1、`tail.md :1:`（空白を残した名前）と `a b.md:1:` の ERROR |
 | `regex_self_quote` | Global Constraints の正規表現の文字列そのものを書いたファイル | rc 0 |
 | `nul_in_file` | 1 行目に 1 つの形と NUL のバイトを含むファイル（`printf` で作る） | rc 1、そのファイルの `:1:` の ERROR が 1 行（`Binary file` の文が出ない）、stderr に NUL のバイトが残る（`od -An -tx1 "$tmp/err" \| grep -qw 00`） |
 | `no_dir` | `docs/superpowers/` が無いリポジトリ | rc 0、stderr 空 |
@@ -219,7 +219,7 @@ PR 後の二重レビュー（Claude・Sol・Astra）は、作成に関わって
 - 版: `plan-initial.md` `2026-12-16-public-plan-host-paths-324/plan-initial.md`
 - Claude（claude-opus-5-5、headless、所要 257 秒）: 修正後に渡せる。生の出力 `2026-12-16-public-plan-host-paths-324/claude-initial.md`
   - I1 `$(...)` で NUL が落ちて 0 件で通る、試験がファイル 1 つだけ → 採用（プロセス置換と `wait "$!"` に固定、`multi_file`）
-  - I2 `IFS=` が無く頭の空白が落ちる → 採用（`IFS=`、`space_in_name` に頭の空白）
+  - I2 `IFS=` が無く頭の空白が落ちる → 採用（`IFS=`、`space_in_name`）。承認の後に確かめると、git の出力は `docs/` で始まるので頭の空白は落ちず、落ちるのは名前の末尾の空白だった。試験の名前を末尾に空白のある `tail.md ` に直した（頭の空白の名前では `IFS=` が無くても通るため）
   - I3 ユーザー名を含むホームの絶対パスが 1 か所ある（設計の「0 件」が誤り） → 採用（Task 2 で置き換え、設計を直し、Context と PR 本文に書く。lint には足さない）
   - I4 #99 の vault の名前の例が食い違う → 採用（同じ例の全部を `~/vault`・`vault` にそろえ、153 行目も対象に）
   - I5 完了の条件の変更が PR の Step に埋まっている → 採用（Context に書いた）

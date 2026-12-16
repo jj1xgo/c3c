@@ -468,6 +468,42 @@ class UnblockSignalsTests(LaunchCase):
                                  [c['args'] for c in self.calls])
 
 
+class ClaudeJsonDiagnosticTests(LaunchCase):
+    """#322: 基点の .claude.json が壊れた symlink のとき、診断はリンク先を printf %q の形で見せる。"""
+
+    def break_claude_json(self, target):
+        claude_json = self.home / '.claude.json'
+        claude_json.unlink()
+        claude_json.symlink_to(target)
+
+    def test_broken_link_target_is_shown_quoted(self):
+        for target, shown in (('missing-target.json', 'missing-target.json'),
+                              ('missing\n', "$'missing\\n'"),
+                              ('a b.json', 'a\\ b.json'),
+                              ('\x1b[31mx', "$'\\E[31mx'")):
+            with self.subTest(target=target):
+                self.break_claude_json(target)
+                result = self.run_c3c(str(self.proj))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f'は壊れた symlink です（リンク先 {shown} を辿れません', result.stderr)
+                self.assertNotIn('\x1b', result.stderr)
+                self.assert_no_containers()
+
+    def test_unreadable_link_target_is_not_shown(self):
+        # readlink が .claude.json で失敗したら、リンク先を出さずに同じ診断で止まる（ほかの readlink は本物を呼ぶ）。
+        self.break_claude_json('missing-target.json')
+        fake = self.root / 'fake-readlink'
+        fake.mkdir()
+        real = shutil.which('readlink', path=os.environ['PATH'])
+        (fake / 'readlink').write_text('#!/bin/sh\ncase "$2" in */.claude.json) exit 1 ;; esac\n'
+                                       f'exec {shlex.quote(real)} "$@"\n')
+        (fake / 'readlink').chmod(0o755)
+        result = self.run_c3c(str(self.proj), env_extra={'PATH': str(fake) + ':' + self.env['PATH']})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('は壊れた symlink です（リンク先を辿れません', result.stderr)
+        self.assert_no_containers()
+
+
 class EntryResolutionTests(LaunchCase):
     """c3c を symlink インストールから呼んでも新 parser と正しいアセット基点になる（計画 §8-1）。"""
 

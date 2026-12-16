@@ -28,7 +28,7 @@ import time
 import unittest
 
 import test_c3c_internal_names as names
-from test_launch_preflight import EMPTY_C3C_FINGERPRINT, IDENTITY_KEYS, reference_fingerprint
+from test_launch_preflight import EMPTY_C3C_FINGERPRINT, IDENTITY_KEYS, reference_fingerprint, unblock_signals
 
 REPO = Path(__file__).resolve().parents[1]
 SUPPORTED = '0.156.0'
@@ -383,6 +383,7 @@ class LaunchCase(unittest.TestCase):
             master, slave = pty.openpty()
 
             def preexec():
+                unblock_signals()
                 os.setsid()
                 fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
@@ -405,7 +406,8 @@ class LaunchCase(unittest.TestCase):
             result = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
         else:
             result = subprocess.run(command, cwd=cwd or self.root, env=env, stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, timeout=60, start_new_session=True)
+                                    capture_output=True, text=True, timeout=60, start_new_session=True,
+                                    preexec_fn=unblock_signals)
         self.calls = [json.loads(line) for line in (self.root / 'calls').read_text().splitlines()]
         self.state = json.loads(self.state_path.read_text())
         return result
@@ -2167,6 +2169,7 @@ os.execvp(args[3], args[3:])
                 try:
                     proc = subprocess.Popen(['bash', self.c3c, self.proj], env=self.env, cwd=self.root,
                                             stdin=subprocess.DEVNULL, stderr=writer, start_new_session=True,
+                                            preexec_fn=unblock_signals,
                                             stdout=writer if kind == 'pty' else subprocess.DEVNULL)
                 finally:
                     os.close(writer)

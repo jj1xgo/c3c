@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import pty
 import shutil
+import signal
 import subprocess
 import tempfile
 import termios
@@ -192,6 +193,14 @@ EMPTY_C3C_FINGERPRINT = 'abcfa6a9d4df344d1781bc2560b5e4cdcae08b39ed303063535e7e1
 IDENTITY_KEYS = ['version', 'image_id', 'project_name', 'project_config_sha256']
 
 
+def unblock_signals():
+    """launcher を起こす子で、信号のブロックを外す（#305）。ブロックは fork と exec を通して受け継がれ、bash も
+    起動時に外さない（SIGCHLD だけは外す）。そのため、試験のプロセスが HUP・INT・TERM をブロックしていると、
+    グループに送った信号が launcher に届かず、正しい実装でも信号の試験が落ちる。端末から普通に起動したときと
+    同じく、何もブロックしない状態にする。fork した子は保留中の信号を受け継がない。"""
+    signal.pthread_sigmask(signal.SIG_SETMASK, [])
+
+
 def reference_fingerprint(conf_dir, env):
     """参照のコマンドを試験と同じ環境（PATH）で実行し、(終了コード, 先頭の欄) を返す。"""
     result = subprocess.run(['bash', '-o', 'pipefail', '-c', REFERENCE_FINGERPRINT, 'sh', str(conf_dir)],
@@ -255,6 +264,7 @@ class LaunchCase(unittest.TestCase):
             master, slave = pty.openpty()
 
             def preexec():
+                unblock_signals()
                 os.setsid()
                 fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
@@ -270,7 +280,8 @@ class LaunchCase(unittest.TestCase):
             result = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
         else:
             result = subprocess.run(command, cwd=cwd or self.root, env=env, stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, timeout=90, start_new_session=True)
+                                    capture_output=True, text=True, timeout=90, start_new_session=True,
+                                    preexec_fn=unblock_signals)
         self.calls = [json.loads(line) for line in (self.root / 'calls').read_text().splitlines()]
         self.state = json.loads(self.state_path.read_text())
         return result

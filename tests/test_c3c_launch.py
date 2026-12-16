@@ -505,6 +505,28 @@ class EntryResolutionTests(LaunchCase):
                 self.assertNotIn('RUN DIR:', result.stdout)
                 self.assertEqual(self.calls, [])
 
+    def test_launcher_dir_with_control_character_is_an_explicit_error(self):
+        # c3c の置き場の実体の名前に制御文字があれば、明示エラーで止まる（#315）。置き場の末尾の改行を落として、
+        # 改行の無い同名の置き場（self.runner）のファイルを使わない。改行を保った置き場は、同梱の empty.gitconfig の
+        # bind の検査とビルドのキャッシュの読み方で割れるので、解決の場で止める。
+        nl_runner = self.root / 'runner\n'
+        nl_runner.mkdir()
+        copy_tree_keeping_symlinks(REPO, nl_runner)
+        result = self.run_entry(nl_runner / 'c3c', str(self.proj))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('c3c の置き場', result.stderr)
+        self.assertIn('制御文字が含まれます', result.stderr)
+        self.assertNotIn('RUN DIR:', result.stdout)
+        self.assertEqual(self.calls, [])
+
+    def test_relative_symlink_in_directory_with_trailing_newline(self):
+        # 相対リンクの親の名前の末尾の改行を落とさない（#315）。改行の無い lb は作らないので、落とすと解決できない。
+        # 置き場の実体（self.runner）には改行が無いので止まらない。
+        link = self.root / 'lb\n' / 'c3c'
+        link.parent.mkdir()
+        link.symlink_to(Path('..') / 'runner' / 'c3c')
+        self.assert_run_dir(self.run_entry(link, str(self.proj), cwd=self.root))
+
     def test_absolute_symlink_from_another_directory(self):
         link = self.root / 'abs-bin' / 'c3c'
         link.parent.mkdir()

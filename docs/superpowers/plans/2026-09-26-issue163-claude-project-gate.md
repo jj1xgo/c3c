@@ -1860,8 +1860,10 @@ git commit -m "docs: Claude 経路の project 設定ゲートを SECURITY-CLAIMS
 
 - [ ] **Step 0: 持ち主の repo の symlink を事前に確かめる**
 
+`checkout`・`findsummits`・`sotlas_frontend` はそれぞれの checkout のパス。
+
 ```bash
-for r in ~/Projects/c3c ~/Projects/findsummits ~/Projects/sotlas-frontend; do find "$r/.claude" "$r/.mcp.json" -maxdepth 4 -type l -printf '%p -> %l\n' 2>/dev/null; done
+for r in "$checkout" "$findsummits" "$sotlas_frontend"; do find "$r/.claude" "$r/.mcp.json" -maxdepth 4 -type l -printf '%p -> %l\n' 2>/dev/null; done
 ```
 
 `/workspace`（repo の root）の外を指す symlink や dangling の symlink があれば、起動時に判定不能で止まる。見つかったら、受入の前に持ち主へ報告する（直し方は持ち主が決める）。

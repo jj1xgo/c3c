@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-09-23-codex-mcp-audit-scope-design.md`
 
-**作業場所:** worktree `~/Projects/worktrees/c3c-issue150`、ブランチ `feat/issue150-codex-audit-scope`（origin/main 039abf1 起点）。Task 1 着手前に `PLAN=$(git rev-parse HEAD)` を控える（Task 4 Step 5 で使う）。Task 1〜3 の commit は作業途中の区切りで、Task 4 Step 5 で 1 つにまとめる。
+**作業場所:** worktree `<worktrees>/c3c-issue150`、ブランチ `feat/issue150-codex-audit-scope`（origin/main 039abf1 起点）。Task 1 着手前に `PLAN=$(git rev-parse HEAD)` を控える（Task 4 Step 5 で使う）。Task 1〜3 の commit は作業途中の区切りで、Task 4 Step 5 で 1 つにまとめる。
 
 ## Global Constraints
 

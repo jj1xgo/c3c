@@ -22,7 +22,7 @@
 
 **REQUIRED SUB-SKILL:** Use superpowers:test-driven-development（コードを変える計画。Task 1 の前に 1 回読み込む）
 
-- 作業場所: worktree `.claude/worktrees/approval-record-tidy-300-302`（c3c の checkout からの相対。ブランチ `worktree-approval-record-tidy-300-302`）。`~/Projects/c3c` の checkout を切り替えない（`~/bin/c3c` がそこを指す）。
+- 作業場所: worktree `.claude/worktrees/approval-record-tidy-300-302`（c3c の checkout からの相対。ブランチ `worktree-approval-record-tidy-300-302`）。`<checkout>` を切り替えない（`<launcher>` がそこを指す）。
 - `docs/development-invariants.md` の承認の記録の項（26・28 行目）を読んでから `c3c` を変える。絶対パスの `mkdir -p`・`chmod`・`printf >`・`rm -f` に戻さない。`mv -fT` の `-T` を外さない。
 - 信号の無視は書き込みの subshell の中だけに置く。本体（`write_*_record()` の subshell の外、`check_mcp_approval()`、本起動の前）に `trap ''` を足さない（本起動の子が無視を受け継ぐ。不変条件の「本起動の前に HUP を無視にしない」）。
 - 表示の文（逐語）:

@@ -1,6 +1,6 @@
 # ホストの指示ファイルとスキルをコンテナ内で解決する実装計画（#99）
 
-**目的:** ホストの `~/.claude/CLAUDE.md` が `@~/obsidian-vault/knowledge/索引.md` のように `~` 起点で参照する共有ディレクトリと、Codex 等が共通で読む `~/.agents/skills/` を、グローバル指示ファイルを二重管理せずにコンテナ内でも読める状態にする。`/shared` の rw 用途は変えない。
+**目的:** ホストの `~/.claude/CLAUDE.md` が `@~/vault/knowledge/索引.md` のように `~` 起点で参照する共有ディレクトリと、Codex 等が共通で読む `~/.agents/skills/` を、グローバル指示ファイルを二重管理せずにコンテナ内でも読める状態にする。`/shared` の rw 用途は変えない。
 
 **構成:** launcher が opt-in と値を検証したときだけ、`SHARED_MOUNT` の実体をコンテナ内の `~`（`/home/node`）配下の同じ相対位置とホストと同じ絶対パスにも `:ro` で重ねる固定 Compose override（`compose.shared-home.yml`・`compose.shared-host.yml`）と、`AGENTS_DIR` を `/home/node/.agents` に `:ro` で付ける固定 override（`compose.agents.yml`）を `COMPOSE_OVERRIDE_ARGS` に積む。機構は #98 の plugin 別名マウントと同型。
 
@@ -141,16 +141,16 @@
   ````markdown
   ## ホストの指示ファイルとスキルをコンテナ内で解決する
 
-  ホストの `~/.claude/CLAUDE.md` はコンテナへ `:ro` で共有される（後述「ホストの Claude Code 設定の読み取り専用保護」）。その中で `@~/obsidian-vault/knowledge/索引.md` のように `~` 起点で別のディレクトリを参照していると、コンテナ内の `~` は `/home/node` なので参照先が無く、指示が展開されない。同様に Codex 等が共通で読む `~/.agents/skills/` もコンテナ内には無い。グローバル指示をホストとコンテナで二重管理せず、参照先をコンテナ側で解決するための opt-in が 2 つある（[`#99`](https://github.com/jj1xgo/claude-container/issues/99)）。
+  ホストの `~/.claude/CLAUDE.md` はコンテナへ `:ro` で共有される（後述「ホストの Claude Code 設定の読み取り専用保護」）。その中で `@~/vault/knowledge/索引.md` のように `~` 起点で別のディレクトリを参照していると、コンテナ内の `~` は `/home/node` なので参照先が無く、指示が展開されない。同様に Codex 等が共通で読む `~/.agents/skills/` もコンテナ内には無い。グローバル指示をホストとコンテナで二重管理せず、参照先をコンテナ側で解決するための opt-in が 2 つある（[`#99`](https://github.com/jj1xgo/claude-container/issues/99)）。
 
   ```bash
   # .claude-container.d/env
-  SHARED_MOUNT=~/obsidian-vault
+  SHARED_MOUNT=~/vault
   SHARED_MOUNT_HOME_ALIAS=1
   AGENTS_DIR=~/.agents
   ```
 
-  - `SHARED_MOUNT_HOME_ALIAS=1`: `SHARED_MOUNT` の実体が、従来の `/shared`（rw）に加えて、コンテナ内の `~` 配下の同じ相対位置（例 `/home/node/obsidian-vault`）と、ホストと同じ絶対パス（例 `/home/<host user>/obsidian-vault`）にも `:ro` で見える。`@~/...` の参照は前者で、ホストの絶対パスを書いた参照は後者で解決する。ホストの `$HOME` が `/home/node` なら両者は同じなので別名は 1 本になる。条件は `SHARED_MOUNT` がホストの `$HOME` 配下（`$HOME` 自身は不可）で、`$HOME` 直下の項目名が `.` で始まらないこと（`~/.claude`・`~/.codex` 等の設定・認証領域は別名にしない）。`..`・コロン・制御文字を含む値、`0`/`1` 以外の値は起動と `--check` で拒否する。`SHARED_MOUNT` にシンボリックリンクを指定した場合、別名の綴りはリンクのままで、`/shared` を含む 3 箇所の source はリンク先の実体になる。
+  - `SHARED_MOUNT_HOME_ALIAS=1`: `SHARED_MOUNT` の実体が、従来の `/shared`（rw）に加えて、コンテナ内の `~` 配下の同じ相対位置（例 `/home/node/vault`）と、ホストと同じ絶対パス（例 `/home/<host user>/vault`）にも `:ro` で見える。`@~/...` の参照は前者で、ホストの絶対パスを書いた参照は後者で解決する。ホストの `$HOME` が `/home/node` なら両者は同じなので別名は 1 本になる。条件は `SHARED_MOUNT` がホストの `$HOME` 配下（`$HOME` 自身は不可）で、`$HOME` 直下の項目名が `.` で始まらないこと（`~/.claude`・`~/.codex` 等の設定・認証領域は別名にしない）。`..`・コロン・制御文字を含む値、`0`/`1` 以外の値は起動と `--check` で拒否する。`SHARED_MOUNT` にシンボリックリンクを指定した場合、別名の綴りはリンクのままで、`/shared` を含む 3 箇所の source はリンク先の実体になる。
   - `AGENTS_DIR`: 指定したディレクトリをコンテナ内 `/home/node/.agents` に `:ro` で付ける。`~/.claude/agents/` とは別物。指定先が `EXTRA_MOUNT`・`SHARED_MOUNT`・`CODEX_DIR`・対象プロジェクト・`~/.claude` の範囲と重なると、その rw マウント経由で書けるため WARNING を出す（起動は止めない）。
 
   どちらもランタイムの bind mount なので `-b` なしで効くが、override ファイルが境界アセットのハッシュ対象に入るため、既存イメージでは `-b` するまで起動時にドリフトの WARNING が出る。**別名の `:ro` は境界ではない**: 同じ実体が `/shared` に rw であるため、コンテナ内のコードは `/shared` 経由で書ける。`:ro` は「書き込みは `/shared` 経由で行う」運用の目印で、別名経由の書き込みが Read-only file system で失敗するだけに留まる。`AGENTS_DIR` は `/shared` のような rw の経路を持たないので、指定先が上記 WARNING の範囲と重ならなければコンテナ内から書けない。`--check` は有効時に `[OK]   共有別名 (ro): ...` と `[OK]   AGENTS_DIR: ...` を表示する。
@@ -225,10 +225,10 @@
 
 - [ ] `./lint.sh` → `lint OK`、rc=0。
 - [ ] `./test-build.sh --launcher-only` → 末尾 `FAIL=0`、rc=0。PASS の実測値を PR 本文に書く。
-- [ ] `--check` の実測: `mktemp -d` で作ったプロジェクトに `.claude-container.d/env` を `SHARED_MOUNT=~/obsidian-vault`・`SHARED_MOUNT_HOME_ALIAS=1`・`AGENTS_DIR=~/.agents` で置き、`./claude-container --check <dir>` の出力に `[OK]   共有別名 (ro): /home/node/obsidian-vault / /home/<user>/obsidian-vault（/shared は rw）` と `[OK]   AGENTS_DIR: /home/<user>/.agents -> /home/node/.agents (ro)` が出る。`SHARED_MOUNT_HOME_ALIAS=2` に変えると `ERROR: SHARED_MOUNT_HOME_ALIAS は 0 または 1 を指定してください。` で rc≠0。`AGENTS_DIR` はホストの `~/.agents` でなく、この `mktemp` ディレクトリ内に作った `agents/` を絶対パスで指す（ホストの HOME に何も作らない）。期待する `[OK]   AGENTS_DIR:` 行のパスもそれに合わせる。終わったら `mktemp` のディレクトリを消す（起動台帳 `~/.local/state/claude-container/projects` は `--check` では増えない）。
+- [ ] `--check` の実測: `mktemp -d` で作ったプロジェクトに `.claude-container.d/env` を `SHARED_MOUNT=~/vault`・`SHARED_MOUNT_HOME_ALIAS=1`・`AGENTS_DIR=~/.agents` で置き、`./claude-container --check <dir>` の出力に `[OK]   共有別名 (ro): /home/node/vault / /home/<user>/vault（/shared は rw）` と `[OK]   AGENTS_DIR: /home/<user>/.agents -> /home/node/.agents (ro)` が出る。`SHARED_MOUNT_HOME_ALIAS=2` に変えると `ERROR: SHARED_MOUNT_HOME_ALIAS は 0 または 1 を指定してください。` で rc≠0。`AGENTS_DIR` はホストの `~/.agents` でなく、この `mktemp` ディレクトリ内に作った `agents/` を絶対パスで指す（ホストの HOME に何も作らない）。期待する `[OK]   AGENTS_DIR:` 行のパスもそれに合わせる。終わったら `mktemp` のディレクトリを消す（起動台帳 `~/.local/state/claude-container/projects` は `--check` では増えない）。
 - [ ] コミットは Task ごとでなく次の 3 つにまとめる: (1) Task 1（launcher）、(2) Task 2・3・5b（テストと lint）、(3) Task 4（README）。復元コミット `wip:` はそのまま履歴に残す（squash しない。草稿の出自を残す）。
 - [ ] PR 作成前に `claude-review` skill で Opus のレビューを受け、should-fix 以上を直してから `gh pr create`（ベース `main`、タイトル `feat: SHARED_MOUNT の ~ 別名と AGENTS_DIR で指示ファイルとスキルをコンテナ内で解決する（#99）`）。本文に `Closes #99`、検証コマンドごとの実出力（Expected との照合）、未実行項目を書く。Draft にしない。
-- [ ] **実コンテナでの確認は Codex の範囲外**（Fable がレビュー時に host で行う。Task 5b の自動確認に加えて、利用側の実起動で次を見る）: 利用側プロジェクトで `-b` 起動したコンテナ内で `ls ~/obsidian-vault/knowledge/索引.md`、`touch ~/obsidian-vault/x`（Read-only file system）、`touch /shared/x && rm /shared/x`（成功）、`ls ~/.agents/skills/claude-review`、`ls /home/<host user>/obsidian-vault`、`~/.agents` への `touch` が失敗、env を外して起動すると `~/obsidian-vault`・`~/.agents` が無いこと。`@~/obsidian-vault/knowledge/索引.md` が実際に展開されるかはコンテナ内の Claude セッションで `/memory` またはシステムプロンプトの表示で持ち主が確認する。
+- [ ] **実コンテナでの確認は Codex の範囲外**（Fable がレビュー時に host で行う。Task 5b の自動確認に加えて、利用側の実起動で次を見る）: 利用側プロジェクトで `-b` 起動したコンテナ内で `ls ~/vault/knowledge/索引.md`、`touch ~/vault/x`（Read-only file system）、`touch /shared/x && rm /shared/x`（成功）、`ls ~/.agents/skills/claude-review`、`ls /home/<host user>/vault`、`~/.agents` への `touch` が失敗、env を外して起動すると `~/vault`・`~/.agents` が無いこと。`@~/vault/knowledge/索引.md` が実際に展開されるかはコンテナ内の Claude セッションで `/memory` またはシステムプロンプトの表示で持ち主が確認する。
 
 ## 未検証（計画時点で確認手段が無いもの）
 

@@ -18,7 +18,7 @@
 
 **REQUIRED SUB-SKILL:** Use superpowers:test-driven-development（コードを変える計画。Task 1 の前に 1 回読み込む）
 
-- 作業場所: worktree `.claude/worktrees/signal-wait-record-309`（c3c の checkout からの相対。ブランチ `worktree-signal-wait-record-309`、基点 62f981b）。`~/Projects/c3c` の checkout を切り替えない（`~/bin/c3c` がそこを指す）。
+- 作業場所: worktree `.claude/worktrees/signal-wait-record-309`（c3c の checkout からの相対。ブランチ `worktree-signal-wait-record-309`、基点 62f981b）。`<checkout>` を切り替えない（`<launcher>` がそこを指す）。
 - `c3c` を変える前に `docs/development-invariants.md` の 26・28・29 行目（承認の記録、起動台帳）と、起動の身元情報の項（「本起動の前に HUP を無視にしない」）を読む。
 - trap の文（逐語）: HUP は `trap 'trap "" HUP INT TERM; exit 129' HUP`、TERM は `trap 'trap "" HUP INT TERM; exit 143' TERM`、戻しは `trap - HUP TERM`。INT（58 行目の `trap 'exit 1' INT`）は触らない。
 - 本体に足すのは trap だけで、本体に `trap ''`（無視）を足さない。subshell の中の `trap '' HUP INT TERM` は消さない・動かさない。

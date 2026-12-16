@@ -172,9 +172,9 @@ git commit -m "fix: #316 起動の前に PWD に付いた属性で止める"
 
 - [ ] **Step 1: 実機で確かめる**
 
-worktree の `./c3c` を直接呼ぶ（普段の checkout の `c3c` は使わない）。対象は `.c3c` を持つ c3c 自身の checkout（`~/Projects/c3c`）。
-- `BASH_ENV=<(echo 'declare -l PWD') ./c3c --check ~/Projects/c3c` → 2 行のエラーの文、終了コード 1。
-- `./c3c --check ~/Projects/c3c` → 診断の行（`[INFO] 設定ディレクトリ:` など）が出て、#316 の文が無い。終了コードと診断の行をログに残す。
+worktree の `./c3c` を直接呼ぶ（普段の checkout の `c3c` は使わない）。対象は `.c3c` を持つ c3c 自身の checkout（`$checkout`。c3c 自身の checkout のパス）。
+- `BASH_ENV=<(echo 'declare -l PWD') ./c3c --check "$checkout"` → 2 行のエラーの文、終了コード 1。
+- `./c3c --check "$checkout"` → 診断の行（`[INFO] 設定ディレクトリ:` など）が出て、#316 の文が無い。終了コードと診断の行をログに残す。
 - `BASH_ENV=<(echo 'declare -l PWD') ./c3c --help` → usage、終了コード 0。
 
 - [ ] **Step 2: PR 前の二重レビュー**

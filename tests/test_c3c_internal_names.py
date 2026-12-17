@@ -1168,6 +1168,9 @@ class ShellNameExtractionTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(unsupported_forms(text), [])
                 self.assertEqual(assigned_names(text), {'Y'})
+        # 本文の中の $(…) などを読む内側のパーサが挙げる形も、外へ伝える（bash 5.3.15 は X=7）。
+        self.assertIn("# $(cat <<'EOF')",
+                      unsupported_forms("a=(0 0)\n: <<OUT\n$([[ -n x\n# $(cat <<'EOF')\n]])\n${a[X=7]}\nOUT"))
 
     def test_nested_heredocs_in_changed_bodies_are_reported(self):
         # 区切りを引用していない本文で bash がタブを除くか継続をつなぐと、内側の区切りの読みが変わる（Astra I1。

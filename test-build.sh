@@ -855,7 +855,7 @@ launcher_tmp_in_fixed_mount() {
 # ランチャーの段の入口の守り。仮の置き場を作れないか、実体のパスに試験が扱えない文字があるか、
 # 固定のマウント先の配下なら、理由を出して FAIL を 1 件数え rc 1（c3c の WARNING が試験の前提と合わないため。#288）。
 launcher_tmp_root_guard() {
-  local raw dir="" status=1
+  local raw dir="" status=1 shown=未設定
   if raw=$(mktemp -d); then
     if dir=$(launcher_physical_dir "$raw"); then
       status=0
@@ -863,7 +863,8 @@ launcher_tmp_root_guard() {
     rmdir -- "$raw" || true
   fi
   if [[ $status -ne 0 ]]; then
-    log "  [FAIL] ランチャーの試験の仮の置き場を作れません（TMPDIR=${TMPDIR:-未設定}）。ランチャーの段の試験は走らせません。"
+    [[ -z "${TMPDIR:-}" ]] || shown=$(launcher_tmp_display "$TMPDIR")
+    log "  [FAIL] ランチャーの試験の仮の置き場を作れません（TMPDIR=$shown。扱えない文字は ? で示す）。ランチャーの段の試験は走らせません。"
     FAIL=$((FAIL + 1))
     return 1
   fi
@@ -887,9 +888,10 @@ launcher_tmp_root_guard() {
 # 実体のパスに試験が扱えない文字があれば止める。止まるときは finish_by_result でスクリプト全体を
 # 終える（後ろの段と後片付けは走らない。#288 の PR 後レビュー）。
 launcher_sandbox_init() {
-  local raw="" reason=""
+  local raw="" reason="" shown=未設定
   if ! raw=$(mktemp -d) || ! root=$(launcher_physical_dir "$raw"); then
-    reason="仮の置き場を作れません（TMPDIR=${TMPDIR:-未設定}）"
+    [[ -z "${TMPDIR:-}" ]] || shown=$(launcher_tmp_display "$TMPDIR")
+    reason="仮の置き場を作れません（TMPDIR=$shown。扱えない文字は ? で示す）"
   elif ! launcher_tmp_safe_chars "$root"; then
     reason="仮の置き場の実体（$(launcher_tmp_display "$root")。扱えない文字は ? で示す）に、試験が扱えない文字があります（使えるのは ASCII の英数字と / . _ - + @ % , ~）。TMPDIR=/tmp で実行してください"
   fi

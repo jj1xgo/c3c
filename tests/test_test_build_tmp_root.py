@@ -243,6 +243,31 @@ class TmpRootGuardWiringTests(unittest.TestCase):
         self.assertIn('仮の置き場を作れません', log)
         self.assertIn('結果: PASS=0  FAIL=1\n', log)
 
+    def test_unsafe_chars_checked_before_fixed_mount(self):
+        # 固定のマウント先の配下で扱えない文字もあるパスは、文字の文で止める（固定のマウント先の文は生のパスを出すため）
+        result = self.run_tests_entry(
+            override="launcher_physical_dir() { printf '/workspace/a:b\\n'; }")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        log = self.read(self.log_out)
+        self.assertIn('試験が扱えない文字', log)
+        self.assertIn('/workspace/a?b', log)
+        self.assertNotIn('固定のマウント先', log)
+
+    def test_unmakeable_message_is_one_line_with_real_log(self):
+        result = self.run_tests_entry(tmpdir=self.tmp / 'a\nb\\cz', override=self.real_log,
+                                      extra_env={'BASHOPTS': 'xpg_echo', 'LOG_FILE': str(self.log_out)})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        fail_lines = [line for line in self.read(self.log_out).splitlines() if '[FAIL]' in line]
+        self.assertEqual(len(fail_lines), 1, fail_lines)
+        for text in ('仮の置き場を作れません', 'a?b?cz', 'ランチャーの段の試験は走らせません。'):
+            self.assertIn(text, fail_lines[0])
+
+    def test_unset_tmpdir_is_shown_as_unset(self):
+        result = self.run_tests_entry(
+            override='unset TMPDIR; launcher_physical_dir() { return 1; }')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('TMPDIR=未設定', self.read(self.log_out))
+
     def test_unnormalizable_tmp_stops(self):
         result = self.run_tests_entry(override='launcher_physical_dir() { return 1; }')
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -268,6 +293,7 @@ class SandboxInitFailureTests(unittest.TestCase):
         self.functions = extract_functions(
             self, 'launcher_sandbox_init', 'launcher_physical_dir',
             'launcher_tmp_safe_chars', 'launcher_tmp_display', 'finish_by_result')
+        self.real_log = extract_functions(self, 'log')
         work = tempfile.TemporaryDirectory(dir='/tmp')
         self.addCleanup(work.cleanup)
         work = Path(work.name)
@@ -275,8 +301,9 @@ class SandboxInitFailureTests(unittest.TestCase):
         self.tmp = work / 't'
         self.tmp.mkdir()
 
-    def run_init(self, tmpdir, override=''):
+    def run_init(self, tmpdir, override='', extra_env=None):
         env = dict(os.environ, TMPDIR=str(tmpdir), LOG_OUT=str(self.log_out))
+        env.update(extra_env or {})
         script = (f'{self.functions}'
                   'log() { printf \'%s\\n\' "$*" >>"$LOG_OUT"; }\n'
                   f'{override}\n'
@@ -297,6 +324,20 @@ class SandboxInitFailureTests(unittest.TestCase):
     def test_unmakeable_tmp(self):
         self.assert_stopped(self.run_init(self.tmp / 'missing'))
         self.assertIn('仮の置き場を作れません', self.read_log())
+
+    def test_unmakeable_message_is_one_line_with_real_log(self):
+        result = self.run_init(self.tmp / 'a\nb\\cz', override=self.real_log,
+                               extra_env={'BASHOPTS': 'xpg_echo', 'LOG_FILE': str(self.log_out)})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        fail_lines = [line for line in self.read_log().splitlines() if '[FAIL]' in line]
+        self.assertEqual(len(fail_lines), 1, fail_lines)
+        for text in ('仮の置き場を作れません', 'a?b?cz'):
+            self.assertIn(text, fail_lines[0])
+
+    def test_unset_tmpdir_is_shown_as_unset(self):
+        self.assert_stopped(self.run_init(
+            self.tmp, override='unset TMPDIR; launcher_physical_dir() { return 1; }'))
+        self.assertIn('TMPDIR=未設定', self.read_log())
 
     def test_unnormalizable_tmp(self):
         self.assert_stopped(self.run_init(self.tmp, override='launcher_physical_dir() { return 1; }'))

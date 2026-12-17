@@ -128,7 +128,7 @@ class TmpRootFunctionsTests(unittest.TestCase):
         self.assertEqual(result.stdout, '')
 
     def test_safe_chars_accept(self):
-        for path in ('/tmp/tmp.AbC-1_2', '/a/b+c@d%e,f~g=h', '/'):
+        for path in ('/tmp/tmp.AbC-1_2', '/a/b+c@d%e,f~g', '/'):
             with self.subTest(path=path):
                 self.assertEqual(self.run_function('launcher_tmp_safe_chars', path).returncode, 0)
 
@@ -136,7 +136,7 @@ class TmpRootFunctionsTests(unittest.TestCase):
         for locale in ('C', 'C.UTF-8'):
             for path in ('', '/tmp/a b', '/tmp/a:b', '/tmp/$x', "/tmp/a'b", '/tmp/a"b', '/tmp/a\\b',
                          '/tmp/a`b', '/tmp/a\nb', '/tmp/a\tb', '/tmp/\u00e9', '/tmp/\udcff',
-                         '/tmp/a*b', '/tmp/a[b'):
+                         '/tmp/a*b', '/tmp/a[b', '/tmp/a=b'):  # = は env が代入とみなす
                 with self.subTest(locale=locale, path=path):
                     result = self.run_function(
                         'launcher_tmp_safe_chars', path, extra_env={'LC_ALL': locale})
@@ -152,7 +152,8 @@ class TmpRootFunctionsTests(unittest.TestCase):
 
     def test_display_replaces_unsafe_chars(self):
         env = {'LC_ALL': 'C.UTF-8', 'BASHOPTS': 'nocasematch'}
-        for path, shown in (('/a/b+c@d%e,f~g=h', '/a/b+c@d%e,f~g=h'),
+        for path, shown in (('/a/b+c@d%e,f~g', '/a/b+c@d%e,f~g'),
+                            ('/tmp/a=b', '/tmp/a?b'),
                             ('/tmp/a\nb:c\\d', '/tmp/a?b?c?d'),
                             ('/tmp/\u00e9', '/tmp/??'),
                             ('/tmp/\u212a', '/tmp/???')):

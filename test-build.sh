@@ -823,20 +823,21 @@ launcher_physical_dir() {
   printf '%s\n' "$d"
 }
 
-# 引数が空でなく、ASCII の英数字と / . _ - + @ % , ~ = だけでできていれば rc 0。それ以外（空白・:・$・
+# 引数が空でなく、ASCII の英数字と / . _ - + @ % , ~ だけでできていれば rc 0。それ以外（空白・:・$・
 # 引用符・改行・ASCII でない文字など）は rc 1。何も出さない。試験は置き場のパスを PATH・引用なしの
 # ヒアドキュメント・単一引用の中の式に入れるので、壊しうる文字は入口で断る。ロケールと nocasematch
 # に左右されないように、local LC_ALL=C にし、範囲を使わず文字を並べる（#288 の PR 後レビュー）。
+# = を通さないのは、env が = を含む引数を代入とみなし、置き場の下に写した c3c を起動しないため。
 launcher_tmp_safe_chars() {
   local LC_ALL=C
-  [[ -n "$1" && "$1" != *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._+@%,~=-]* ]]
+  [[ -n "$1" && "$1" != *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._+@%,~-]* ]]
 }
 
 # 引数の、上の文字以外のバイトをそれぞれ ? に置き換えて 1 行で出す。log() は echo なので、xpg_echo の
 # ときに \ や改行が解かれて理由の行が割れないようにする（#288 の PR 後レビュー）。
 launcher_tmp_display() {
   local LC_ALL=C
-  printf '%s\n' "${1//[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\/._+@%,~=-]/?}"
+  printf '%s\n' "${1//[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\/._+@%,~-]/?}"
 }
 
 # 正規化済みのパスが、コンテナの固定のマウント先と一致するかその配下なら rc 0
@@ -867,7 +868,7 @@ launcher_tmp_root_guard() {
     return 1
   fi
   if ! launcher_tmp_safe_chars "$dir"; then
-    log "  [FAIL] ランチャーの試験の仮の置き場の実体（$(launcher_tmp_display "$dir")。扱えない文字は ? で示す）に、試験が扱えない文字があります（使えるのは ASCII の英数字と / . _ - + @ % , ~ =）。TMPDIR=/tmp で実行してください。ランチャーの段の試験は走らせません。"
+    log "  [FAIL] ランチャーの試験の仮の置き場の実体（$(launcher_tmp_display "$dir")。扱えない文字は ? で示す）に、試験が扱えない文字があります（使えるのは ASCII の英数字と / . _ - + @ % , ~）。TMPDIR=/tmp で実行してください。ランチャーの段の試験は走らせません。"
     FAIL=$((FAIL + 1))
     return 1
   fi
@@ -890,7 +891,7 @@ launcher_sandbox_init() {
   if ! raw=$(mktemp -d) || ! root=$(launcher_physical_dir "$raw"); then
     reason="仮の置き場を作れません（TMPDIR=${TMPDIR:-未設定}）"
   elif ! launcher_tmp_safe_chars "$root"; then
-    reason="仮の置き場の実体（$(launcher_tmp_display "$root")。扱えない文字は ? で示す）に、試験が扱えない文字があります（使えるのは ASCII の英数字と / . _ - + @ % , ~ =）。TMPDIR=/tmp で実行してください"
+    reason="仮の置き場の実体（$(launcher_tmp_display "$root")。扱えない文字は ? で示す）に、試験が扱えない文字があります（使えるのは ASCII の英数字と / . _ - + @ % , ~）。TMPDIR=/tmp で実行してください"
   fi
   if [[ -n "$reason" ]]; then
     # 空や cwd の root で先へ進むと "$root/bin" が /bin になり、後片付けの rm -rf が別の場所を消しうる。

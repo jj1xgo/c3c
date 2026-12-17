@@ -4,6 +4,20 @@
 親のシェルが c3c の内部の変数と同じ名前を export していると、c3c がその名前に代入した値が子に出る。
 c3c は冒頭で内部の変数の名前の export を外す（`export -n \\` で始まる一覧の文）。ここでは、その一覧が
 「c3c が代入していて export していない名前」と一致することを確かめるための、bash の字句の小さな読み取りを置く。
+
+取り出しが読み違える形は、読めない形（unsupported_forms）に挙げて試験を落とす（#296）。保証は「c3c に普通に書く形で、本文の字面に
+現れるヒアドキュメントの区切りと添字は、境界と中身を字句で確かめられなければ挙げる」。挙げるのは、区切りの語に $・` があるか終わりが
+決まらないヒアドキュメント、単純でない添字（引用の中も）、境に引用の欠片や \\ を貼った添字、$'…' の中の \\x などの逃がし。読まずに飛ばすのは、
+区切りを引用したヒアドキュメントの本文と、取り出しがコメントとして読んだ # で始まる行だけ（どちらも取り出し（_Parser）の読みに頼る）。
+
+次の形は範囲の外で、検出を保証しない（字面が検査に当たれば挙がる）:
+- 名前・添字・区切りが展開の値で決まるもの（i='X=0' のときの ${a[i]}、$(printf 'a[X=0]')、nameref、declare -a a=($x)、波括弧の展開など）
+- 複数行の "…" の中で行頭が # の行
+- 名前・[・]・+・= の隣で、引用（'・"・$'・$"）か \\ が始まるか終わる形（'a'1[X=7]・a\\1[X=7]・unset a'[X=0]' など。
+  語全体を引用する unset "a[X=0]" は範囲の中。#334）
+- 算術か添字の中の $(…)・バッククォートの、さらに内側の引用符・コメント、ヒアドキュメントを保留した行で改行をまたぐ $(…)、
+  extglob のパターン（#334）
+- 添字のほかに算術として計算され代入が起きる場所（${x:i++}・[[ 1 -eq X=1 ]]・declare -i の変数への代入など。#333）
 """
 
 import bisect
@@ -31,6 +45,11 @@ ARITH_INCREMENT = re.compile(r'(?:\+\+|--)\s*(' + NAME + r')|(?<![\w$])(' + NAME
 PARAM_ASSIGNMENT = re.compile(r'(' + NAME + r')(?:\[[^\]]*\])?:?=')
 # ヒアドキュメントの区切りの語として認める形。取り出しの引用の外し方と bash の読みが一致する形だけにする。
 HEREDOC_WORD = re.compile(r'''(?:[^\s;&|<>()$`'"\\]|'[^'"$`\\\t]*'|"[^"'$`\\\t]*"|\\[^\n'"\\$`\t])*(?=[ \t;&|()]|[<>](?!\()|$)''')
+
+# 添字の中身として認める単純な形（空も含む）。これ以外は、算術として計算されて中で代入しうるとみなして挙げる。
+SIMPLE_SUBSCRIPT = re.compile(r'@|\*|-?\d+|' + NAME + r'|\$' + NAME + r'|\$\{' + NAME + r'\}|\'' + NAME + r'\'|"' + NAME + r'"|-?\d*:-?\d*|')
+# 名前と [ の間や ] と = の間に挟まる引用の欠片（'・"・$'・$"・\）の連なり。
+QUOTE_PIECES = r'(?:\$?[\'"]|\\)'
 
 # 一覧に入れてはいけない名前（利用者の環境から podman・compose に渡る名前）。
 # podman・compose のほか、git・gh・ssh・Codex・Claude Code が読む名前も含める。
@@ -95,6 +114,7 @@ class _Parser:
     算術（`((…))`・`$((…))`・`$[…]`）とパラメータ展開（`${NAME:=…}`）の代入と、リダイレクトの代入（`{NAME}>`）は
     extra に入れる。引用符の中の文字（`"…"` の中の `$(…)` などは除く）は読まない。ヒアドキュメントの本文は、
     区切りを引用していなければ `"…"` の中と同じく `$…` と `` `…` `` を読み、引用していれば読まない。
+    読めない形の行（区切りと添字）は _unread_lines が本文の字面から別に調べる。そのために、本文の範囲とコメントの # の位置を記録する。
     """
 
     def __init__(self, text):
@@ -567,6 +587,69 @@ def _has_unread_heredoc(line):
     return False
 
 
+def _closing_bracket(line, start):
+    """line[start] の [ に対応する ] の位置（[ と ] だけを数える）。無ければ None。"""
+    depth = 0
+    for k in range(start + 1, len(line)):
+        if line[k] == '[':
+            depth += 1
+        elif line[k] == ']':
+            if depth == 0:
+                return k
+            depth -= 1
+    return None
+
+
+def _is_subscript_target(prefix):
+    """[ の前の字面が、添字を取る語の終わり（名前・}・)・`・$1 など）か。間の引用の欠片は除いて見る。"""
+    head = re.sub(QUOTE_PIECES + r'+\Z', '', prefix)
+    return bool(re.search(r'(?<![A-Za-z0-9_])' + NAME + r'\Z', head) or head.endswith(('}', ')', '`'))
+                or re.search(r'\$[0-9@*#?$!-]\Z', head))
+
+
+def _has_unread_subscript(line):
+    """論理行に、境界と中身を字句で確かめられない添字があるか（#296 の (c)。規則 A〜D）。"""
+    depth = 0
+    for i, c in enumerate(line):
+        if c == '[':
+            depth += 1
+        elif c == ']':
+            # 対応する [ の無い ]= は、行をまたいだ配列の要素の終わりになりうる（規則 D）。
+            if depth == 0 and re.match(r'\+?=', line[i + 1:]):
+                return True
+            depth = max(depth - 1, 0)
+        if c != '[':
+            continue
+        prefix = line[:i]
+        close = _closing_bracket(line, i)
+        simple = close is not None and SIMPLE_SUBSCRIPT.fullmatch(line, i + 1, close) is not None
+        if _is_subscript_target(prefix):
+            # 規則 A: 名前などの直後の添字。
+            if not simple:
+                return True
+            continue
+        if (not prefix or prefix[-1] in '( \t') and line[i + 1:i + 2] != '[':
+            # 規則 B: 配列の書き方 […]=。境界が決まらなければ挙げる。
+            if close is None:
+                return True
+            assigns = re.match(r'\+?=', line[close + 1:])
+            if re.search(r'\]\+?=', line[i + 1:]) and not (simple and assigns):
+                return True
+        if prefix.endswith(("'", '"', '\\')):
+            # 規則 D: 境に貼った引用の欠片。
+            if close is None or re.match(QUOTE_PIECES + r'*\+?=', line[close + 1:]):
+                return True
+    if re.search(r'\]' + QUOTE_PIECES + r'+\+?=', line):
+        return True
+    # 規則 C: $'…' の中の \x・\u・\U・8 進数は、字面と違う字になる。閉じなければ論理行の残りを見る。
+    for match in re.finditer(r"(?=\$')", line):
+        quoted = re.compile(r"\$'((?:[^'\\]|\\.)*)'").match(line, match.start())
+        body = quoted.group(1) if quoted else line[match.start() + 2:]
+        if re.search(r'\\[xuU0-7]', body):
+            return True
+    return False
+
+
 def _unread_lines(text, heredoc_bodies, comments):
     """論理行の字面を見て、読めない形を含む行（最初の物理行）を本文の順に返す。
 
@@ -600,7 +683,7 @@ def _unread_lines(text, heredoc_bodies, comments):
             n += 1
             logical = logical[:-1] + lines[n]
         n += 1
-        if _has_unread_heredoc(logical):
+        if _has_unread_heredoc(logical) or _has_unread_subscript(logical):
             found.append(lines[first].strip())
     return found
 
@@ -799,7 +882,6 @@ class ShellNameExtractionTests(unittest.TestCase):
             ('echo $[D1=1]', {'D1'}),
             ('x=$[ D2 += 2 ]', {'x', 'D2'}),
             ('echo "$[D3++]"', {'D3'}),
-            ('echo $[ a1[D4=0] ]', {'D4'}),
             (': <<EOF\n$[D5=1]\nEOF', {'D5'}),
             ('echo $[ a == b ]', set()),
             ('# c \\\nC1=1', {'C1'}),
@@ -932,6 +1014,57 @@ class ShellNameExtractionTests(unittest.TestCase):
         self.assertEqual(unsupported_forms('x=1 \\\n  cat <<$E\nb\n$E'), ['x=1 \\'])
         self.assertEqual(unsupported_forms('cat <<$E\n$E\ncat <<$E\n$E'), ['cat <<$E', 'cat <<$E'])
 
+    def test_complex_subscripts_are_reported(self):
+        # 添字は算術として計算され、中で代入しうる（連想配列ではしない）。添字の終わりも字句からは決められない（空白・<<・
+        # 展開の中の ]・$'\x3d'）。止める側に倒し、許可した単純な形でない添字をすべて挙げる（2026-12-17 jj1xgo 決定）。
+        for text in (': ${a[X=0]:=v}', 'echo $((a[X=0]=1))', '(( a[X=0]=1 ))', 'echo $[a[X=0]=1]', 'echo $[ a1[D4=0] ]',
+                     'a[X=0]=v', 'echo ${a[X=0]}', 'echo "${a[X=0]}"', 'echo ${#a[X=0]}', 'local a[X=0]=1',
+                     "local 'a[X=0]=1'", 'read a[X=0]', 'printf -v a[X=0] %s v', '[[ -v a[X=0] ]]', '[[ -v "a[X=0]" ]]',
+                     'unset "a[X=0]"', "test -v 'a[X=0]'", "unset $'a[X\\x3d0]'", 'b=([X=0]=v)', 'a+=([i++]=v)',
+                     'x=${a[i++]}', '(( a[i++] ))', '(( a[--i] ))', 'a[X = 0]=v', 'a[X<<=1]=v', 'a[X&=1]=v',
+                     'b=([X = 0]=v)', 'b=([ X=0 ]=v)', 'a[X=!i]=v', 'echo ${a[X=!i]}', '(( a[X!=i] ))',
+                     ': "${a[${y:-]}+(X=0)]}"', "(( a[$(printf 0 ']')+(X=0)] ))", '(( a[b[0]+(X=1)] ))',
+                     '(( a[b[0],X=1] ))', 'echo $a[X=0]', 'unset $x[X=0]', 'test -v ${a}[X=0]', 'echo a$(printf 0)[X=0]',
+                     'x=$(f a[X=0])', 'a["X=0"]=v', ': ${a["X=0"]}', 'a["i++"]=v', 'a=(["X=0"]=v)', "unset a['X=0']",
+                     'y=0; b=([${y:-]}+(X=0)]=v)', "a=([$(printf 0 ']')+(X=0)]=v)", 'unset `printf a`[X=0]',
+                     'unset "$1[X=0]"', "unset $'a\\x5bX=0]'", "unset a'[X=0]'", 'unset "a"[X=0]', 'unset a\\[X=0\\]',
+                     "unset 'a'[X=0]", 'unset a"["X=0]', "unset a$'[X=1]'", "unset a$''[X=1]", 'local a$"[X=0]"=1',
+                     "[[ -v a$'[X=1]' ]]", "declare -a 'b=(''[X=1]=v)'", "declare -a 'b=([X=1]''=v)'", "b=(\\[X=1]=v)",
+                     ": 'x$'; unset $'a\\x5bX=1]'",
+                     # 誤って挙がるが、止める側に倒す形（どれも bash は代入しない）。
+                     "awk '{ a[i++] }'", 'echo "a[X=0]"', 'echo ${x:-a[X=0]}', 'x=1 # a[X=0]', "[[ $s =~ x[a-z] ]]",
+                     '[ -n "$x" ] && a[0]=1', "b=(''[X=1]=v)"):
+            with self.subTest(text=text):
+                self.assertIn(text, unsupported_forms(text))
+        for text, line in (('a[X<<=1]=v\nY=2', 'a[X<<=1]=v'), (': ${a[\nX=0]}', ': ${a['),
+                           ('echo ${a[$(echo 0 # ]\n)+ (X=0)]}', 'echo ${a[$(echo 0 # ]'),
+                           (': <<EOF\n${a[X=0]}\nEOF', '${a[X=0]}'), ('a=(\n[X=0]=v\n)', '[X=0]=v'),
+                           ('a=([X=0\n]=v)', 'a=([X=0'), (': <<EOF\n# ${a[X=0]}\nEOF', '# ${a[X=0]}'),
+                           (': <<EOF\n  # ${a[X=0]}\nEOF', '# ${a[X=0]}'),
+                           # コメントとして読まれない # の行（${…} の中、複数行の "…" の中）は読む。
+                           (': ${v:-\n# ${a[X=1]}\n}', '# ${a[X=1]}'), (': ${x:-\n#${a[X=0]}\n}', '#${a[X=0]}'),
+                           ('echo "x\n# ${a[X=0]}\n"', '# ${a[X=0]}'),
+                           # 内側の ] や、コメントの中の ] で閉じて見える配列の要素と、行をまたぐ $'…'。
+                           ('c=([b[0]+(X=7)\n]=v)', 'c=([b[0]+(X=7)'), ('b=([0$( : # ]\n)+(X=1)]=v)', ')+(X=1)]=v)'),
+                           ("unset $'a\\x5bX=\n7]'", "unset $'a\\x5bX=")):
+            with self.subTest(text=text):
+                self.assertIn(line, unsupported_forms(text))
+        self.assertEqual(unsupported_forms('a[i++]=1; b[j++]=2'), ['a[i++]=1; b[j++]=2'])
+
+    def test_simple_subscripts_not_reported(self):
+        for text in ('a[i]=1', 'm[k]=v', 'a[-1]=v', 'echo ${a[0]} ${a[@]} ${#a[*]} ${a[-1]} ${a[$i]} ${a[${i}]} ${!t[@]}',
+                     'arr=([0]=a [1]=b)', 'arr+=([k]=v)', 'b=([X=0])', 'b=("[X=0]")', 'arr=(a b)', '(( a[0] == 1 ))',
+                     '(( a[i] <= 2 ))', '(( a1[0]++ ))', '# a[i++]', '  # ${a[X=0]}', '# c \\\na[i]=1', '[ "$a" = b ]',
+                     '[[ -n x ]] && a[0]=1', '[[ $x =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]', "grep -E '^C=1[[:space:]]*$'",
+                     "grep 'x$' f", "jq '.[] | to_entries[]'", "python3 -c 'print(d[\"hash\"], sys.argv[1:4])'",
+                     "x=${v//[^a-z]/}", 'echo $[D5=1]', "printf '... [y/N] '", 'echo "[INFO] x"', "nl=$'\\n' tab=$'\\t'",
+                     "cat <<'PY'\nre.fullmatch(r'[0-9a-f]{64}', d['h'])\nx[i+1]\nPY", ": <<'EOF'\na[i++]\nEOF",
+                     'cat <<\\EOF\n${a[X=0]}\nEOF', ": <<OUT\n$(: <<'IN'\na[i++]\nIN\n)\nOUT", 'f() {\n  # ${a[X=0]}\n  :\n}',
+                     'x=$(\n  # a[i++]\n  :)', 'echo "[OK] x"', "tr '[:upper:]' '[:lower:]'",
+                     ': <<OUT\n$(\n  # a[i++]\n  :\n)\nOUT', ": <<'EOF' # comment \\\na[i++]\nEOF", ': \\\n# a[i++]'):
+            with self.subTest(text=text):
+                self.assertEqual(unsupported_forms(text), [])
+
 
 class C3cInternalNamesTests(unittest.TestCase):
     """c3c の冒頭の一覧（export -n \\ の文）が、c3c が代入していて export していない名前と一致する（#292）。"""
@@ -987,8 +1120,9 @@ class C3cInternalNamesTests(unittest.TestCase):
         # let・getopts・select・coproc・eval・source・.・wait -p と、コマンド名・printf の最初の引数・read や mapfile の
         # 選択肢の位置が展開（"$cmd"・"$o" など）の形と、語の中の行の継続（`pr\<改行>intf` のように \ の前が空白でない
         # もの。コメントや単一引用の中でも挙げる）と、bash 5.3 の ${ コマンド; }・${| コマンド; }（区切りを引用していない
-        # ヒアドキュメントの本文の中も）は、取り出しが代入先を読まない。c3c に足したら、
-        # 取り出しを広げるか、一覧に手で足すかを人が決める。
+        # ヒアドキュメントの本文の中も）は、取り出しが代入先を読まない。区切りを字句で確かめられないヒアドキュメント、単純でない
+        # 添字（引用の中も）、境に引用の欠片を貼った添字、$'…' の中の逃がし（#296。保証の範囲はファイル冒頭の説明）も同じ。
+        # c3c に足したら、取り出しを広げるか、一覧に手で足すかを人が決める。
         self.assertEqual(unsupported_forms(self.text), [])
 
 

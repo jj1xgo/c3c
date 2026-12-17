@@ -29,6 +29,8 @@ REDIRECTIONS = ('&>>', '&>', '<<<', '<<-', '<<', '>>', '>&', '<&', '<>', '>|', '
 ARITH_ASSIGNMENT = re.compile(r'(?<![\w$])(' + NAME + r')\s*(?:\[[^\]]*\])?\s*(?:<<=|>>=|[-+*/%&|^]=|(?<![=!<>])=(?!=))')
 ARITH_INCREMENT = re.compile(r'(?:\+\+|--)\s*(' + NAME + r')|(?<![\w$])(' + NAME + r')\s*(?:\[[^\]]*\])?\s*(?:\+\+|--)')
 PARAM_ASSIGNMENT = re.compile(r'(' + NAME + r')(?:\[[^\]]*\])?:?=')
+# ヒアドキュメントの区切りの語として認める形。取り出しの引用の外し方と bash の読みが一致する形だけにする。
+HEREDOC_WORD = re.compile(r'''(?:[^\s;&|<>()$`'"\\]|'[^'"$`\\\t]*'|"[^"'$`\\\t]*"|\\[^\n'"\\$`\t])*(?=[ \t;&|()]|[<>](?!\()|$)''')
 
 # 一覧に入れてはいけない名前（利用者の環境から podman・compose に渡る名前）。
 # podman・compose のほか、git・gh・ssh・Codex・Claude Code が読む名前も含める。
@@ -102,6 +104,8 @@ class _Parser:
         self.commands = []
         self.extra = set()
         self.funsubs = []  # ${ コマンド; }・${| コマンド; } の位置（中の代入は読まない）
+        self.heredoc_bodies = []  # 読んだ本文ごとの (body_start, body_end, 区切りを引用したか)
+        self.comments = []  # コメントとして読み飛ばした # の位置
 
     # --- 字句 -------------------------------------------------------------
 
@@ -135,6 +139,7 @@ class _Parser:
                 inner = _Parser(s[body_start:body_end])
                 inner.expansions()
                 self.merge(inner, body_start)
+            self.heredoc_bodies.append((body_start, body_end, quoted))
         self.heredocs = []
 
     def merge(self, inner, offset):
@@ -145,6 +150,8 @@ class _Parser:
             self.commands.append((pos + offset, words))
         self.extra |= inner.extra
         self.funsubs += [pos + offset for pos in inner.funsubs]
+        self.heredoc_bodies += [(begin + offset, end + offset, quoted) for begin, end, quoted in inner.heredoc_bodies]
+        self.comments += [pos + offset for pos in inner.comments]
 
     def next_token(self):
         """('word', _Word)・('op', 演算子)・None（終わり）を返す。リダイレクトは読み捨てる。"""
@@ -158,6 +165,7 @@ class _Parser:
             elif s.startswith('\\\n', self.i):
                 self.i += 2
             elif c == '#':
+                self.comments.append(self.i)
                 end = s.find('\n', self.i)
                 self.i = len(s) if end < 0 else end
             elif c == '\n':
@@ -538,7 +546,63 @@ def _analyze(text):
     unsupported.extend(line_of(pos) for pos in _in_word_continuations(text))
     # bash 5.3 の ${ コマンド; }・${| コマンド; } は今のシェルで走るので、中の代入が残る。取り出しは中を読まない。
     unsupported.extend(line_of(pos) for pos in parser.funsubs)
+    unsupported.extend(_unread_lines(text, parser.heredoc_bodies, parser.comments))
     return assigned, exported, dynamic, unsupported, prefixed
+
+
+def _has_unread_heredoc(line):
+    """論理行に、区切りの語を字句で確かめられないヒアドキュメントがあるか。"""
+    for match in re.finditer(r'<<(?!<)-?', line):
+        if line[match.start() - 1:match.start()] == '<':
+            # ヒアストリングの <<< の後ろの 2 字。\<<< は \< と << に分かれるので挙げる。
+            before = line[:match.start() - 1]
+            if (len(before) - len(before.rstrip('\\'))) % 2:
+                return True
+            continue
+        pos = match.end()
+        while pos < len(line) and line[pos] in ' \t':
+            pos += 1
+        if not HEREDOC_WORD.match(line, pos):
+            return True
+    return False
+
+
+def _unread_lines(text, heredoc_bodies, comments):
+    """論理行の字面を見て、読めない形を含む行（最初の物理行）を本文の順に返す。
+
+    飛ばすのは、区切りを引用したヒアドキュメントの本文と、取り出しがコメントとして読んだ # で始まる行だけ。
+    行末の \ が奇数個の行は次の行とつなぐ。ただし、コメントのある行と、次の行が飛ばす行のときはつながない。"""
+    lines = text.split('\n')
+    starts = [0] + [m.end() for m in re.finditer('\n', text)]
+    positions = sorted(comments)
+    comment_set = set(positions)
+
+    def skipped(n):
+        line, start = lines[n], starts[n]
+        if any(quoted and begin <= start < end for begin, end, quoted in heredoc_bodies):
+            return True
+        stripped = line.lstrip(' \t')
+        return stripped.startswith('#') and start + len(line) - len(stripped) in comment_set
+
+    def has_comment(n):
+        k = bisect.bisect_left(positions, starts[n])
+        return k < len(positions) and positions[k] < starts[n] + len(lines[n])
+
+    found = []
+    n = 0
+    while n < len(lines):
+        if skipped(n):
+            n += 1
+            continue
+        first, logical = n, lines[n]
+        while ((len(lines[n]) - len(lines[n].rstrip('\\'))) % 2 and not has_comment(n)
+               and n + 1 < len(lines) and not skipped(n + 1)):
+            n += 1
+            logical = logical[:-1] + lines[n]
+        n += 1
+        if _has_unread_heredoc(logical):
+            found.append(lines[first].strip())
+    return found
 
 
 def _in_word_continuations(text):
@@ -825,6 +889,48 @@ class ShellNameExtractionTests(unittest.TestCase):
         text = ': <<-EOF\n\tE\\\n\tOF\nX3=after\nEOF'
         self.assertEqual(assigned_names(text), set())
         self.assertIn('E\\', unsupported_forms(text))  # 語の中の継続としては今までどおり挙がる
+
+    def test_heredoc_delimiters_with_expansions_are_reported(self):
+        # 区切りの語に $ か ` があるか、語の終わりが決まらないと、取り出しは区切りを正しく読めない（${P:-"E"} は字面のまま
+        # 区切りになり本文は展開される。$'EOF' の区切りは EOF）。論理行の字面で探して挙げる（算術や $(…) の中も）。
+        for text, line in ((': <<${P:-"E"}\n${ X1=1; } ${X2:=v}\n${P:-"E"}\nX3=after', ': <<${P:-"E"}'),
+                           (": <<$'EOF'\n${Q1:=v}\nEOF\nX3=after", ": <<$'EOF'"),
+                           (': <<-"$D"\n\tx\n\t$D', ': <<-"$D"'),
+                           (': <<`echo E`\nx\n`echo E`', ': <<`echo E`'),
+                           ('cat <<$E >f\nx\n$E', 'cat <<$E >f'),
+                           ("echo $(( $(cat <<$'EOF'\n1\nEOF\n) ))", "echo $(( $(cat <<$'EOF'"),
+                           ('cat << \\\n$E\nx\n$E', 'cat << \\'),
+                           (": <<'A '$'B'\nfoo\nA B\nY=1", ": <<'A '$'B'"),
+                           (": <<=$'B'\nfoo\n=B\nY=1", ": <<=$'B'"),
+                           (": <<A\\ $'B'\nfoo\nA B\nY=1", ": <<A\\ $'B'"),
+                           (": <<'EO\nF'\nx", ": <<'EO"),
+                           # 取り出しは引用符と \ をすべて消して区切りにするので、bash と読みが食い違う（後ろの X=1 を本文とみなす）。
+                           (': <<\'A"B\'\nA"B\nX=1', ': <<\'A"B\''), (": <<\"a'b\"\na'b\nX=1", ": <<\"a'b\""),
+                           (': <<A\\\\B\nA\\B\nX=1', ': <<A\\\\B'), (': <<\\\\\nbody\n\\\nX=1', ': <<\\\\'),
+                           (': <<\\$E\n$E\nX=1', ': <<\\$E'), (": <<-'\tE'\n\tE\nX=1", ": <<-'\tE'"),
+                           # 語の途中の <( は語の終わりでない。\< の後ろの << はヒアドキュメント。
+                           (': <<E<(printf F)\nbody\nE<(printf F)\nX=1', ': <<E<(printf F)'),
+                           (": <<A<(true)$'B'\nA<(true)B\nX=1", ": <<A<(true)$'B'"), (": \\<<<$'E'\nE\nX=1", ": \\<<<$'E'"),
+                           # 誤って挙がるが、止める側に倒す形（算術のシフト）。
+                           ('(( x <<=$y ))', '(( x <<=$y ))'),
+                           ('echo $(( 1 << $n ))', 'echo $(( 1 << $n ))')):
+            with self.subTest(text=text):
+                self.assertIn(line, unsupported_forms(text))
+
+    def test_heredoc_delimiters_not_reported(self):
+        for text in ('cat <<<"$x"', "cat <<< $'a'", 'cat <<EOF\n$x\nEOF', "cat <<'EOF'\n$x\nEOF", 'cat <<-EOF\n\t$x\n\tEOF',
+                     '(( x <<= 2 ))', '(( x <<= $y ))', '# cat <<$E', 'f() {\n  # cat <<$E\n  :\n}', 'cat <<"E F"\nx\nE F',
+                     # コメントの中の \ ではつながず、飛ばす行（引用した本文・コメントの行）にもつながない。
+                     ": <<'EOF' # comment \\\ncat <<$E\nEOF", ': \\\n# cat <<$E',
+                     'cat <<EOF>f\nx\nEOF', 'cat <<\\EOF\nx\nEOF', 'cat <<E"O"F\nx\nEOF'):
+            with self.subTest(text=text):
+                self.assertEqual(unsupported_forms(text), [])
+
+    def test_unread_lines_report_each_logical_line_once(self):
+        # 1 つの論理行は最初の物理行で 1 回だけ。同じ字面の行が 2 か所にあれば 2 回。
+        self.assertEqual(unsupported_forms('cat <<$A <<$B\nx\n$A\ny\n$B'), ['cat <<$A <<$B'])
+        self.assertEqual(unsupported_forms('x=1 \\\n  cat <<$E\nb\n$E'), ['x=1 \\'])
+        self.assertEqual(unsupported_forms('cat <<$E\n$E\ncat <<$E\n$E'), ['cat <<$E', 'cat <<$E'])
 
 
 class C3cInternalNamesTests(unittest.TestCase):

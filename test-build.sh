@@ -25,9 +25,23 @@ log() {
   echo "$@" | tee -a "$LOG_FILE"
 }
 
+# unittest の検査は -v で呼び、skip になった試験の名前と理由を検査の行の下に端末にも出す
+# （ログは CI が失敗したときしか出さないので、成功した run でも skip と理由が見えるように。#323）。
+# 拾うのは unittest の結果の形（試験の識別子で始まる行）だけ。試験の出力が混じって拾えなかった
+# skip は、分かる範囲で、集計の skipped=N との件数の差か、集計の行を読めない旨の行で知らせる。
+# 出力の文字から拾うので、取りこぼしや取り違えはありうる（試験自身が結果や集計の行と同じ形の文を
+# 出すとき、docstring の 1 行目がその形のときなど）。「skip:」の行が無いことは、skip が無かった
+# ことの保証にはならない（README と同じ。#323）。
 check() {
   local desc="$1"; shift
   local output status
+  local arg prev="" is_unittest=0
+  for arg in "$@"; do
+    if [ "$prev" = "-m" ] && [ "$arg" = "unittest" ]; then
+      is_unittest=1
+    fi
+    prev="$arg"
+  done
   output=$("$@" 2>&1) && status=0 || status=$?
   if [ "$status" -eq 0 ]; then
     printf "  %-52s[PASS]\n" "$desc" | tee -a "$LOG_FILE"
@@ -36,6 +50,41 @@ check() {
     printf "  %-52s[FAIL]\n" "$desc" | tee -a "$LOG_FILE"
     FAIL=$((FAIL + 1))
   fi
+  printf "%s\n" "$output" | awk -v is_unittest="$is_unittest" '
+    BEGIN {
+      id = "^[A-Za-z_][A-Za-z0-9_]* \\([A-Za-z0-9_.]+\\)( \\(.*\\))?"
+      # 理由は repr で出るので、\047 を含む理由は二重引用符で囲まれる
+      skipped = " \\.\\.\\. skipped (\047.*\047|\".*\")$"
+    }
+    {
+      line = $0
+      gsub(/\033\[[0-9;]*m/, "", line)
+      sub(/^[ \t]+/, "", line)
+      if (line ~ (id skipped)) {
+        found[++n] = line
+        count++
+      } else if (line ~ skipped && previous ~ (id "$")) {
+        found[++n] = previous
+        found[++n] = line
+        count++
+      }
+      if (line ~ /^(OK|FAILED)( \(.*\))?$/) {
+        summary = line
+      }
+      previous = line
+    }
+    END {
+      if (!is_unittest) exit
+      for (i = 1; i <= n; i++) print "    skip: " found[i]
+      if (summary == "") {
+        print "    skip: unittest の集計の行を読めない（skip の有無は全文のログで見る）"
+        exit
+      }
+      expected = 0
+      if (match(summary, /skipped=[0-9]+/)) expected = substr(summary, RSTART + 8, RLENGTH - 8) + 0
+      if (expected != count + 0) print "    skip: unittest の集計では " expected " 件の skip、拾えたのは " count + 0 " 件（全文はログ）"
+    }
+  ' | tee -a "$LOG_FILE"
   printf "%s\n" "$output" >> "$LOG_FILE"
 }
 
@@ -1164,25 +1213,26 @@ run_launcher_tests() {
   run_instruction_mount_launcher_tests
   run_home_mount_launcher_tests
   run_ipv6_launcher_tests
-  check "IPv6 のルール・entrypoint テスト" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_ipv6_*.py"
-  check "通信待ちの上限・再試行・スナップショット保護" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_network_timeouts.py"
-  check "外部の APT 取得元の鍵の照合（指紋の集合・形式・失敗時に書かない・https だけ）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_install_apt_sources.py"
-  check "upgrade の層の前後の境界のファイルの照合" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_check_boundary_files.py"
-  check "定期更新の診断状態・ログ上限" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_refresh_monitor.py"
-  check "コンテナ側のファイルが旧名のパス・env キー・label を参照しない（改名 第 2 段）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_container_paths.py"
-  check "lint の Markdown のアンカーの検査（GitHub の見出しの id・重複の番号・コードの中を読まない・相対パス・外のリンクを見ない）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_md_anchors.py"
-  check "欠落プロジェクトの限定清掃・残存イメージ診断" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_project_images.py"
-  check "旧 state の検出と案内（読まない・移さない・消さない、mv -T の案内）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_legacy_state.py"
-  check "Claude project 設定ゲート helper（全体 hash・停止条件・判定不能・verify）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_audit.py"
-  check "launcher の検査用コンテナと起動の身元情報（.c3c の途中の変更・symlink の張り替えの検出）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_launch_preflight.py"
-  check "Claude の project 設定ゲート（対象判定・label・preflight・TOFU 承認・atomic 記録・env 非参照・clean）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_launch.py"
-  check "c3c の内部の変数の名前の一覧（代入される名前との一致・親の名前を含めない・#292）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_c3c_internal_names.py"
-  check "c3c 入口（symlink 解決・旧名 symlink の同一契約・parser・CLI 無指定は Claude・本 run 終了コード保持・残った記録の案内と全消し）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_c3c_launch.py"
-  check "設定ディレクトリの選択（.c3c/旧名/なし/二重配置/型不正・symlink、check の継続と無書込、clean の独立、新旧配置の hash 同一）と Node/Codex の既定ビルド入力（同梱 default・project pin・空 opt-out・npm WARNING）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_c3c_config.py"
-  check "entrypoint（CC_AGENT は claude だけ・記録の置き場・秘密の export・Claude の起動引数・compose との契約）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_entrypoint.py"
-  check "entrypoint の Claude project 設定ゲート（preflight の fd3 分離・enum・再照合・TTY 確認・秘密より前）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_entrypoint.py"
-  check "Codex 同梱 bubblewrap の解決（npm の nested/hoisted/legacy・x64/arm64・欠落/実行不能/target 外/help 4 項目の fail-closed）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_bwrap.py"
-  check "Codex 起動口（同梱 bubblewrap の PATH 先頭化・冪等・空 PATH・引数と終了コードの透過・欠落/dangling/実行不能の fail-closed・Dockerfile.claude との固定値一致）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_launcher.py"
+  check "IPv6 のルール・entrypoint テスト" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_ipv6_*.py" -v
+  check "通信待ちの上限・再試行・スナップショット保護" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_network_timeouts.py" -v
+  check "外部の APT 取得元の鍵の照合（指紋の集合・形式・失敗時に書かない・https だけ）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_install_apt_sources.py" -v
+  check "upgrade の層の前後の境界のファイルの照合" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_check_boundary_files.py" -v
+  check "定期更新の診断状態・ログ上限" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_refresh_monitor.py" -v
+  check "コンテナ側のファイルが旧名のパス・env キー・label を参照しない（改名 第 2 段）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_container_paths.py" -v
+  check "lint の Markdown のアンカーの検査（GitHub の見出しの id・重複の番号・コードの中を読まない・相対パス・外のリンクを見ない）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_md_anchors.py" -v
+  check "欠落プロジェクトの限定清掃・残存イメージ診断" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_project_images.py" -v
+  check "旧 state の検出と案内（読まない・移さない・消さない、mv -T の案内）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_legacy_state.py" -v
+  check "Claude project 設定ゲート helper（全体 hash・停止条件・判定不能・verify）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_audit.py" -v
+  check "launcher の検査用コンテナと起動の身元情報（.c3c の途中の変更・symlink の張り替えの検出）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_launch_preflight.py" -v
+  check "Claude の project 設定ゲート（対象判定・label・preflight・TOFU 承認・atomic 記録・env 非参照・clean）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_launch.py" -v
+  check "c3c の内部の変数の名前の一覧（代入される名前との一致・親の名前を含めない・#292）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_c3c_internal_names.py" -v
+  check "c3c 入口（symlink 解決・旧名 symlink の同一契約・parser・CLI 無指定は Claude・本 run 終了コード保持・残った記録の案内と全消し）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_c3c_launch.py" -v
+  check "設定ディレクトリの選択（.c3c/旧名/なし/二重配置/型不正・symlink、check の継続と無書込、clean の独立、新旧配置の hash 同一）と Node/Codex の既定ビルド入力（同梱 default・project pin・空 opt-out・npm WARNING）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_c3c_config.py" -v
+  check "entrypoint（CC_AGENT は claude だけ・記録の置き場・秘密の export・Claude の起動引数・compose との契約）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_entrypoint.py" -v
+  check "entrypoint の Claude project 設定ゲート（preflight の fd3 分離・enum・再照合・TTY 確認・秘密より前）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_claude_project_entrypoint.py" -v
+  check "Codex 同梱 bubblewrap の解決（npm の nested/hoisted/legacy・x64/arm64・欠落/実行不能/target 外/help 4 項目の fail-closed）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_bwrap.py" -v
+  check "Codex 起動口（同梱 bubblewrap の PATH 先頭化・冪等・空 PATH・引数と終了コードの透過・欠落/dangling/実行不能の fail-closed・Dockerfile.claude との固定値一致）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_launcher.py" -v
+  check "test-build.sh の check() が unittest の skip（試験の名前と理由）を端末に出す（#323）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_test_build_check.py" -v
   check "lint の compose config 検査（provider 差: 短縮 / long syntax、:ro と TTY 無効）" bash "${SCRIPT_DIR}/tests/test-lint-compose-checks.sh"
   check "lint の ruff の検査（無い・必須・版違い・版の読み取り・引数・終了コード・対象の集め方・配線）" bash "${SCRIPT_DIR}/tests/test-lint-ruff.sh"
   check "lint の公開の文書のホストのパスの検査（決め打ちの形・行ごと・未追跡も見る・gitignore と外と symlink は見ない・自分を引用しても当たらない・git の外と読めないときは落ちる・配線）" bash "${SCRIPT_DIR}/tests/test-lint-public-host-paths.sh"

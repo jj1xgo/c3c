@@ -114,8 +114,6 @@ class _Parser:
                 end = s.find('\n', self.i)
                 end = len(s) if end < 0 else end
                 line = s[self.i:end]
-                if strip_tabs:
-                    line = line.lstrip('\t')
                 if joined is None:
                     body_end = self.i
                     joined = ''
@@ -126,7 +124,8 @@ class _Parser:
                     # bash は行末の \<改行> を消して次の行とつないでから、区切りと比べる。
                     joined = joined[:-1]
                     continue
-                if joined == delimiter:
+                # <<- の先頭のタブは、行の継続をつないだ後に除く（bash と同じ順）。
+                if (joined.lstrip('\t') if strip_tabs else joined) == delimiter:
                     break
                 joined = None
                 body_end = min(self.i, len(s))
@@ -740,6 +739,8 @@ class ShellNameExtractionTests(unittest.TestCase):
             (': <<EOF\n$[D5=1]\nEOF', {'D5'}),
             ('echo $[ a == b ]', set()),
             ('# c \\\nC1=1', {'C1'}),
+            (': <<-EOF\n\t\\\n\tEOF\nX6=a', {'X6'}),
+            (': <<-EOF\n\\\n\t\tEOF\nX7=a', {'X7'}),
         ]
         for text, expected in cases:
             with self.subTest(text=text):
@@ -818,6 +819,12 @@ class ShellNameExtractionTests(unittest.TestCase):
         for name in ('name', 'BUILD', 'COMPOSE_OVERRIDE_ARGS'):
             with self.subTest(name=name):
                 self.assertFalse(is_parent_name(name))
+
+    def test_heredoc_tab_strip_after_joining(self):
+        # bash は <<- の本文で、行末の \ でつないでから先頭のタブを除く（<タブ>E\<改行><タブ>OF は E<タブ>OF で区切りでない）。
+        text = ': <<-EOF\n\tE\\\n\tOF\nX3=after\nEOF'
+        self.assertEqual(assigned_names(text), set())
+        self.assertIn('E\\', unsupported_forms(text))  # 語の中の継続としては今までどおり挙がる
 
 
 class C3cInternalNamesTests(unittest.TestCase):

@@ -823,6 +823,22 @@ launcher_physical_dir() {
   printf '%s\n' "$d"
 }
 
+# 引数が空でなく、ASCII の英数字と / . _ - + @ % , ~ = だけでできていれば rc 0。それ以外（空白・:・$・
+# 引用符・改行・ASCII でない文字など）は rc 1。何も出さない。試験は置き場のパスを PATH・引用なしの
+# ヒアドキュメント・単一引用の中の式に入れるので、壊しうる文字は入口で断る。ロケールと nocasematch
+# に左右されないように、local LC_ALL=C にし、範囲を使わず文字を並べる（#288 の PR 後レビュー）。
+launcher_tmp_safe_chars() {
+  local LC_ALL=C
+  [[ -n "$1" && "$1" != *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._+@%,~=-]* ]]
+}
+
+# 引数の、上の文字以外のバイトをそれぞれ ? に置き換えて 1 行で出す。log() は echo なので、xpg_echo の
+# ときに \ や改行が解かれて理由の行が割れないようにする（#288 の PR 後レビュー）。
+launcher_tmp_display() {
+  local LC_ALL=C
+  printf '%s\n' "${1//[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\/._+@%,~=-]/?}"
+}
+
 # 正規化済みのパスが、コンテナの固定のマウント先と一致するかその配下なら rc 0
 # （c3c の plugins_alias_target() の規則 4 と同じ 4 つ。#288）。
 launcher_tmp_in_fixed_mount() {
@@ -835,8 +851,8 @@ launcher_tmp_in_fixed_mount() {
   return 1
 }
 
-# ランチャーの段の入口の守り。仮の置き場を作れないか、固定のマウント先の配下なら、
-# 理由を出して FAIL を 1 件数え rc 1（c3c の WARNING が試験の前提と合わないため。#288）。
+# ランチャーの段の入口の守り。仮の置き場を作れないか、実体のパスに試験が扱えない文字があるか、
+# 固定のマウント先の配下なら、理由を出して FAIL を 1 件数え rc 1（c3c の WARNING が試験の前提と合わないため。#288）。
 launcher_tmp_root_guard() {
   local raw dir="" status=1
   if raw=$(mktemp -d); then
@@ -847,6 +863,11 @@ launcher_tmp_root_guard() {
   fi
   if [[ $status -ne 0 ]]; then
     log "  [FAIL] ランチャーの試験の仮の置き場を作れません（TMPDIR=${TMPDIR:-未設定}）。ランチャーの段の試験は走らせません。"
+    FAIL=$((FAIL + 1))
+    return 1
+  fi
+  if ! launcher_tmp_safe_chars "$dir"; then
+    log "  [FAIL] ランチャーの試験の仮の置き場の実体（$(launcher_tmp_display "$dir")。扱えない文字は ? で示す）に、試験が扱えない文字があります（使えるのは ASCII の英数字と / . _ - + @ % , ~ =）。TMPDIR=/tmp で実行してください。ランチャーの段の試験は走らせません。"
     FAIL=$((FAIL + 1))
     return 1
   fi
@@ -862,14 +883,21 @@ launcher_tmp_root_guard() {
 # 動的スコープにより、ヘルパーは呼び出し側の local へ代入する）。
 # 仮の置き場は実体のパスにし、先頭の / を 1 つにする（c3c は実体のパスを出し、先頭 // を拒むので、
 # TMPDIR の綴りに試験の照合を左右させない。#288）。
+# 実体のパスに試験が扱えない文字があれば止める。止まるときは finish_by_result でスクリプト全体を
+# 終える（後ろの段と後片付けは走らない。#288 の PR 後レビュー）。
 launcher_sandbox_init() {
-  local raw
+  local raw="" reason=""
   if ! raw=$(mktemp -d) || ! root=$(launcher_physical_dir "$raw"); then
+    reason="仮の置き場を作れません（TMPDIR=${TMPDIR:-未設定}）"
+  elif ! launcher_tmp_safe_chars "$root"; then
+    reason="仮の置き場の実体（$(launcher_tmp_display "$root")。扱えない文字は ? で示す）に、試験が扱えない文字があります（使えるのは ASCII の英数字と / . _ - + @ % , ~ =）。TMPDIR=/tmp で実行してください"
+  fi
+  if [[ -n "$reason" ]]; then
     # 空や cwd の root で先へ進むと "$root/bin" が /bin になり、後片付けの rm -rf が別の場所を消しうる。
     if [[ -n "$raw" ]]; then
       rmdir -- "$raw" || true
     fi
-    log "  [FAIL] launcher_sandbox_init: 仮の置き場を作れません（TMPDIR=${TMPDIR:-未設定}）"
+    log "  [FAIL] launcher_sandbox_init: $reason"
     FAIL=$((FAIL + 1))
     finish_by_result
   fi

@@ -812,6 +812,51 @@ run_config_ro_tests() {
 # CI でも回せる）。HOME を一時ディレクトリに向けることで、既定の基点（$HOME/.claude）・
 # 起動台帳・MCP 承認記録がすべて一時領域に閉じ、実環境を汚さない。
 #
+# ディレクトリの実体のパスを、先頭の / を 1 つにして 1 行で出す。空の引数と失敗は
+# 何も出さず rc 1（c3c は実体のパスを出し、先頭 // を拒むので、試験の側も合わせる。#288）。
+launcher_physical_dir() {
+  [[ -n "$1" ]] || return 1
+  local d
+  d=$(CDPATH='' cd -P -- "$1" >/dev/null && pwd -P) || return 1
+  while [[ $d == //* ]]; do d=${d#/}; done
+  [[ $d == /* ]] || return 1
+  printf '%s\n' "$d"
+}
+
+# 正規化済みのパスが、コンテナの固定のマウント先と一致するかその配下なら rc 0
+# （c3c の plugins_alias_target() の規則 4 と同じ 4 つ。#288）。
+launcher_tmp_in_fixed_mount() {
+  local fixed
+  for fixed in /workspace /data /shared /home/node; do
+    if [[ "$1" == "$fixed" || "$1" == "$fixed"/* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# ランチャーの段の入口の守り。仮の置き場を作れないか、固定のマウント先の配下なら、
+# 理由を出して FAIL を 1 件数え rc 1（c3c の WARNING が試験の前提と合わないため。#288）。
+launcher_tmp_root_guard() {
+  local raw dir="" status=1
+  if raw=$(mktemp -d); then
+    if dir=$(launcher_physical_dir "$raw"); then
+      status=0
+    fi
+    rmdir -- "$raw" || true
+  fi
+  if [[ $status -ne 0 ]]; then
+    log "  [FAIL] ランチャーの試験の仮の置き場を作れません（TMPDIR=${TMPDIR:-未設定}）。ランチャーの段の試験は走らせません。"
+    FAIL=$((FAIL + 1))
+    return 1
+  fi
+  if launcher_tmp_in_fixed_mount "$dir"; then
+    log "  [FAIL] ランチャーの試験の仮の置き場（$dir）が、コンテナの固定のマウント先（/workspace・/data・/shared・/home/node）の配下にあります。c3c はここで plugin の別名の WARNING を出すため、試験の前提と合いません。TMPDIR=/tmp で実行してください。ランチャーの段の試験は走らせません。"
+    FAIL=$((FAIL + 1))
+    return 1
+  fi
+}
+
 # 各テスト関数は `local root bin home proj out rc before_ctx` を宣言してから
 # launcher_sandbox_init を呼び、最後に launcher_sandbox_cleanup を呼ぶ（bash の
 # 動的スコープにより、ヘルパーは呼び出し側の local へ代入する）。
@@ -1206,6 +1251,7 @@ prepare_claude_json_mountpoint; echo "rc=$?"' _ "$n_base" 2>/dev/null) || true
 # 入口を増やしたときに一方からだけ新テストが漏れる）。
 run_launcher_tests() {
   log "## ランチャー（c3c）のガード検証（ダミー podman、実 podman 不要）"
+  launcher_tmp_root_guard || { log ""; return; }
   run_config_ro_launcher_tests
   run_claude_json_launcher_tests
   run_project_dir_launcher_tests
@@ -1233,6 +1279,7 @@ run_launcher_tests() {
   check "Codex 同梱 bubblewrap の解決（npm の nested/hoisted/legacy・x64/arm64・欠落/実行不能/target 外/help 4 項目の fail-closed）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_bwrap.py" -v
   check "Codex 起動口（同梱 bubblewrap の PATH 先頭化・冪等・空 PATH・引数と終了コードの透過・欠落/dangling/実行不能の fail-closed・Dockerfile.claude との固定値一致）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_codex_launcher.py" -v
   check "test-build.sh の check() が unittest の skip（試験の名前と理由）を端末に出す（#323）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_test_build_check.py" -v
+  check "試験の仮の置き場の正規化・固定のマウント先の判定・ランチャーの段の入口の守り（#288）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_test_build_tmp_root.py" -v
   check "lint の compose config 検査（provider 差: 短縮 / long syntax、:ro と TTY 無効）" bash "${SCRIPT_DIR}/tests/test-lint-compose-checks.sh"
   check "lint の ruff の検査（無い・必須・版違い・版の読み取り・引数・終了コード・対象の集め方・配線）" bash "${SCRIPT_DIR}/tests/test-lint-ruff.sh"
   check "lint の公開の文書のホストのパスの検査（決め打ちの形・行ごと・未追跡も見る・gitignore と外と symlink は見ない・自分を引用しても当たらない・git の外と読めないときは落ちる・配線）" bash "${SCRIPT_DIR}/tests/test-lint-public-host-paths.sh"

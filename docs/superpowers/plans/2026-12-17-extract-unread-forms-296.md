@@ -424,3 +424,4 @@ handover skill（`~/.agents/skills/handover/SKILL.md`）で、PR 後の二重レ
 
 区分: 通常（変わるのは試験のファイル `tests/test_c3c_internal_names.py` だけ。c3c 本体・止める条件・権限・秘密・`~/.claude` には触れない。この試験は不変条件〈`docs/development-invariants.md` の #292 の項〉を見張るが、変更は見張りを締める向きだけで、緩めれば c3c の試験で止まる。計画レビューと PR 後の二重レビューを行い、PR 前の正式なレビューはない）
 推奨実装: Sonnet（判定順の 1〜5 に当たらない。コンテナの中でしか成り立たない作業でなく、`~/.claude` や秘密に触れず、設計判断は設計と計画で済み〈方式・保証の範囲・境に貼った引用の扱いは計画の段で jj1xgo が決め、規則・正規表現・試験の例は計画が確定する。計画レビューで規則に未解消の Critical・Important が残るうちは実装に渡さない〉、ホスト専用でもない。計画が規則・試験の中身・Expected まで決めているので 6 の既定の Sonnet。Opus を推す条件〈不可逆・対外操作、セキュリティ境界〉にも当たらない。push は Task 4 で jj1xgo に確かめる）
+実装: Sonnet（jj1xgo 指定、2026-12-17。handover で新しいセッションに渡し、そのセッションの最初に Sonnet へ切り替える。実行方法は executing-plans）

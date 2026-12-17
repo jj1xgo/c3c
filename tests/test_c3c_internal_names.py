@@ -126,6 +126,7 @@ class _Parser:
         self.funsubs = []  # ${ コマンド; }・${| コマンド; } の位置（中の代入は読まない）
         self.heredoc_bodies = []  # 読んだ本文ごとの (body_start, body_end, 区切りを引用したか)
         self.comments = []  # コメントとして読み飛ばした # の位置
+        self.unread = []  # 読めない形の位置（_analyze がその行を挙げる）
 
     # --- 字句 -------------------------------------------------------------
 
@@ -172,6 +173,7 @@ class _Parser:
         self.funsubs += [pos + offset for pos in inner.funsubs]
         self.heredoc_bodies += [(begin + offset, end + offset, quoted) for begin, end, quoted in inner.heredoc_bodies]
         self.comments += [pos + offset for pos in inner.comments]
+        self.unread += [pos + offset for pos in inner.unread]
 
     def next_token(self):
         """('word', _Word)・('op', 演算子)・None（終わり）を返す。リダイレクトは読み捨てる。"""
@@ -227,7 +229,7 @@ class _Parser:
                         continue
                 return ('word', word)
 
-    def read_word(self):
+    def read_word(self, array=True):
         s = self.s
         start = self.i
         clean = []
@@ -254,7 +256,7 @@ class _Parser:
                     read = c
                     self.i += 1
                 clean.append(read)
-            elif c == '(' and ''.join(clean).endswith('=') and ASSIGNMENT_WORD.fullmatch(''.join(clean)):
+            elif array and c == '(' and ''.join(clean).endswith('=') and ASSIGNMENT_WORD.fullmatch(''.join(clean)):
                 # 配列の代入（NAME=(…)・NAME+=(…)）。中の語は数えない（$(…) などは読む）。
                 self.i += 1
                 while (tok := self.next_token()) is not None and tok != ('op', ')'):
@@ -269,22 +271,46 @@ class _Parser:
 
     def skip_conditional(self):
         """`[[` の後ろを `]]` まで読み捨てる。中の (・)・<・>・&&・|| は演算子でなく、=~ の正規表現は代入でない。
-        語の中の $(…)・${…}・算術は read_word が読む。"""
+        語の中の $(…)・${…}・算術は read_word が読む（`[[` の中の NAME=( は配列の代入として読まない）。
+        語の先頭の # は、コメントかを決めずに読めない形に挙げる（=~ の正規表現の括弧の中ではコメントでない）。
+        改行では保留中のヒアドキュメントの本文を読む（bash と同じ）。=~ の右辺は括弧の深さを数え、括弧の中の改行は
+        読めない形に挙げ（bash はそこでヒアドキュメントを読まない）、括弧の中の ]] では閉じない。"""
         s = self.s
+        regex = False  # =~ の右辺を読んでいるか
+        depth = 0  # その中の ( の深さ
         while self.i < len(s):
             c = s[self.i]
-            if c in ' \t\n':
+            if c in ' \t':
                 self.i += 1
+            elif c == '\n':
+                if depth:
+                    self.unread.append(self.i)
+                self.i += 1
+                self.skip_heredocs()
+            elif c == '#':
+                self.unread.append(self.i)
+                start = self.i
+                self.read_word(array=False)
+                if self.i == start:
+                    self.i += 1
             elif s.startswith('\\\n', self.i):
                 self.i += 2
-            elif s.startswith(']]', self.i) and (self.i + 2 == len(s) or s[self.i + 2] in ' \t\n;&|)'):
+            elif not depth and s.startswith(']]', self.i) and (self.i + 2 == len(s) or s[self.i + 2] in ' \t\n;&|)<>'):
                 self.i += 2
                 return
             elif c in '()<>&|;':
+                if regex and c == '(':
+                    depth += 1
+                elif depth and c == ')':
+                    depth -= 1
+                elif not depth and s.startswith(('&&', '||'), self.i):
+                    regex = False
                 self.i += 1
             else:
                 start = self.i
-                self.read_word()
+                word = self.read_word(array=False)
+                if word.raw == '=~':
+                    regex, depth = True, 0
                 if self.i == start:
                     self.i += 1
 
@@ -566,6 +592,7 @@ def _analyze(text):
     unsupported.extend(line_of(pos) for pos in _in_word_continuations(text))
     # bash 5.3 の ${ コマンド; }・${| コマンド; } は今のシェルで走るので、中の代入が残る。取り出しは中を読まない。
     unsupported.extend(line_of(pos) for pos in parser.funsubs)
+    unsupported.extend(line_of(pos) for pos in parser.unread)
     unsupported.extend(_unread_lines(text, parser.heredoc_bodies, parser.comments))
     return assigned, exported, dynamic, unsupported, prefixed
 
@@ -1065,6 +1092,36 @@ class ShellNameExtractionTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(unsupported_forms(text), [])
 
+    def test_conditional_hash_and_pending_heredocs(self):
+        # [[ の中の語の先頭の # は、コメントかを決めずに挙げる（=~ の正規表現の括弧の中ではコメントでない。2026-12-17 jj1xgo 決定）。
+        self.assertEqual(unsupported_forms('[[ -n x\n # c\n]]'), ['# c'])
+        self.assertIn("# Example: $(cat <<'EOF')",
+                      unsupported_forms("a=(0 0)\n[[ -n text\n   # Example: $(cat <<'EOF')\n]]\nunset \"a[X=1]\""))
+        for text in ('[[ "a#" =~ (a|#) ]] && Y=1', '[[ "a#b" =~ a(#)b ]] && Y=1'):
+            with self.subTest(text=text):
+                self.assertEqual(unsupported_forms(text), [text])
+        # [[ の中の改行で、保留中のヒアドキュメントの本文を読む（bash 5.3.15 はどちらも X=1。2 つ目は command substitution の
+        # 閉じないヒアドキュメントの警告を出す）。]] の直後のリダイレクトでも [[ を閉じ、=~ の右辺の括弧の中の ]] では閉じない
+        # （bash 5.3.15 はどちらも X=1）。
+        for text in ("a=(0 0)\n: <<'EOF' && [[ -n x\nbody\nEOF\n]]\nunset \"a[X=1]\"",
+                     "a=(0 0)\n[[ -n $(cat <<'EOF') &&\nbody\nEOF\n-n y ]]\nunset \"a[X=1]\"",
+                     "a=(0 0)\n[[ x ]]>/dev/null\n: <<'OUT'\n$(cat <<'EOF')\nOUT\nunset \"a[X=1]\"\n: <<'EOF'\nfoo\nEOF",
+                     "a=(0 0)\n[[ x =~ (]]|<<'true') ]]\nunset \"a[X=1]\"\ntrue"):
+            with self.subTest(text=text):
+                self.assertEqual(unsupported_forms(text), ['unset "a[X=1]"'])
+        # =~ の右辺の括弧の中の改行は挙げる（bash はそこで保留中のヒアドキュメントを読まない。bash 5.3.15 は X=1）。
+        self.assertIn(": <<'EOF' && [[ x =~ (x|foo",
+                      unsupported_forms("a=(0 0)\n: <<'EOF' && [[ x =~ (x|foo\n${a[X=1]}\nbar) ]]\nbody\nEOF"))
+        # [[ の中では NAME=( を配列の代入として読まない（読むと中の # をコメントとして飛ばす）。
+        self.assertEqual(unsupported_forms('[[ "a=#" =~ a=(#) ]] && Y=1'), ['[[ "a=#" =~ a=(#) ]] && Y=1'])
+        # 語の先頭でない #、]] の後ろのコメント、深さ 0 の && の後ろの組み分けの括弧、=~ の右辺の 1 行で閉じる括弧、
+        # ]] の直後のリダイレクトは挙げない。
+        for text in ('[[ $# -gt 0 && ${#a[@]} -gt 0 && x == a#b && ${x#y} ]]\nY=1', '[[ -n x ]] # c\nY=1',
+                     '[[ $x =~ a && ( -n x\n) ]] && Y=1', '[[ $x =~ ^(a|b)$ || ( -n y ) ]] && Y=1',
+                     '[[ "a" =~ a=(x|y) ]] && Y=1', '[[ -n x ]]>/dev/null\nY=1'):
+            with self.subTest(text=text):
+                self.assertEqual(unsupported_forms(text), [])
+                self.assertEqual(assigned_names(text), {'Y'})
 
 class C3cInternalNamesTests(unittest.TestCase):
     """c3c の冒頭の一覧（export -n \\ の文）が、c3c が代入していて export していない名前と一致する（#292）。"""

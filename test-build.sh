@@ -860,8 +860,20 @@ launcher_tmp_root_guard() {
 # 各テスト関数は `local root bin home proj out rc before_ctx` を宣言してから
 # launcher_sandbox_init を呼び、最後に launcher_sandbox_cleanup を呼ぶ（bash の
 # 動的スコープにより、ヘルパーは呼び出し側の local へ代入する）。
+# 仮の置き場は実体のパスにし、先頭の / を 1 つにする（c3c は実体のパスを出し、先頭 // を拒むので、
+# TMPDIR の綴りに試験の照合を左右させない。#288）。
 launcher_sandbox_init() {
-  root="$(mktemp -d)"; bin="$root/bin"; home="$root/home"; proj="$root/proj"
+  local raw
+  if ! raw=$(mktemp -d) || ! root=$(launcher_physical_dir "$raw"); then
+    # 空や cwd の root で先へ進むと "$root/bin" が /bin になり、後片付けの rm -rf が別の場所を消しうる。
+    if [[ -n "$raw" ]]; then
+      rmdir -- "$raw" || true
+    fi
+    log "  [FAIL] launcher_sandbox_init: 仮の置き場を作れません（TMPDIR=${TMPDIR:-未設定}）"
+    FAIL=$((FAIL + 1))
+    finish_by_result
+  fi
+  bin="$root/bin"; home="$root/home"; proj="$root/proj"
   mkdir -p "$bin" "$home/.claude" "$proj"
   # 基点の .claude.json（#159 のガードが compose より前に検査する。ホストで Claude Code を使えば作られる）
   printf '{}\n' > "$home/.claude.json"
@@ -1087,7 +1099,7 @@ JCASES
   # 基点の一致: <root>/lk は別の場所を指す symlink。<root>/lk/../cfgL は、論理解決では <root>/cfgL、
   # 物理解決では <root>/phys/cfgL。-d は元の綴りを物理解決するので両方にディレクトリを作る。
   # 期待する基点は論理側（今の規則）。.claude.json を論理側だけに置けば通り、物理側だけなら止まる。
-  # 実装は pwd -P の値を出すので、TMPDIR が symlink の下でも一致するよう実体の root で照合する
+  # 実装は pwd -P の値を出す。root は launcher_sandbox_init が実体のパスにするので同じ値になるが、局所の守りとして実体で照合する
   local j_real_root
   j_real_root="$(cd "$root" && pwd -P)"
   mkdir -p "$root/phys/sub" "$root/phys/cfgL/.claude" "$root/cfgL/.claude"
@@ -2099,7 +2111,7 @@ run_codex_dir_launcher_tests() {
   cc_real="$(cd -P "$home/.codex-container" && pwd -P)"
   rm -rf "$home/.codex"; ln -s "$home/.codex-container/mid" "$home/.codex"; ln -s "$root/outside-codex2" "$home/.codex-container/mid"
   reject_case_expect "H28: ~/.codex へ向かう途中の symlink が CODEX_DIR の中にある" "$home/.codex-container" \
-    "へ向かう解決の途中の段（$cc_real/mid。"
+    "ホストの Codex の設定（HOME の .codex の $home/.codex）へ向かう解決の途中の段（$cc_real/mid。"
   rm -f "$home/.codex" "$home/.codex-container/mid"
   ln -s "$home/.codex" "$home/.codex"
   reject_case_expect "H29: 解決できない（symlink のループの）~/.codex"             "$home/.codex-container" \
@@ -2112,8 +2124,9 @@ run_codex_dir_launcher_tests() {
   # symlink に差し替えると、.. の行き先が変わり、ホストの Codex が読む先を変えられる）。綴りと実体は CODEX_DIR と重ならないので、
   # 止めるのは途中の段の検査だけ（H28 の symlink と別の枝。エラー文の段で見分ける）。
   mkdir -p "$home/.codex-container/sub"
+  local h31_home="$home/.codex-container/sub/../../host-codex-home"
   reject_case_expect "H31: CODEX_HOME が CODEX_DIR の中を通って .. で出る" "$home/.codex-container" \
-    "へ向かう解決の途中の段（$cc_real/sub。" CODEX_HOME="$home/.codex-container/sub/../../host-codex-home"
+    "ホストの Codex の設定（CODEX_HOME=$h31_home の $h31_home）へ向かう解決の途中の段（$cc_real/sub。" CODEX_HOME="$h31_home"
   rmdir "$home/.codex-container/sub"
   # H23・H24: .. の前に symlink がある値は、カーネルと同じ物理解決（cd -P）の実体をつなぎ、検査もその実体にする。論理的な
   # cd で link/.. を文字で畳むと、-d・-ef が見た実体と別のディレクトリ（ここではホストの ~/.codex・CODEX_HOME）を rw で

@@ -28,18 +28,32 @@ def one_slash(path):
     return '/' + path.lstrip('/')
 
 
-def launcher_calls():
-    """run_launcher_tests の本体が、守りの後に呼ぶ試験の並び（run_* の名前と check）。"""
+def launcher_body_lines():
+    """run_launcher_tests の本体を、行末の `\\` と改行を取り除いた論理行にして返す（前後の空白と空行は除く）。"""
     source = TEST_BUILD.read_text(encoding='utf-8')
     body = re.search(r'^run_launcher_tests\(\) \{\n(.*?)^\}\n', source, re.M | re.S).group(1)
+    body = re.sub(r'\\\n[ \t]*', ' ', body)
+    return [line.strip() for line in body.splitlines() if line.strip()]
+
+
+def launcher_calls():
+    """run_launcher_tests の本体が、守りの後に呼ぶ試験の並び（run_* の名前と check）。"""
     calls = []
-    for line in body.splitlines():
-        line = line.strip()
+    for line in launcher_body_lines():
         if re.fullmatch(r'run_\w+', line):
             calls.append(line)
         elif line.startswith('check '):
             calls.append('check')
     return calls
+
+
+def unknown_launcher_lines():
+    """run_launcher_tests の本体のうち、launcher_calls() が拾わず、log と入口の守りでもない行（#332 の 9）。
+
+    引数付き・条件付きの run_*、`&&` でつないだ呼び出しなどを足すと、launcher_calls() は黙って落とす。
+    ここに残るので、配線の試験が落ちて、拾い方か期待を人が直す。"""
+    known = re.compile(r'run_\w+|(?:check|log|launcher_tmp_root_guard)( .*)?', re.S)
+    return [line for line in launcher_body_lines() if not known.fullmatch(line)]
 
 
 # run_launcher_tests の run_* の独立の期待。run_launcher_tests に run_* を足したら、ここにも足す。
@@ -276,6 +290,9 @@ class TmpRootGuardWiringTests(unittest.TestCase):
         self.assertIn('仮の置き場を作れません', log)
         self.assertIn('結果: PASS=0  FAIL=1\n', log)
         self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_launcher_body_has_only_known_line_forms(self):
+        self.assertEqual(unknown_launcher_lines(), [])
 
     def test_normal_tmp_runs_tests(self):
         result = self.run_tests_entry()

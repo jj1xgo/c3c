@@ -15,8 +15,9 @@ test_full_hash() {
 
 # この checkout の実体のパス。名前と印をここから作るので、別の checkout を取り違えないよう、末尾の改行を
 # コマンド置換で落とさず（dirname は使わない）、先頭の / は 1 つにする。改行を含むパスは扱わない（#346）。
+# 末尾の /. は、親の名前が - のときに cd が OLDPWD へ移らないため。
 case "$0" in */*) script_parent=${0%/*} ;; *) script_parent=. ;; esac
-if ! script_parent=$(CDPATH='' cd -P -- "${script_parent:-/}" >/dev/null && pwd -P && printf x); then
+if ! script_parent=$(CDPATH='' cd -P -- "${script_parent}/." >/dev/null && pwd -P && printf x); then
   echo "ERROR: checkout の実体のパスを求められません。" >&2
   exit 1
 fi
@@ -33,7 +34,7 @@ fi
 SCRIPT_DIR=$CHECKOUT_DIR
 
 # テスト用イメージの名前と印（#346）。同じホストの別の checkout（worktree を含む）と、同時でも順番でも
-# 取り違えないように、checkout ごとに分ける。持ち主の判定には、ハッシュの印だけを使う（パスは表示用。
+# 取り違えないように、checkout ごとに分ける。作った checkout の判定には、ハッシュの印だけを使う（パスは表示用。
 # podman の --label の値は $ などが解釈されうるため）。
 IMAGE="${TEST_IMAGE:-localhost/claude-test-${CHECKOUT_HASH:0:16}}"
 TEST_BUILD_LABEL=(--label "io.c3c.test-checkout=${CHECKOUT_HASH}" --label "io.c3c.test-checkout-path=${CHECKOUT_DIR}")
@@ -50,7 +51,8 @@ image_mark() {
   podman image inspect --format '{{index .Labels "io.c3c.test-checkout"}}' "$1" || return 1
 }
 
-# これから上書き・利用する名前が、ほかの checkout のイメージを指していないかを見る。build は後半の名前も見る。
+# これから上書き・利用する名前が、ほかの checkout のイメージを指していないかを見る。build は後半の名前も見て、
+# 印の無いものも断る（後半の段は上書きして消すが、利用者が TEST_IMAGE で指定した名前ではないため。#353）。
 # use（読むだけ）は、TEST_IMAGE で指定したときに限り、ほかの checkout のイメージも認める。
 guard_test_image() {
   local mode="$1" name names suffix mark rc
@@ -69,7 +71,12 @@ guard_test_image() {
       echo "ERROR: イメージ $name の印を読めません。" >&2
       return 1
     fi
-    if [ -z "$mark" ] || [ "$mark" = "$CHECKOUT_HASH" ]; then continue; fi
+    if [ "$mark" = "$CHECKOUT_HASH" ]; then continue; fi
+    if [ -z "$mark" ]; then
+      if [ "$name" = "$IMAGE" ]; then continue; fi
+      echo "ERROR: イメージ $name が既にあり、test-build.sh が作った印がありません。途中で上書きして消す名前なので始めません。要らないものなら podman rmi $name で消し、要るものなら TEST_IMAGE を変えてください。" >&2
+      return 1
+    fi
     if [[ "$mode" == use && -n "${TEST_IMAGE:-}" ]]; then continue; fi
     echo "ERROR: イメージ $name はほかの checkout の test-build.sh が作ったものです。上書きも利用もしません。" >&2
     return 1
@@ -94,7 +101,7 @@ remove_test_image() {
 # この checkout の印が付いたものだけ。checkout がもう無いものは、消すコマンドを表示するだけにする。
 # 失敗は podman の標準エラーをそのまま見せ、続けられる分は続けて、最後に rc 1 を返す。
 clean_test_images() {
-  local status=0 removed=0 orphans=0 rc mark listed id path tag names
+  local status=0 removed=0 orphans=0 rc mark listed id path path_hash tag names
   local -a ids tags
   local -A seen=()
   echo "テストイメージを削除します: ${IMAGE}"
@@ -148,7 +155,12 @@ clean_test_images() {
       status=1
       continue
     fi
-    if [ "$(test_full_hash "$path")" != "$mark" ] || [ -d "$path" ]; then continue; fi
+    if ! path_hash=$(test_full_hash "$path"); then
+      echo "ERROR: イメージ ${id:0:12} のパスの印の sha256 を求められません。" >&2
+      status=1
+      continue
+    fi
+    if [ "$path_hash" != "$mark" ] || [ -d "$path" ]; then continue; fi
     if [[ "$orphans" -eq 0 ]]; then
       echo "checkout がもう無いテスト用イメージ（消していません。要らなければ次で消せます）:"
       orphans=1
@@ -832,10 +844,11 @@ case "$mode" in
 esac
 echo OK'
 
+# 入口の守りで止めたときだけ rc 1（--config-ro-only は、そこで終える）。
 run_config_ro_tests() {
   log "## ホスト ~/.claude 設定の読み取り専用保護（compose.yml :ro 重ねマウント）"
   # 仮の置き場のパスは compose の volumes と PATH に入るので、: などがあれば podman を起動する前に止める（#337）。
-  launcher_tmp_root_guard "設定の保護の試験" "この段" || { log ""; return; }
+  launcher_tmp_root_guard "設定の保護の試験" "この段" || { log ""; return 1; }
   log "  テストイメージ: ${IMAGE}"
   local proj="${TEST_COMPOSE_PROJECT:-}" guard_output project_hash dest_rc dest_mark=""
   if ! guard_output=$(guard_test_image use 2>&1); then
@@ -869,7 +882,8 @@ run_config_ro_tests() {
     log ""
     return
   fi
-  # 仮の置き場は、実体のパスで 3 つとも先に作る。どれかに失敗したら、作れた分を消して戻る（#337）。
+  # 仮の置き場は、実体のパスで 3 つとも先に作る。入口の守りが見たのは試しに作ったものなので、ここでも
+  # 1 つずつ見る。どれかに失敗したら、作れた分を消して戻る（#337）。
   local root hm hmro cfg d f tmp_dir tmp_ok=1
   local -a tmp_dirs=()
   for d in root hm hmro; do
@@ -877,6 +891,7 @@ run_config_ro_tests() {
     tmp_dirs+=("$tmp_dir")
     if ! tmp_dir=$(launcher_physical_dir "$tmp_dir"); then tmp_ok=0; break; fi
     tmp_dirs[-1]=$tmp_dir
+    if ! launcher_tmp_safe_chars "$tmp_dir" || launcher_tmp_in_fixed_mount "$tmp_dir"; then tmp_ok=0; break; fi
   done
   if [[ "$tmp_ok" -ne 1 ]]; then
     rm -rf -- "${tmp_dirs[@]}"
@@ -3654,7 +3669,7 @@ fi
 # 保護テストだけを回す入口（イメージはビルド済みの $IMAGE を使う。無ければ FAIL）。
 # 従来どおり、実 podman の書き込み検査とランチャー側の placeholder 検証を両方回す。
 if [[ "${1:-}" == "--config-ro-only" ]]; then
-  run_config_ro_tests
+  run_config_ro_tests || finish_by_result
   run_config_ro_launcher_tests
   finish_by_result
 fi

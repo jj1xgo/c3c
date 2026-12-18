@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from test_test_build_tmp_root import TEST_BUILD, extract_functions
@@ -107,9 +108,10 @@ def sha256(text):
 
 
 def clean_env(**values):
-    """外側の TEST_*・BASHOPTS・SHELLOPTS・TMPDIR を受け継がない環境。"""
+    """外側の TEST_*・TMPDIR と、bash の挙動を変えるもの（export された関数、BASH_ENV など）を受け継がない環境。"""
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith('TEST_') and key not in ('BASHOPTS', 'SHELLOPTS', 'TMPDIR')}
+           if not key.startswith(('TEST_', 'BASH_FUNC_'))
+           and key not in ('BASH_ENV', 'ENV', 'BASHOPTS', 'SHELLOPTS', 'TMPDIR')}
     env.update({key: str(value) for key, value in values.items()})
     return env
 
@@ -155,7 +157,7 @@ class FakePodmanCase(unittest.TestCase):
         env['PATH'] = f'{self.bin}:{env["PATH"]}'
         env.update({key: str(value) for key, value in extra.items()})
         # 実物の podman に届かせない（--clean は消すので、走らせる前に毎回見る）
-        assert shutil.which('podman', path=env['PATH']) == str(self.bin / 'podman')
+        self.assertEqual(shutil.which('podman', path=env['PATH']), str(self.bin / 'podman'))
         return subprocess.run(['bash', *map(str, argv)], cwd=cwd, env=env,
                               capture_output=True, text=True, check=False)
 
@@ -215,6 +217,13 @@ class ImageNameTests(FakePodmanCase):
             with self.subTest(script=script):
                 self.assertEqual(self.shown_name(script, cwd=cwd, **extra), default_name(a))
 
+    def test_parent_directory_named_dash(self):
+        # cd -- - は OLDPWD へ移る。別の checkout の名前と印で消さないこと
+        dash, other = self.make_checkout('-'), self.make_checkout('other')
+        result = self.run_bash('--', '-/test-build.sh', '--clean', cwd=self.work, OLDPWD=other)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f'テストイメージを削除します: {default_name(dash)}\n', result.stdout)
+
     def test_test_image_overrides_name(self):
         a = self.make_checkout('a')
         self.assertEqual(self.shown_name(a / 'test-build.sh', TEST_IMAGE='localhost/x:a'), 'localhost/x:a')
@@ -253,6 +262,17 @@ class ImageNameTests(FakePodmanCase):
         self.assertNotEqual(hashes[0][:16], hashes[1][:16])
 
 
+class FakeIsolationTests(FakePodmanCase):
+    def test_outer_bash_functions_do_not_reach_the_child(self):
+        # 外側で export された podman 関数や BASH_ENV があると、子の bash はダミーより先にそれを使う
+        startup = self.work / 'startup'
+        startup.write_text('podman() { echo outer; }\n', encoding='utf-8')
+        outer = {'BASH_FUNC_podman%%': '() { echo outer; }', 'BASH_ENV': str(startup), 'ENV': str(startup)}
+        with unittest.mock.patch.dict(os.environ, outer):
+            result = self.run_bash('-c', 'type -t podman; type -P podman')
+        self.assertEqual(result.stdout, f'file\n{self.bin}/podman\n', result.stderr)
+
+
 class GuardTests(FakePodmanCase):
     OWN = 'a' * 64
     NAME = 'localhost/claude-test-0123456789abcdef'
@@ -277,6 +297,22 @@ class GuardTests(FakePodmanCase):
         self.set_state({'1': image([self.NAME + '-neg1:latest'], OTHER)})
         self.assert_refused(self.guard('build'), self.NAME + '-neg1')
         self.assertEqual(self.guard('use').returncode, 0)  # 読むだけの段は派生の名前を使わない
+
+    def test_build_refuses_unmarked_derived_names(self):
+        # 後半の段はこの名前を上書きして消す。印の無いものは、誰が作ったか分からない（#353）
+        listed = re.search(r'\((.*)\)', extract_array(self, 'TEST_IMAGE_SUFFIXES'), re.S).group(1).split()
+        self.assertEqual(len(listed), 11)
+        for suffix in listed:
+            with self.subTest(suffix=suffix):
+                name = f'localhost/x:a-{suffix}'
+                self.set_state({'1': image([name])})
+                result = self.guard('build', 'localhost/x:a', TEST_IMAGE='localhost/x:a')
+                self.assert_refused(result, name)
+                self.assertIn(f'podman rmi {name}', result.stderr)
+                self.assertEqual(list(self.images()), ['1'])
+                self.assertEqual(self.guard('use', 'localhost/x:a', TEST_IMAGE='localhost/x:a').returncode, 0)
+        self.set_state({'1': image(['localhost/x:a-neg1'], self.OWN)})
+        self.assertEqual(self.guard('build', 'localhost/x:a', TEST_IMAGE='localhost/x:a').returncode, 0)
 
     def test_use_refuses_default_name_of_other_checkout(self):
         self.set_state({'1': image([self.NAME + ':latest'], OTHER)})
@@ -372,6 +408,17 @@ class CleanTests(FakePodmanCase):
         self.assertEqual(lines.count(str(gone).replace(' ', '\\ ').replace('$', '\\$')), 2, result.stdout)
         self.assertIn('podman rmi localhost/claude-test-deadbeef:latest localhost/x:y', lines)
         self.assertIn('podman rmi ' + '2' * 12, lines)
+
+    def test_clean_reports_hash_failure_of_orphan(self):
+        self.set_state({'1' * 64: made_by(self.work / 'gone', 'localhost/x:y')})
+        count = self.work / 'hash-count'
+        self.write_command('sha256sum', '#!/bin/bash\nprintf x >>"$COUNT"\n'
+                           '[ "$(wc -c <"$COUNT")" -le 1 ] || { cat >/dev/null; exit 1; }\n'
+                           f'exec {shutil.which("sha256sum")} "$@"\n')
+        result = self.run_clean(self.a, COUNT=count)
+        self.assert_rc(result, 1)
+        self.assertIn('ERROR:', result.stderr)
+        self.assertNotIn('イメージがない', result.stdout)
 
     def test_clean_does_not_show_others(self):
         images = {
@@ -635,6 +682,35 @@ class ConfigRoTmpTests(ConfigRoCase):
                 self.assertEqual(list(self.tmp.iterdir()), [])
 
 
+    def test_tmpdir_changed_after_the_guard(self):
+        # 入口の守りは試しに作ったものを見るだけなので、実際に使う 3 つも 1 つずつ見る
+        for nth in (2, 3, 4):
+            with self.subTest(nth=nth):
+                work = self.work / f'switch{nth}'
+                (work / 'safe').mkdir(parents=True)
+                (work / 'x:y').mkdir()
+                (work / 'link').symlink_to('safe')
+                count = self.work / f'switch-count{nth}'
+                self.run_tests(TMPDIR=work / 'link', TAG_RC=0, COUNT=count, NTH=nth, LINK=work / 'link', override=(
+                    'mktemp() { printf x >>"$COUNT"; [ "$(wc -c <"$COUNT")" -ne "$NTH" ] || ln -sfn x:y "$LINK"; '
+                    'command mktemp "$@"; }'))
+                self.assertEqual(self.podman_calls(), [])
+                self.assertEqual(len(self.failed_checks()), 1)
+                self.assertEqual(list((work / 'safe').iterdir()) + list((work / 'x:y').iterdir()), [])
+
+    def test_mode_stops_after_the_guard(self):
+        # --config-ro-only の入口から走らせ、続くランチャー側の試験も始めないこと
+        checkout = self.make_checkout('checkout')
+        target = self.tmp / 'x:y'
+        target.mkdir()
+        (self.tmp / 'link').symlink_to(target)
+        result = self.run_bash(checkout / 'test-build.sh', '--config-ro-only', TMPDIR=self.tmp / 'link')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('結果: PASS=0  FAIL=1\n', result.stdout)
+        self.assertNotIn('launcher_sandbox_init', result.stdout)
+        self.assertEqual(self.calls_file.read_text(encoding='utf-8'), '')
+
+
 class RunnerIsolationTests(FakePodmanCase):
     """ランチャーの試験が、checkout の .build-context/ でなく使い捨ての写しを使う（#351）。"""
 
@@ -645,9 +721,9 @@ class RunnerIsolationTests(FakePodmanCase):
         super().setUp()
         self.checkout = self.work / 'checkout'
         self.checkout.mkdir()
-        for path in TEST_BUILD.parent.iterdir():
-            if path.is_file() and not path.name.startswith('.'):
-                shutil.copy(path, self.checkout)
+        listed = re.search(r'\((.*)\)', extract_array(self, 'LAUNCHER_RUNNER_FILES'), re.S).group(1).split()
+        for name in listed:
+            shutil.copy(TEST_BUILD.parent / name, self.checkout)
         self.tmp = self.work / 't'
         self.tmp.mkdir()
 

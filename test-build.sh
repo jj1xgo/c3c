@@ -834,6 +834,8 @@ echo OK'
 
 run_config_ro_tests() {
   log "## ホスト ~/.claude 設定の読み取り専用保護（compose.yml :ro 重ねマウント）"
+  # 仮の置き場のパスは compose の volumes と PATH に入るので、: などがあれば podman を起動する前に止める（#337）。
+  launcher_tmp_root_guard "設定の保護の試験" "この段" || { log ""; return; }
   log "  テストイメージ: ${IMAGE}"
   local proj="${TEST_COMPOSE_PROJECT:-}" guard_output project_hash dest_rc dest_mark=""
   if ! guard_output=$(guard_test_image use 2>&1); then
@@ -867,8 +869,22 @@ run_config_ro_tests() {
     log ""
     return
   fi
-  local root cfg d f
-  root="$(mktemp -d)"
+  # 仮の置き場は、実体のパスで 3 つとも先に作る。どれかに失敗したら、作れた分を消して戻る（#337）。
+  local root hm hmro cfg d f tmp_dir tmp_ok=1
+  local -a tmp_dirs=()
+  for d in root hm hmro; do
+    if ! tmp_dir=$(mktemp -d); then tmp_ok=0; break; fi
+    tmp_dirs+=("$tmp_dir")
+    if ! tmp_dir=$(launcher_physical_dir "$tmp_dir"); then tmp_ok=0; break; fi
+    tmp_dirs[-1]=$tmp_dir
+  done
+  if [[ "$tmp_ok" -ne 1 ]]; then
+    rm -rf -- "${tmp_dirs[@]}"
+    check "設定の保護の試験の仮の置き場を作る" false
+    log ""
+    return
+  fi
+  root=${tmp_dirs[0]}; hm=${tmp_dirs[1]}; hmro=${tmp_dirs[2]}
   cfg="$root/.claude"
   mkdir -p "$cfg/projects"
   echo '{}' > "$root/.claude.json"
@@ -882,7 +898,7 @@ run_config_ro_tests() {
   # 期待する名前（<project>_<service>）へタグ付けしてから run する。
   if ! podman tag "$IMAGE" "$svc_image" 2>/dev/null; then
     check "compose run (テストイメージ $IMAGE が無い)" false
-    rm -rf "$root"; return
+    rm -rf "$root" "$hm" "$hmro"; return
   fi
   check "13項目へ書けず projects/ へは書ける" env \
     CLAUDE_CONFIG_DIR="$root" CONTEXT="$root" C3C_DIR="$SCRIPT_DIR" BUILD_CONTEXT_DIR="$root" \
@@ -933,8 +949,7 @@ run_config_ro_tests() {
   check "別名経由の書き込み試行後もホスト側 seed が不変で、/shared 経由の書き込みだけ残る" \
     bash -c '[ "$(cat "$1/vault/seed")" = seed ] && [ ! -e "$1/vault/probe-new" ] && [ -e "$1/vault/shared-probe" ] && [ "$(cat "$1/agents/seed")" = seed ] && [ ! -e "$1/agents/probe-new" ]' _ "$root"
   # HOME_MOUNT と HOME_MOUNT_RO の実構成（#259）。source は CONTEXT（= $root）の外に置き、この override だけの経路を見る。
-  local hm hmro lfd
-  hm="$(mktemp -d)"; hmro="$(mktemp -d)"
+  local lfd
   echo seed > "$hm/seed"; echo seed > "$hmro/seed"
   local hm_env=(CLAUDE_CONFIG_DIR="$root" CONTEXT="$root" C3C_DIR="$SCRIPT_DIR" BUILD_CONTEXT_DIR="$root"
     C3C_HOME_MOUNT_SOURCE="$hm" C3C_HOME_MOUNT_TARGET=/home/node/hm-probe
@@ -1031,7 +1046,9 @@ launcher_tmp_in_fixed_mount() {
 
 # ランチャーの段の入口の守り。仮の置き場を作れないか、実体のパスに試験が扱えない文字があるか、
 # 固定のマウント先の配下なら、理由を出して FAIL を 1 件数え rc 1（c3c の WARNING が試験の前提と合わないため。#288）。
+# 設定の保護の試験も同じ守りを使う（#337）。$1 は文の主語、$2 は走らせない段の名前。
 launcher_tmp_root_guard() {
+  local subject="${1:-ランチャーの試験}" stage="${2:-ランチャーの段}"
   local raw dir="" status=1 shown=未設定
   if raw=$(mktemp -d); then
     if dir=$(launcher_physical_dir "$raw"); then
@@ -1041,25 +1058,46 @@ launcher_tmp_root_guard() {
   fi
   if [[ $status -ne 0 ]]; then
     [[ -z "${TMPDIR:-}" ]] || shown=$(launcher_tmp_display "$TMPDIR")
-    log "  [FAIL] ランチャーの試験の仮の置き場を作れません（TMPDIR=$shown。扱えない文字は ? で示す）。ランチャーの段の試験は走らせません。"
+    log "  [FAIL] ${subject}の仮の置き場を作れません（TMPDIR=$shown。扱えない文字は ? で示す）。${stage}の試験は走らせません。"
     FAIL=$((FAIL + 1))
     return 1
   fi
   if ! launcher_tmp_safe_chars "$dir"; then
-    log "  [FAIL] ランチャーの試験の仮の置き場の実体（$(launcher_tmp_display "$dir")。扱えない文字は ? で示す）に、試験が扱えない文字があります（使えるのは ASCII の英数字と / . _ - + @ % , ~）。TMPDIR=/tmp で実行してください。ランチャーの段の試験は走らせません。"
+    log "  [FAIL] ${subject}の仮の置き場の実体（$(launcher_tmp_display "$dir")。扱えない文字は ? で示す）に、試験が扱えない文字があります（使えるのは ASCII の英数字と / . _ - + @ % , ~）。TMPDIR=/tmp で実行してください。${stage}の試験は走らせません。"
     FAIL=$((FAIL + 1))
     return 1
   fi
   if launcher_tmp_in_fixed_mount "$dir"; then
-    log "  [FAIL] ランチャーの試験の仮の置き場（$dir）が、コンテナの固定のマウント先（/workspace・/data・/shared・/home/node）の配下にあります。c3c はここで plugin の別名の WARNING を出すため、試験の前提と合いません。TMPDIR=/tmp で実行してください。ランチャーの段の試験は走らせません。"
+    log "  [FAIL] ${subject}の仮の置き場（$dir）が、コンテナの固定のマウント先（/workspace・/data・/shared・/home/node）の配下にあります。c3c はここで plugin の別名の WARNING を出すため、試験の前提と合いません。TMPDIR=/tmp で実行してください。${stage}の試験は走らせません。"
     FAIL=$((FAIL + 1))
     return 1
   fi
 }
 
-# 各テスト関数は `local root bin home proj out rc before_ctx` を宣言してから
+# ランチャーの試験が c3c を起動する写しに要るファイル（c3c が読むものと、試験が照合する README.md）。
+LAUNCHER_RUNNER_FILES=(
+  c3c project-images.py compose.yml compose.ipv6.yml compose.plugins-alias.yml compose.shared-home.yml
+  compose.shared-host.yml compose.agents.yml compose.preflight.yml compose.image-pin.yml compose.home-mount.yml
+  compose.home-mount-ro.yml Dockerfile.claude entrypoint.sh init-firewall.sh ipv6-firewall.py
+  firewall-refresh.py claude-project-audit.py codex-launcher.sh git-askpass.sh validate-build-input.sh
+  install-apt-sources.sh check-boundary-files.sh packages.txt requirements.txt allowed-domains.txt
+  node-version.txt codex-version.txt empty.gitconfig README.md
+)
+
+# LAUNCHER_RUNNER_FILES を ${SCRIPT_DIR} から $1 へ写す。失敗すれば rc 1。
+copy_launcher_runner() {
+  local file
+  local -a sources=()
+  for file in "${LAUNCHER_RUNNER_FILES[@]}"; do sources+=("${SCRIPT_DIR}/${file}"); done
+  mkdir -p -- "$1" && cp -- "${sources[@]}" "$1/" || return 1
+}
+
+# 各テスト関数は `local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR"` を宣言してから
 # launcher_sandbox_init を呼び、最後に launcher_sandbox_cleanup を呼ぶ（bash の
 # 動的スコープにより、ヘルパーは呼び出し側の local へ代入する）。
+# c3c は $root/runner の写しから起動し、呼び出し側の SCRIPT_DIR もそこへ向ける。c3c はビルドコンテキストを
+# 自分の置き場の .build-context/ に作るので、checkout の c3c で同時に起動した別のプロジェクトのものと
+# 混ざらず、後始末で取り違えて消すこともない（#351）。
 # 仮の置き場は実体のパスにし、先頭の / を 1 つにする（c3c は実体のパスを出し、先頭 // を拒むので、
 # TMPDIR の綴りに試験の照合を左右させない。#288）。
 # 実体のパスに試験が扱えない文字があれば止める。止まるときは finish_by_result でスクリプト全体を
@@ -1081,6 +1119,13 @@ launcher_sandbox_init() {
     FAIL=$((FAIL + 1))
     finish_by_result
   fi
+  if ! copy_launcher_runner "$root/runner"; then
+    rm -rf -- "$root"
+    log "  [FAIL] launcher_sandbox_init: 試験に使う c3c の写しを作れません"
+    FAIL=$((FAIL + 1))
+    finish_by_result
+  fi
+  SCRIPT_DIR="$root/runner"
   bin="$root/bin"; home="$root/home"; proj="$root/proj"
   mkdir -p "$bin" "$home/.claude" "$proj"
   # 基点の .claude.json（#159 のガードが compose より前に検査する。ホストで Claude Code を使えば作られる）
@@ -1164,8 +1209,6 @@ done
 exit 2
 CURL
   chmod +x "$bin/curl"
-  # ランチャーはプロジェクト毎の .build-context/<name>/ を作るため、前後の差分を控えて後始末する
-  before_ctx="$(ls -1 "${SCRIPT_DIR}/.build-context/" 2>/dev/null || true)"
 }
 
 # 環境を env -i で空にしてから HOME・PATH だけを与える（実行者のシェルに
@@ -1233,13 +1276,8 @@ config_ro_fixture_setup() {
   esac
 }
 
-# ランチャーが作った .build-context/<name>/ を後始末する（実行前に無かったものだけ）。
+# 置き場を写し（とその中の .build-context/）ごと消す。
 launcher_sandbox_cleanup() {
-  local after_ctx new_ctx
-  after_ctx="$(ls -1 "${SCRIPT_DIR}/.build-context/" 2>/dev/null || true)"
-  while IFS= read -r new_ctx; do
-    [[ -n "$new_ctx" ]] && rm -rf "${SCRIPT_DIR}/.build-context/${new_ctx}"
-  done < <(comm -13 <(echo "$before_ctx" | sort) <(echo "$after_ctx" | sort))
   rm -rf "$root"
 }
 
@@ -1249,7 +1287,7 @@ launcher_sandbox_cleanup() {
 # compose が同じ基点（論理 cd の後の pwd -P）を見ることも、symlink と .. の組み合わせで確かめる。
 # shellcheck disable=SC2016  # bash -c の検証式は親で展開せず、位置引数を子シェル内で評価する
 run_claude_json_launcher_tests() {
-  local root bin home proj out rc before_ctx
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR"
   launcher_sandbox_init
   local j_base="$root/cj" j_case j_kind j_expect j_mode
   while IFS='|' read -r j_case j_kind j_expect; do
@@ -1336,7 +1374,7 @@ JCASES
 # <基点>/.claude/.claude.json を用意する。不正な型なら 13 項目を作る前に止め、--check は作らない。
 # shellcheck disable=SC2016  # bash -c の検証式は親で展開せず、位置引数を子シェル内で評価する
 run_project_dir_launcher_tests() {
-  local root bin home proj out rc before_ctx
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR"
   launcher_sandbox_init
   local n_name n_base="$root/pd" n_case n_kind n_mode n_snap_ok
 
@@ -1507,6 +1545,7 @@ run_launcher_tests() {
   run_base_image_launcher_tests
   run_codex_dir_launcher_tests
   run_env_file_launcher_tests
+  run_env_exclusion_launcher_tests
   run_clean_ledger_launcher_tests
   run_missing_directory_launcher_tests
   run_ledger_newline_launcher_tests
@@ -1520,12 +1559,38 @@ run_launcher_tests() {
   log ""
 }
 
+# .c3c/env の非混入確認（ランタイム設定はビルド時に焼き込まない）。
+# 模倣コピーではなく c3c 本体の stage_build_context() を実際に実行させて検証し、
+# ステージング結果（写しの .build-context/<project>/）に env が無いことを見る。
+# こうすることで、本体のステージングループが将来ワイルドカード化されるリグレッションを
+# 実地で検出できる（コピー処理を模倣するだけのテストは本体が壊れても検知できない）。
+# shellcheck disable=SC2016  # bash -c の検証式は親で展開せず、位置引数を子シェル内で評価する
+run_env_exclusion_launcher_tests() {
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR" ctx
+  launcher_sandbox_init
+  mkdir -p "$proj/.c3c"
+  printf '[user]\n\tname = dummy\n' > "$root/dummy-gitconfig"
+  printf 'GITCONFIG_FILE=%s\n' "$root/dummy-gitconfig" > "$proj/.c3c/env"
+  # 他のランチャーテストと同じく env -i で隔離する。隔離しないと record_project_in_ledger() が
+  # 実ユーザーの $HOME の起動台帳に一時パスを 1 行残す（#59）。
+  out=$(env -i HOME="$home" PATH="$bin:$PATH" "${SCRIPT_DIR}/c3c" -b "$proj" 2>&1) && rc=0 || rc=$?
+  ctx=$(sed -n 's/^BUILD_CONTEXT_DIR=//p' "$root/compose-env.1" 2>/dev/null)
+  check ".c3c/env を置いたプロジェクトの -b が、写しの中のビルドコンテキストへ写す（rc=$rc）" \
+    bash -c '[ "$1" = 0 ] && [[ "$2" == "$3/.build-context/"* ]] && [ -f "$2/entrypoint.sh" ]' _ "$rc" "$ctx" "$SCRIPT_DIR"
+  check ".c3c/env がビルドコンテキストに含まれない" \
+    bash -c '[ -d "$1" ] && found=$(find "$1" -name env) && [ -z "$found" ]' _ "$ctx"
+  # 起動台帳は隔離 HOME 側に書かれ、実台帳（実ユーザーの ~/.local/state）には触れない（#59）
+  check "起動台帳の記録が隔離 HOME に閉じる" grep -qxF -- "$proj" "$home/.local/state/c3c/projects"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  launcher_sandbox_cleanup
+}
+
 # --clean 後も台帳を 600 に保ち、対象以外の行を失わない（#52）。
 # 実ランチャーを使い、HOME と podman は既存のテスト用隔離環境に閉じる。
 # bash -c の検証式は親で展開せず、位置引数を子シェル内で評価する。
 # shellcheck disable=SC2016
 run_clean_ledger_launcher_tests() {
-  local root bin home proj out rc before_ctx
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR"
   launcher_sandbox_init
   local ledger="$home/.local/state/c3c/projects" mask
   run_launcher
@@ -1645,7 +1710,7 @@ SHIM
 # 存在しない引数で素の cd エラーを出さず、削除済みプロジェクトは台帳の同じ識別で清掃する（#54）。
 # shellcheck disable=SC2016
 run_missing_directory_launcher_tests() {
-  local root bin home proj out rc before_ctx missing input kind launched_name ledger original_proj
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR" missing input kind launched_name ledger original_proj
   launcher_sandbox_init
   original_proj="$proj"
   ledger="$home/.local/state/c3c/projects"
@@ -1806,7 +1871,7 @@ SHIM
 # 末尾の改行を落とす。c3c を呼ぶ直前に毎回 podman-args を消す（shim は追記するため）。
 # shellcheck disable=SC2016
 run_ledger_newline_launcher_tests() {
-  local root bin home proj out rc before_ctx ledger d n1 na nc nl n4 n5 fn got
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR" ledger d n1 na nc nl n4 n5 fn got
   local rmi_awk='p=="rmi" && $0==img {f=1} {p=$0} END {exit !f}'
   launcher_sandbox_init
   ledger="$home/.local/state/c3c/projects"
@@ -1996,7 +2061,7 @@ echo "armed=$armed"' _ "$ledger" "$d" "$root/no-build-context" "$root/one" "$roo
 # ガードに届いた印を併せて見る（手前で止まって WARNING が無いのを通さないため）。
 # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェルの中で評価する
 run_resolve_newline_launcher_tests() {
-  local root bin home proj out rc before_ctx v tag NL=$'\n'
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR" v tag NL=$'\n'
   local ro_warn='読み取り専用保護はこの経路には効きません'
   local cntrl='の実体の名前に制御文字が含まれます'
   launcher_sandbox_init
@@ -2233,7 +2298,7 @@ HARNESS_TAIL
 # CODEX_DIR を、文字列の表記ゆれ・シンボリックリンクによらず実体で検出して fail-closed
 # にすること。各ケースを通常起動と --check の対で見る。
 run_codex_dir_launcher_tests() {
-  local root bin home proj out rc before_ctx
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR"
   launcher_sandbox_init
   local label value expected
   mkdir -p "$home/.codex" "$home/.codex-container" "$proj/.codex-container"
@@ -2419,7 +2484,7 @@ run_codex_dir_launcher_tests() {
 # 実際に $proj/.c3c/env へ書く（既存テストのようにシェル環境で渡すと、
 # 「ファイルのキーを export するか」という本題を検証できない）。
 run_env_file_launcher_tests() {
-  local root bin home proj out rc before_ctx
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR"
   launcher_sandbox_init
   local envf="$proj/.c3c/env"
   mkdir -p "$proj/.c3c"
@@ -2578,7 +2643,7 @@ DUMMY
 # 一致すること。通常起動と --check は同じ関数を別の呼び出し文脈（素呼び／|| true）で
 # 呼ぶため、両者を必ず対で見る。
 run_base_image_launcher_tests() {
-  local root bin home proj out rc before_ctx
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR"
   launcher_sandbox_init
   local conf="$proj/.c3c"
   mkdir -p "$conf"
@@ -2649,7 +2714,7 @@ run_base_image_launcher_tests() {
 # IPv6 設定の誤受理と、build/run の片方だけ mode が変わる回帰を検出する。
 # shellcheck disable=SC2016 # bash -c の位置引数を子シェル側で展開する。
 run_ipv6_launcher_tests() {
-  local root bin home proj out rc before_ctx value
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR" value
   launcher_sandbox_init
   mkdir -p "$proj/.c3c"
   for value in '' 0 1; do
@@ -2754,17 +2819,8 @@ run_ipv6_launcher_tests() {
 # prepare_claude_config_ro() の検証（PR #47）。
 # shellcheck disable=SC2016  # bash -c の検証式は親で展開せず、位置引数を子シェル内で評価する
 run_config_ro_launcher_tests() {
-  local root bin home proj out rc d f before_ctx
+  local root bin home proj out rc d f SCRIPT_DIR="$SCRIPT_DIR"
   launcher_sandbox_init
-  # ホストの別プロジェクトの起動と競合せず、.build-context 全体を比較する。
-  mkdir -p "$root/runner"
-  cp -- "${SCRIPT_DIR}/"{c3c,project-images.py,compose.yml,compose.ipv6.yml,compose.plugins-alias.yml,compose.shared-home.yml,compose.shared-host.yml,compose.agents.yml,compose.preflight.yml,compose.image-pin.yml,compose.home-mount.yml,compose.home-mount-ro.yml,Dockerfile.claude,entrypoint.sh,init-firewall.sh,ipv6-firewall.py,firewall-refresh.py,claude-project-audit.py,codex-launcher.sh,git-askpass.sh,validate-build-input.sh,install-apt-sources.sh,check-boundary-files.sh,packages.txt,requirements.txt,allowed-domains.txt,node-version.txt,codex-version.txt,empty.gitconfig} "$root/runner/" || {
-    check "ランチャーの隔離用コピーを作成する" false
-    launcher_sandbox_cleanup
-    return
-  }
-  local SCRIPT_DIR="$root/runner"
-  before_ctx=""
 
   # C0: 通常起動前にも台帳・承認記録などを新規作成しない。
   local snapshot_ok=1
@@ -2969,7 +3025,7 @@ GCASES
 # は副作用が無いので、関数定義だけを抽出して /home/node を作らずに一致分岐まで検証する。
 # shellcheck disable=SC2016  # bash -c の検証式は親で展開せず、位置引数を子シェル内で評価する
 run_plugins_alias_launcher_tests() {
-  local root bin home proj out rc before_ctx
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR"
   launcher_sandbox_init
   log "## plugin 別名マウント（compose.plugins-alias.yml、#98）"
 
@@ -3103,7 +3159,7 @@ CASES
 # export と一緒に渡すこと、不正値と HOME 外・保護先と重なる値を compose に到達する前に拒否すること。
 # shellcheck disable=SC2016  # bash -c の検証式は親で展開せず、位置引数を子シェル内で評価する
 run_instruction_mount_launcher_tests() {
-  local root bin home proj out rc before_ctx value
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR" value
   launcher_sandbox_init
   log "## 指示ファイルとスキルの追加共有（#99）"
   mkdir -p "$home/obsidian-vault/knowledge" "$home/.agents/skills" "$proj/.c3c"
@@ -3221,7 +3277,7 @@ run_instruction_mount_launcher_tests() {
 # 値は .c3c/env に書く。異常系は起動と --check の両方で、ERROR とキー名・compose へ到達しないことを見る。
 # shellcheck disable=SC2016,SC2088  # bash -c の検証式は子シェル内で評価する。~ は展開しない値として env に書く
 run_home_mount_launcher_tests() {
-  local root bin home proj out rc before_ctx value key real_home
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR" value key real_home
   launcher_sandbox_init
   log "## HOME 配下を ~ の同じ位置につなぐ（HOME_MOUNT・HOME_MOUNT_RO、#259）"
   mkdir -p "$proj/.c3c" "$home/data/pair" "$home/data/guard" "$home/.ssh" "$home/a:b" "$home/secrets/c3c" \
@@ -3495,8 +3551,7 @@ SHIM
   done
   # RUN_DIR（c3c の checkout）が HOME 配下にある構成。隔離用コピーから起動する。
   hm_run_dir_case() {
-    mkdir -p "$home/tools/c3c"
-    cp -- "${SCRIPT_DIR}/"{c3c,project-images.py,compose.yml,compose.ipv6.yml,compose.plugins-alias.yml,compose.shared-home.yml,compose.shared-host.yml,compose.agents.yml,compose.preflight.yml,compose.image-pin.yml,compose.home-mount.yml,compose.home-mount-ro.yml,Dockerfile.claude,entrypoint.sh,init-firewall.sh,ipv6-firewall.py,firewall-refresh.py,claude-project-audit.py,codex-launcher.sh,git-askpass.sh,validate-build-input.sh,install-apt-sources.sh,check-boundary-files.sh,packages.txt,requirements.txt,allowed-domains.txt,node-version.txt,codex-version.txt,empty.gitconfig} "$home/tools/c3c/" || {
+    copy_launcher_runner "$home/tools/c3c" || {
       check "HOME_MOUNT が守っている領域を含むと止まる: RUN_DIR のコピーを作る" false
       return
     }
@@ -4155,52 +4210,6 @@ else
 fi
 podman rmi "$PIN_IMAGE" 2>/dev/null
 rm -rf "$PIN_PROJECT_DIR" "$PIN_CONTEXT_DIR"
-log ""
-
-log "## .c3c/env の非混入確認（ランタイム設定はビルド時に焼き込まない）"
-# 模倣コピーではなく c3c 本体の stage_build_context() を実際に実行させて
-# 検証する。podman をダミー化し「イメージ未ビルド」を常に返させることでビルド分岐に
-# 入らせ、実際のステージング結果（.build-context/<project>/）に env が無いことを見る。
-# こうすることで、本体のステージングループが将来ワイルドカード化されるリグレッションを
-# 実地で検出できる（コピー処理を模倣するだけのテストは本体が壊れても検知できない）。
-ENV_TESTROOT="$(mktemp -d)"
-mkdir -p "$ENV_TESTROOT/bin"
-# 基点の .claude.json（#159 のガードが compose より前に検査する）
-printf '{}\n' > "$ENV_TESTROOT/.claude.json"
-cat > "$ENV_TESTROOT/bin/podman" <<'DUMMY'
-#!/bin/bash
-case "$1" in
-  image) [[ "$2" == "exists" ]] && exit 1 ;;
-esac
-exit 0
-DUMMY
-chmod +x "$ENV_TESTROOT/bin/podman"
-
-ENV_PROJECT_DIR="$ENV_TESTROOT/proj"
-mkdir -p "$ENV_PROJECT_DIR/.c3c"
-echo "[user]
-	name = dummy" > "$ENV_TESTROOT/dummy-gitconfig"
-echo "GITCONFIG_FILE=$ENV_TESTROOT/dummy-gitconfig" > "$ENV_PROJECT_DIR/.c3c/env"
-
-BEFORE_BUILD_CONTEXTS="$(ls -1 "${SCRIPT_DIR}/.build-context/" 2>/dev/null || true)"
-# 他のランチャーテストと同じく env -i で隔離する。隔離しないと record_project_in_ledger() が
-# 実ユーザーの $HOME の起動台帳に一時パスを 1 行残す（#59）。
-env -i HOME="$ENV_TESTROOT" PATH="$ENV_TESTROOT/bin:$PATH" "${SCRIPT_DIR}/c3c" "$ENV_PROJECT_DIR" >/dev/null 2>&1
-AFTER_BUILD_CONTEXTS="$(ls -1 "${SCRIPT_DIR}/.build-context/" 2>/dev/null || true)"
-NEW_BUILD_CONTEXT="$(comm -13 <(echo "$BEFORE_BUILD_CONTEXTS" | sort) <(echo "$AFTER_BUILD_CONTEXTS" | sort) | head -1)"
-
-if [[ -n "$NEW_BUILD_CONTEXT" ]]; then
-  check ".c3c/env がビルドコンテキストに含まれない" \
-    bash -c "[[ ! -e '${SCRIPT_DIR}/.build-context/${NEW_BUILD_CONTEXT}/env' ]]"
-  rm -rf "${SCRIPT_DIR}/.build-context/${NEW_BUILD_CONTEXT}"
-else
-  check ".c3c/env がビルドコンテキストに含まれない" false
-fi
-
-# 起動台帳は隔離 HOME 側に書かれ、実台帳（実ユーザーの ~/.local/state）には触れない（#59）
-check "起動台帳の記録が隔離 HOME に閉じる" grep -qxF -- "$ENV_PROJECT_DIR" "$ENV_TESTROOT/.local/state/c3c/projects"
-
-rm -rf "$ENV_TESTROOT"
 log ""
 
 run_config_ro_tests

@@ -495,35 +495,44 @@ case "$1 ${2:-}" in
     exit "${DEST_EXISTS_RC:-1}" ;;
   "image inspect") [[ -z "${DEST_INSPECT_RC:-}" ]] || exit "$DEST_INSPECT_RC"; printf '%s\n' "${DEST_MARK:-}"; exit 0 ;;
   tag\ *) exit "${TAG_RC:-1}" ;;
+  compose\ *) printf 'CLAUDE_CONFIG_DIR=%s\n' "$CLAUDE_CONFIG_DIR" >>"$COMPOSE_ENV"; exit 0 ;;
+  rmi\ *) exit 0 ;;
 esac
 exit 99
 '''
 
 
-class ConfigRoProjectTests(FakePodmanCase):
+class ConfigRoCase(FakePodmanCase):
+    """run_config_ro_tests を取り出して走らせる形。log と check は記録するだけで、check は中身を走らせない。"""
+
     OWN = 'a' * 64
 
     def setUp(self):
         super().setUp()
         self.write_command('podman', CONFIG_RO_PODMAN)
         self.checks = self.work / 'checks'
+        self.check_args = self.work / 'check-args'
+        self.compose_env = self.work / 'compose-env'
         self.log_out = self.work / 'log'
         self.tmp = self.work / 't'
         self.tmp.mkdir()
 
     def run_tests(self, own=OWN, image_name='localhost/x:a', override='', **extra):
-        for path in (self.checks, self.log_out, self.calls_file):
+        for path in (self.checks, self.check_args, self.compose_env, self.log_out, self.calls_file):
             path.write_text('', encoding='utf-8')
-        script = (extract_functions(self, 'run_config_ro_tests', 'test_full_hash', 'guard_test_image', 'image_mark')
+        script = (extract_functions(self, 'run_config_ro_tests', 'test_full_hash', 'guard_test_image', 'image_mark',
+                                    'launcher_tmp_root_guard', 'launcher_physical_dir', 'launcher_tmp_safe_chars',
+                                    'launcher_tmp_display', 'launcher_tmp_in_fixed_mount')
                   + extract_array(self, 'TEST_IMAGE_SUFFIXES')
                   + 'log() { printf \'%s\\n\' "$*" >>"$LOG_OUT"; }\n'
-                  'check() { printf \'%s|%s\\n\' "$1" "$2" >>"$CHECKS"; }\n'
+                  'check() { printf \'%s|%s\\n\' "$1" "$2" >>"$CHECKS"; printf \'%s\\n\' "$*" >>"$CHECK_ARGS"; }\n'
                   'CONFIG_RO_DIRS=(d); CONFIG_RO_FILES=(f)\n'
                   f'{override}\n'
-                  'SCRIPT_DIR="$1"; CHECKOUT_HASH="$2"; IMAGE="$3"; run_config_ro_tests')
+                  'SCRIPT_DIR="$1"; CHECKOUT_HASH="$2"; IMAGE="$3"; PASS=0; FAIL=0; run_config_ro_tests; echo "FAIL=$FAIL"')
         extra = dict({'TMPDIR': self.tmp}, **extra)
         return self.run_bash('-c', script, '_', TEST_BUILD.parent, own, image_name,
-                             LOG_OUT=self.log_out, CHECKS=self.checks, **extra)
+                             LOG_OUT=self.log_out, CHECKS=self.checks, CHECK_ARGS=self.check_args,
+                             COMPOSE_ENV=self.compose_env, **extra)
 
     def podman_calls(self):
         """照会（image exists / inspect）を除いた呼び出し。"""
@@ -535,6 +544,8 @@ class ConfigRoProjectTests(FakePodmanCase):
         self.assertTrue(all(line.endswith('|false') for line in lines), lines)
         return lines
 
+
+class ConfigRoProjectTests(ConfigRoCase):
     def destination(self):
         calls = self.podman_calls()
         self.assertEqual(len(calls), 1, calls)
@@ -577,6 +588,119 @@ class ConfigRoProjectTests(FakePodmanCase):
         self.run_tests(override='test_full_hash() { return 1; }')
         self.assertEqual(self.podman_calls(), [])
         self.assertEqual(len(self.failed_checks()), 1)
+
+
+class ConfigRoTmpTests(ConfigRoCase):
+    """設定の保護の試験の仮の置き場（#337）。"""
+
+    def test_unsafe_tmpdir_does_not_start_podman(self):
+        target = self.tmp / 'x:y'
+        target.mkdir()
+        (self.tmp / 'link').symlink_to(target)
+        result = self.run_tests(TMPDIR=self.tmp / 'link')
+        self.assertEqual(self.calls_file.read_text(encoding='utf-8'), '')
+        self.assertEqual(result.stdout, 'FAIL=1\n', result.stderr)
+        log = self.log_out.read_text(encoding='utf-8')
+        for text in ('[FAIL]', 'TMPDIR=/tmp', '設定の保護の試験'):
+            self.assertIn(text, log)
+        self.assertNotIn('ランチャー', log)
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_symlink_name_with_colon_is_resolved(self):
+        (self.tmp / 'safe').mkdir()
+        (self.tmp / 'p:q').symlink_to('safe')
+        self.run_tests(TMPDIR=self.tmp / 'p:q', TAG_RC=0)
+        used = self.compose_env.read_text(encoding='utf-8')
+        self.assertIn(f'CLAUDE_CONFIG_DIR={self.tmp}/safe/', used)
+        self.assertNotIn('p:q', used + self.check_args.read_text(encoding='utf-8'))
+        self.assertIn(f'C3C_HOME_MOUNT_RO_SOURCE={self.tmp}/safe/', self.check_args.read_text(encoding='utf-8'))
+        self.assertEqual(list((self.tmp / 'safe').iterdir()), [])
+
+    def test_tag_failure_leaves_nothing(self):
+        self.run_tests(TAG_RC=1)
+        self.assertEqual(len(self.podman_calls()), 1)
+        self.assertEqual(len(self.failed_checks()), 1)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_second_or_third_tmp_failure_leaves_nothing(self):
+        # 1 回目は入口の守りが使う
+        for nth in (2, 3, 4):
+            with self.subTest(nth=nth):
+                count = self.work / f'count{nth}'
+                self.run_tests(TAG_RC=0, COUNT=count, NTH=nth, override=(
+                    'mktemp() { printf x >>"$COUNT"; [ "$(wc -c <"$COUNT")" -ne "$NTH" ] || return 1; command mktemp "$@"; }'))
+                self.assertEqual(len(count.read_text()), nth)
+                self.assertEqual(self.podman_calls(), [])
+                self.assertEqual(len(self.failed_checks()), 1)
+                self.assertEqual(list(self.tmp.iterdir()), [])
+
+
+class RunnerIsolationTests(FakePodmanCase):
+    """ランチャーの試験が、checkout の .build-context/ でなく使い捨ての写しを使う（#351）。"""
+
+    FUNCTIONS = ('launcher_sandbox_init', 'launcher_sandbox_cleanup', 'copy_launcher_runner', 'launcher_physical_dir',
+                 'launcher_tmp_safe_chars', 'launcher_tmp_display', 'finish_by_result')
+
+    def setUp(self):
+        super().setUp()
+        self.checkout = self.work / 'checkout'
+        self.checkout.mkdir()
+        for path in TEST_BUILD.parent.iterdir():
+            if path.is_file() and not path.name.startswith('.'):
+                shutil.copy(path, self.checkout)
+        self.tmp = self.work / 't'
+        self.tmp.mkdir()
+
+    def run_caller(self):
+        script = (extract_functions(self, *self.FUNCTIONS) + extract_array(self, 'LAUNCHER_RUNNER_FILES') + r"""
+log() { printf '%s\n' "$*"; }
+caller() {
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR"
+  launcher_sandbox_init
+  [[ "$SCRIPT_DIR" == "$root/runner" ]] && echo in-runner
+  [[ -x "$SCRIPT_DIR/c3c" ]] && echo executable
+  mkdir -p "$CHECKOUT/.build-context/other-12345678"
+  echo seed >"$CHECKOUT/.build-context/other-12345678/seed"
+  launcher_sandbox_cleanup
+  [[ ! -e "$root" ]] && echo removed
+}
+PASS=0; FAIL=0; SCRIPT_DIR=$CHECKOUT
+caller
+[[ "$SCRIPT_DIR" == "$CHECKOUT" ]] && echo restored
+""")
+        return self.run_bash('-c', script, CHECKOUT=self.checkout, TMPDIR=self.tmp)
+
+    def test_checkout_build_context_is_untouched(self):
+        (self.checkout / '.build-context').mkdir()
+        result = self.run_caller()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        seed = self.checkout / '.build-context' / 'other-12345678' / 'seed'
+        self.assertTrue(seed.exists(), '別のプロジェクトのビルドコンテキストが消えた')
+        self.assertEqual(result.stdout.split(), ['in-runner', 'executable', 'removed', 'restored'])
+
+    def test_copy_failure_stops(self):
+        (self.checkout / 'compose.yml').unlink()
+        result = self.run_caller()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('[FAIL] launcher_sandbox_init', result.stdout)
+        self.assertIn('結果: PASS=0  FAIL=1\n', result.stdout)
+        self.assertNotIn('in-runner', result.stdout)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_every_sandbox_caller_localizes_script_dir(self):
+        source = TEST_BUILD.read_text(encoding='utf-8')
+        callers = []
+        for name, body in re.findall(r'^(\w+)\(\) \{\n(.*?)^\}\n', source, re.M | re.S):
+            lines = [line.strip() for line in body.splitlines()]
+            if 'launcher_sandbox_init' not in lines:
+                continue
+            callers.append(name)
+            before = lines[:lines.index('launcher_sandbox_init')]
+            self.assertTrue(any(line.startswith('local ') and 'SCRIPT_DIR="$SCRIPT_DIR"' in line for line in before), name)
+        self.assertEqual(len(callers), 15, callers)
+        self.assertEqual(source.count('\n  launcher_sandbox_init\n'), 15)
+        for text in ('before_ctx', 'NEW_BUILD_CONTEXT'):
+            self.assertNotIn(text, source)
 
 
 if __name__ == '__main__':

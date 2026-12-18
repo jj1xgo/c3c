@@ -13,18 +13,19 @@ test_full_hash() {
   printf '%s\n' "$hash"
 }
 
-# この checkout の実体のパス。名前と印をここから作るので、別の checkout を取り違えないよう、末尾の改行を
-# コマンド置換で落とさず（dirname は使わない）、先頭の / は 1 つにする。改行を含むパスは扱わない（#346）。
-# 末尾の /. は、親の名前が - のときに cd が OLDPWD へ移らないため。
-case "$0" in */*) script_parent=${0%/*} ;; *) script_parent=. ;; esac
-if ! script_parent=$(CDPATH='' cd -P -- "${script_parent}/." >/dev/null && pwd -P && printf x); then
-  echo "ERROR: checkout の実体のパスを求められません。" >&2
+# この checkout の実体のパス。名前と印をここから作るので、別の checkout を取り違えないよう、この本体の実体
+# （本体そのものへの symlink も解く）の親にする。末尾の改行をコマンド置換で落とさないよう、x を付けて受ける。
+# 実体が求まらないとき（パイプから読ませたときなど）と、パスに改行があるときは止まる（#346）。
+script_path=$(readlink -fn -- "$0" && printf x) || script_path=""
+script_path=${script_path%x}
+if [[ "$script_path" != /* || ! -f "$script_path" ]]; then
+  echo "ERROR: test-build.sh の実体のパスを求められません。checkout の test-build.sh を直接実行してください。" >&2
   exit 1
 fi
-CHECKOUT_DIR=${script_parent%$'\nx'}
-while [[ "$CHECKOUT_DIR" == //* ]]; do CHECKOUT_DIR=${CHECKOUT_DIR#/}; done
-if [[ "$CHECKOUT_DIR" != /* || "$CHECKOUT_DIR" == *$'\n'* ]]; then
-  echo "ERROR: checkout の実体のパスに改行があるか、絶対パスになりません。" >&2
+CHECKOUT_DIR=${script_path%/*}
+CHECKOUT_DIR=${CHECKOUT_DIR:-/}
+if [[ "$CHECKOUT_DIR" == *$'\n'* ]]; then
+  echo "ERROR: checkout の実体のパスに改行があります。" >&2
   exit 1
 fi
 if ! CHECKOUT_HASH=$(test_full_hash "$CHECKOUT_DIR"); then
@@ -38,7 +39,9 @@ SCRIPT_DIR=$CHECKOUT_DIR
 # podman の --label の値は $ などが解釈されうるため）。
 IMAGE="${TEST_IMAGE:-localhost/claude-test-${CHECKOUT_HASH:0:16}}"
 TEST_BUILD_LABEL=(--label "io.c3c.test-checkout=${CHECKOUT_HASH}" --label "io.c3c.test-checkout-path=${CHECKOUT_DIR}")
-# 全体実行の後半で作るイメージの名前は、どれも "${IMAGE}-<語>"。
+# 全体実行の後半で作るイメージの名前は、どれも "${LATER_IMAGE}-<語>"。checkout の 16 桁を挟み、別の checkout が
+# TEST_IMAGE で指定した名前と重ならないようにする（後半の段は、この名前を上書きして消す。#356）。
+LATER_IMAGE="${IMAGE}-${CHECKOUT_HASH:0:16}"
 TEST_IMAGE_SUFFIXES=(override neg1 neg2 pos1 aptneg1 aptneg2 aptneg3 aptpos1 codex-optout npmless node-pin)
 
 LOG_DIR="${TEST_LOG_DIR:-${SCRIPT_DIR}/.claude/test-results}"
@@ -51,14 +54,15 @@ image_mark() {
   podman image inspect --format '{{index .Labels "io.c3c.test-checkout"}}' "$1" || return 1
 }
 
-# これから上書き・利用する名前が、ほかの checkout のイメージを指していないかを見る。build は後半の名前も見て、
-# 印の無いものも断る（後半の段は上書きして消すが、利用者が TEST_IMAGE で指定した名前ではないため。#353）。
-# use（読むだけ）は、TEST_IMAGE で指定したときに限り、ほかの checkout のイメージも認める。
+# これから上書き・利用する名前が、ほかの checkout のイメージを指していないかを見る。build（--build-only）は
+# テストイメージの名前だけを見る。full（全体実行）は後半の名前も見て、印の無いものも断る（後半の段は上書きして
+# 消すが、利用者が TEST_IMAGE で指定した名前ではないため。#353）。use（読むだけ）は、TEST_IMAGE で指定した
+# ときに限り、ほかの checkout のイメージも認める。
 guard_test_image() {
   local mode="$1" name names suffix mark rc
   names=("$IMAGE")
-  if [[ "$mode" == build ]]; then
-    for suffix in "${TEST_IMAGE_SUFFIXES[@]}"; do names+=("${IMAGE}-${suffix}"); done
+  if [[ "$mode" == full ]]; then
+    for suffix in "${TEST_IMAGE_SUFFIXES[@]}"; do names+=("${LATER_IMAGE}-${suffix}"); done
   fi
   for name in "${names[@]}"; do
     podman image exists "$name" && rc=0 || rc=$?
@@ -97,9 +101,17 @@ remove_test_image() {
   podman rmi "$1"
 }
 
+# $1 のイメージがもう無いなら rc 0。あるか、確かめられなければ rc 1。
+image_gone() {
+  local rc
+  podman image exists "$1" && rc=0 || rc=$?
+  [[ "$rc" -eq 1 ]]
+}
+
 # --clean の本体（#346）。消すのは、今のテストイメージの名前のもの（印が無いか、この checkout のもの）と、
 # この checkout の印が付いたものだけ。checkout がもう無いものは、消すコマンドを表示するだけにする。
-# 失敗は podman の標準エラーをそのまま見せ、続けられる分は続けて、最後に rc 1 を返す。
+# 失敗は podman の標準エラーをそのまま見せ、続けられる分は続けて、最後に rc 1 を返す。一覧を取った後に
+# 無くなったもの（並走する別の checkout が消したものなど）は、失敗にせず飛ばす。
 clean_test_images() {
   local status=0 removed=0 orphans=0 rc mark listed id path path_hash tag names
   local -a ids tags
@@ -134,6 +146,10 @@ clean_test_images() {
     seen[$id]=1
     if ! mark=$(image_mark "$id") \
       || ! names=$(podman image inspect --format '{{range .RepoTags}}{{println .}}{{end}}' "$id"); then
+      if image_gone "$id"; then
+        echo "イメージ ${id:0:12} は途中で無くなったので飛ばします。"
+        continue
+      fi
       echo "ERROR: イメージ ${id:0:12} の印か名前を読めません。" >&2
       status=1
       continue
@@ -151,6 +167,10 @@ clean_test_images() {
     fi
     # ほかの checkout のもの。パスが印と合い、そのディレクトリがもう無いときだけ知らせる。
     if ! path=$(podman image inspect --format '{{index .Labels "io.c3c.test-checkout-path"}}' "$id"); then
+      if image_gone "$id"; then
+        echo "イメージ ${id:0:12} は途中で無くなったので飛ばします。"
+        continue
+      fi
       echo "ERROR: イメージ ${id:0:12} のパスの印を読めません。" >&2
       status=1
       continue
@@ -844,14 +864,33 @@ case "$mode" in
 esac
 echo OK'
 
-# 入口の守りで止めたときだけ rc 1（--config-ro-only は、そこで終える）。
+# 仮の置き場が使えないとき（入口の守りか、実際に使う 3 つの検査）だけ rc 1（--config-ro-only は、そこで終える）。
 run_config_ro_tests() {
   log "## ホスト ~/.claude 設定の読み取り専用保護（compose.yml :ro 重ねマウント）"
   # 仮の置き場のパスは compose の volumes と PATH に入るので、: などがあれば podman を起動する前に止める（#337）。
   launcher_tmp_root_guard "設定の保護の試験" "この段" || { log ""; return 1; }
+  # 仮の置き場は、実体のパスで 3 つとも先に作る。入口の守りが見たのは試しに作ったものなので、ここでも
+  # 1 つずつ見る。どれかに失敗したら、作れた分を消して rc 1 で戻る（#337）。
+  local root hm hmro cfg d f tmp_dir tmp_ok=1
+  local -a tmp_dirs=()
+  for d in root hm hmro; do
+    if ! tmp_dir=$(mktemp -d); then tmp_ok=0; break; fi
+    tmp_dirs+=("$tmp_dir")
+    if ! tmp_dir=$(launcher_physical_dir "$tmp_dir"); then tmp_ok=0; break; fi
+    tmp_dirs[-1]=$tmp_dir
+    if ! launcher_tmp_safe_chars "$tmp_dir" || launcher_tmp_in_fixed_mount "$tmp_dir"; then tmp_ok=0; break; fi
+  done
+  if [[ "$tmp_ok" -ne 1 ]]; then
+    rm -rf -- "${tmp_dirs[@]}"
+    check "設定の保護の試験の仮の置き場を作る" false
+    log ""
+    return 1
+  fi
+  root=${tmp_dirs[0]}; hm=${tmp_dirs[1]}; hmro=${tmp_dirs[2]}
   log "  テストイメージ: ${IMAGE}"
   local proj="${TEST_COMPOSE_PROJECT:-}" guard_output project_hash dest_rc dest_mark=""
   if ! guard_output=$(guard_test_image use 2>&1); then
+    rm -rf -- "${tmp_dirs[@]}"
     log "  ${guard_output}"
     check "テストイメージ $IMAGE を使えない" false
     log ""
@@ -860,6 +899,7 @@ run_config_ro_tests() {
   # 同じ TEST_IMAGE を 2 つの checkout で使っても分かれるように、checkout とイメージの両方から作る（#346）。
   if [[ -z "$proj" ]]; then
     if ! project_hash=$(test_full_hash "${CHECKOUT_HASH}:${IMAGE}"); then
+      rm -rf -- "${tmp_dirs[@]}"
       check "compose のプロジェクト名を作れない" false
       log ""
       return
@@ -877,29 +917,12 @@ run_config_ro_tests() {
     dest_mark=$(image_mark "$svc_image") || dest_mark=""
   fi
   if [[ "$dest_rc" -gt 1 ]] || { [[ "$dest_rc" -eq 0 ]] && [ "$dest_mark" != "$CHECKOUT_HASH" ]; }; then
+    rm -rf -- "${tmp_dirs[@]}"
     log "  compose 用の名前 $svc_image が既にあってこの checkout の印が無いか、状態を確かめられません。要らないものなら podman rmi $svc_image で消してください。"
     check "compose 用の名前を使えない" false
     log ""
     return
   fi
-  # 仮の置き場は、実体のパスで 3 つとも先に作る。入口の守りが見たのは試しに作ったものなので、ここでも
-  # 1 つずつ見る。どれかに失敗したら、作れた分を消して戻る（#337）。
-  local root hm hmro cfg d f tmp_dir tmp_ok=1
-  local -a tmp_dirs=()
-  for d in root hm hmro; do
-    if ! tmp_dir=$(mktemp -d); then tmp_ok=0; break; fi
-    tmp_dirs+=("$tmp_dir")
-    if ! tmp_dir=$(launcher_physical_dir "$tmp_dir"); then tmp_ok=0; break; fi
-    tmp_dirs[-1]=$tmp_dir
-    if ! launcher_tmp_safe_chars "$tmp_dir" || launcher_tmp_in_fixed_mount "$tmp_dir"; then tmp_ok=0; break; fi
-  done
-  if [[ "$tmp_ok" -ne 1 ]]; then
-    rm -rf -- "${tmp_dirs[@]}"
-    check "設定の保護の試験の仮の置き場を作る" false
-    log ""
-    return
-  fi
-  root=${tmp_dirs[0]}; hm=${tmp_dirs[1]}; hmro=${tmp_dirs[2]}
   cfg="$root/.claude"
   mkdir -p "$cfg/projects"
   echo '{}' > "$root/.claude.json"
@@ -3688,7 +3711,9 @@ log "========================================"
 log ""
 
 # この下で上書きし、消す名前が、ほかの checkout のイメージを指していれば始めない（#346）。
-if ! guard_output=$(guard_test_image build 2>&1); then
+guard_mode=full
+if [[ "${1:-}" == "--build-only" ]]; then guard_mode=build; fi
+if ! guard_output=$(guard_test_image "$guard_mode" 2>&1); then
   log "  ${guard_output}"
   check "テストイメージの名前を使えない" false
   finish_by_result
@@ -3964,7 +3989,7 @@ if [[ "${1:-}" == "--build-only" ]]; then
 fi
 
 log "## .c3c によるパッケージ上書き"
-OVERRIDE_IMAGE="${IMAGE}-override"
+OVERRIDE_IMAGE="${LATER_IMAGE}-override"
 OVERRIDE_PROJECT_DIR="$(mktemp -d)"
 OVERRIDE_CONTEXT_DIR="$(mktemp -d)"
 mkdir -p "$OVERRIDE_PROJECT_DIR/.c3c"
@@ -4012,7 +4037,7 @@ check_fails() {
 }
 
 # 陰性1: packages.txt に注入行 → ビルドが fail することを assert
-NEG1_IMAGE="${IMAGE}-neg1"
+NEG1_IMAGE="${LATER_IMAGE}-neg1"
 NEG1_PROJECT_DIR="$(mktemp -d)"
 NEG1_CONTEXT_DIR="$(mktemp -d)"
 mkdir -p "$NEG1_PROJECT_DIR/.c3c"
@@ -4030,7 +4055,7 @@ rm -rf "$NEG1_PROJECT_DIR" "$NEG1_CONTEXT_DIR"
 
 # 陰性2: requirements.txt に --index-url ... → 同上
 # （検証が pip3 の有無に依存しないため検証段階で止まる）
-NEG2_IMAGE="${IMAGE}-neg2"
+NEG2_IMAGE="${LATER_IMAGE}-neg2"
 NEG2_PROJECT_DIR="$(mktemp -d)"
 NEG2_CONTEXT_DIR="$(mktemp -d)"
 mkdir -p "$NEG2_PROJECT_DIR/.c3c"
@@ -4051,7 +4076,7 @@ rm -rf "$NEG2_PROJECT_DIR" "$NEG2_CONTEXT_DIR"
 # ことを検証する唯一の実行主体。陰性2件は検証段階で止まり pip に到達しない）。
 # --no-cache は付けない（付けると検証レイヤに到達する前の全レイヤを毎回再ビルド
 # する。python3-pip を置く以上 COPY packages.txt でキャッシュミスとなり実走する）。
-POS1_IMAGE="${IMAGE}-pos1"
+POS1_IMAGE="${LATER_IMAGE}-pos1"
 POS1_PROJECT_DIR="$(mktemp -d)"
 POS1_CONTEXT_DIR="$(mktemp -d)"
 mkdir -p "$POS1_PROJECT_DIR/.c3c"
@@ -4085,7 +4110,7 @@ stage_apt_sources_context() {
 }
 
 # 陰性1: 指紋の 1 桁を変えた Mozilla の行 → 照合でビルドが止まる
-APTNEG1_IMAGE="${IMAGE}-aptneg1"
+APTNEG1_IMAGE="${LATER_IMAGE}-aptneg1"
 APTNEG1_CONTEXT_DIR="$(mktemp -d)"
 if stage_apt_sources_context "$APTNEG1_CONTEXT_DIR" "${APT_MOZILLA_LINE/35BAA0B3/35BAA0B4}"; then
   check_fails "apt-sources 陰性1: 指紋の不一致でビルドfail" "指紋が一致しません" \
@@ -4097,7 +4122,7 @@ podman rmi "$APTNEG1_IMAGE" 2>/dev/null
 rm -rf "$APTNEG1_CONTEXT_DIR"
 
 # 陰性2: URI が http → 書式の検査でビルドが止まる
-APTNEG2_IMAGE="${IMAGE}-aptneg2"
+APTNEG2_IMAGE="${LATER_IMAGE}-aptneg2"
 APTNEG2_CONTEXT_DIR="$(mktemp -d)"
 if stage_apt_sources_context "$APTNEG2_CONTEXT_DIR" "${APT_MOZILLA_LINE/https:\/\/packages.mozilla.org\/apt /http://packages.mozilla.org/apt }"; then
   check_fails "apt-sources 陰性2: http の URI でビルドfail" "仕様外の行があります" \
@@ -4110,7 +4135,7 @@ rm -rf "$APTNEG2_CONTEXT_DIR"
 
 # 陰性3: Dockerfile が固定で足している GitHub CLI の取得元と同じ URI を、正しい指紋で宣言する →
 # apt が Signed-By の食い違いで止まる（黙ってどちらかを使わない）。指紋は 2026-11-15 に取得した主鍵 2 本。
-APTNEG3_IMAGE="${IMAGE}-aptneg3"
+APTNEG3_IMAGE="${LATER_IMAGE}-aptneg3"
 APTNEG3_CONTEXT_DIR="$(mktemp -d)"
 if stage_apt_sources_context "$APTNEG3_CONTEXT_DIR" 'gh https://cli.github.com/packages/githubcli-archive-keyring.gpg 2C6106201985B60E6C7AC87323F3D4EA75716059,7F38BBB59D064DBCB3D84D725612B36462313325 https://cli.github.com/packages stable main'; then
   check_fails "apt-sources 陰性3: 既存の取得元と同じ URI でビルドfail" "Conflicting values set for option Signed-By" \
@@ -4123,7 +4148,7 @@ rm -rf "$APTNEG3_CONTEXT_DIR"
 
 # 陽性1: Mozilla の正しい行、packages.txt は既定 → ビルドが成功し、取得元と鍵が root:root 0644 で置かれ、
 # 試験のコンテナの中で update すると packages.mozilla.org が見える（最終のイメージは apt の索引を消すため）。
-APTPOS1_IMAGE="${IMAGE}-aptpos1"
+APTPOS1_IMAGE="${LATER_IMAGE}-aptpos1"
 APTPOS1_CONTEXT_DIR="$(mktemp -d)"
 APTPOS1_LOG="$(mktemp)"
 if stage_apt_sources_context "$APTPOS1_CONTEXT_DIR" "$APT_MOZILLA_LINE"; then
@@ -4160,7 +4185,7 @@ log ""
 # （初回の全体実行で実測）。
 log "## node-version.txt / codex-version.txt の opt-out と project pin（実ビルド）"
 # 陰性: codex-version.txt が空 → Codex CLI を導入しない（Node は default のまま入る）。
-OPTOUT_IMAGE="${IMAGE}-codex-optout"
+OPTOUT_IMAGE="${LATER_IMAGE}-codex-optout"
 OPTOUT_CONTEXT_DIR="$(mktemp -d)"
 if stage_common_context "$OPTOUT_CONTEXT_DIR"; then
   cp "${SCRIPT_DIR}/packages.txt" "$OPTOUT_CONTEXT_DIR/packages.txt"
@@ -4186,7 +4211,7 @@ rm -rf "$OPTOUT_CONTEXT_DIR"
 
 # 陰性: node-version.txt が空で Codex が有効、ベース（debian:stable、packages.txt も空）に npm が無い
 # → 既存どおり npm 不在のエラーでビルド失敗（黙って Codex を落とさない）。
-NPMLESS_IMAGE="${IMAGE}-npmless"
+NPMLESS_IMAGE="${LATER_IMAGE}-npmless"
 NPMLESS_CONTEXT_DIR="$(mktemp -d)"
 if stage_common_context "$NPMLESS_CONTEXT_DIR"; then
   cp "${SCRIPT_DIR}/packages.txt" "$NPMLESS_CONTEXT_DIR/packages.txt"
@@ -4202,7 +4227,7 @@ rm -rf "$NPMLESS_CONTEXT_DIR"
 
 # 陽性: project の node-version.txt の pin が default より優先される（Codex は default のまま）。
 PIN_NODE_VERSION="22.14.0"
-PIN_IMAGE="${IMAGE}-node-pin"
+PIN_IMAGE="${LATER_IMAGE}-node-pin"
 PIN_PROJECT_DIR="$(mktemp -d)"
 PIN_CONTEXT_DIR="$(mktemp -d)"
 mkdir -p "$PIN_PROJECT_DIR/.c3c"

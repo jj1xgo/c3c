@@ -64,6 +64,9 @@ if args == ['images', '-q', '--no-trunc', '--filter', 'label=io.c3c.test-checkou
         if 'io.c3c.test-checkout' in data['labels']:
             for _ in data['tags'] or ['']:
                 print('sha256:' + image)
+    for image in state.get('gone_after_list', []):
+        del images[image]
+    save()
     sys.exit(0)
 if args[:3] == ['image', 'inspect', '--format'] and len(args) == 5:
     if 'inspect' in fail:
@@ -74,6 +77,9 @@ if args[:3] == ['image', 'inspect', '--format'] and len(args) == 5:
     if args[3] == '{{range .RepoTags}}{{println .}}{{end}}':
         tags = images[image]['tags']
         print('\n'.join(tags + ['']))
+        if image in state.get('gone_after_tags', []):
+            del images[image]
+            save()
         move = state.get('move_after_tags')
         if move and move['tag'] in tags:
             tags.remove(move['tag'])
@@ -167,8 +173,8 @@ class FakePodmanCase(unittest.TestCase):
         shutil.copy(TEST_BUILD, checkout / 'test-build.sh')
         return checkout
 
-    def run_clean(self, checkout, **extra):
-        return self.run_bash(f'{checkout}/test-build.sh', '--clean', **extra)
+    def run_clean(self, checkout, cwd=None, **extra):
+        return self.run_bash(f'{checkout}/test-build.sh', '--clean', cwd=cwd, **extra)
 
 
 def image(tags=(), mark=None, path=None):
@@ -206,6 +212,35 @@ class ImageNameTests(FakePodmanCase):
         a = self.make_checkout('a')
         (self.work / 'link').symlink_to(a)
         self.assertEqual(self.shown_name(self.work / 'link' / 'test-build.sh'), default_name(a))
+
+    def test_name_follows_symlink_to_the_script(self):
+        # 本体への symlink は、置いた側でなく、実体の checkout の名前になる（直接・相対・多段。名前の末尾の改行も）
+        a, b = self.make_checkout('a'), self.make_checkout('b')
+        (b / 'test-build.sh').unlink()
+        (b / 'test-build.sh').symlink_to(a / 'test-build.sh')
+        (b / 'relative').symlink_to('../a/test-build.sh')
+        (b / 'hop').symlink_to('next\n')
+        (b / 'next\n').symlink_to('../a/test-build.sh')
+        (b / 'next').symlink_to('../c/test-build.sh')
+        self.make_checkout('c')
+        for script, cwd in ((b / 'test-build.sh', None), ('b/relative', self.work), ('relative', b),
+                            (b / 'hop', None), ('hop', b)):
+            with self.subTest(script=script):
+                self.assertEqual(self.shown_name(script, cwd=cwd), default_name(a))
+
+    def test_unresolvable_script_stops(self):
+        a = self.make_checkout('a')
+        piped = self.run_bash('-c', 'cat "$1" | bash /dev/stdin --clean', '_', a / 'test-build.sh', cwd=a)
+        results = [piped]
+        for body in ('exit 1', 'exit 0', 'printf a/test-build.sh', 'printf /nonexistent/test-build.sh',
+                     f'printf {a}/test-build.sh; exit 1'):
+            self.write_command('readlink', f'#!/bin/sh\n{body}\n')
+            results.append(self.run_clean(a, cwd=self.work))
+        for result in results:
+            with self.subTest(args=result.args):
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('ERROR:', result.stderr)
+        self.assertEqual(self.calls(), [])
 
     def test_name_does_not_depend_on_spelling(self):
         # 先頭の //、相対の綴り、ディレクトリなし、CDPATH の設定で名前が変わらない
@@ -262,6 +297,48 @@ class ImageNameTests(FakePodmanCase):
         self.assertNotEqual(hashes[0][:16], hashes[1][:16])
 
 
+class BuiltNameTests(FakePodmanCase):
+    """test-build.sh の先頭（名前と印を決める所）を一時の checkout で走らせ、決まった値を見る。"""
+
+    def names(self, checkout, **extra):
+        source = TEST_BUILD.read_text(encoding='utf-8')
+        head = source[:source.index('\nLOG_DIR=')]
+        script = checkout / 'head.sh'
+        script.write_text(head + '\nprintf \'%s\\n\' "$IMAGE" "${#TEST_BUILD_LABEL[@]}" "${TEST_BUILD_LABEL[@]}"'
+                          '\nfor suffix in "${TEST_IMAGE_SUFFIXES[@]}"; do printf \'%s\\n\' "${LATER_IMAGE}-${suffix}"; done\n',
+                          encoding='utf-8')
+        result = self.run_bash(script, **extra)
+        self.assertEqual((result.returncode, result.stderr), (0, ''), result.stdout)
+        lines = result.stdout.splitlines()
+        count = int(lines[1])
+        return lines[0], lines[2:2 + count], lines[2 + count:]
+
+    def test_later_names_do_not_meet_names_of_other_checkouts(self):
+        # 片方の後半の名前が、もう片方が TEST_IMAGE で指定した名前と重なると、相手のイメージを消す（#356）
+        a, b = self.make_checkout('a'), self.make_checkout('b')
+        body, _, later = self.names(a, TEST_IMAGE='localhost/x:a')
+        self.assertEqual(body, 'localhost/x:a')
+        self.assertEqual(len(set(later)), 11)
+        self.assertIn(f'localhost/x:a-{sha256(a)[:16]}-neg1', later)
+        prefix = f'localhost/x:a-{sha256(a)[:16]}-'
+        for name in ['localhost/x:a'] + ['localhost/x:a-' + name.removeprefix(prefix) for name in later]:
+            with self.subTest(name=name):
+                other, _, other_later = self.names(b, TEST_IMAGE=name)
+                self.assertEqual(set(later) & {other, *other_later}, set())
+                self.assertNotIn(body, other_later)
+
+    def test_default_later_names_differ_between_checkouts(self):
+        a, b = self.make_checkout('a'), self.make_checkout('b')
+        (body_a, _, later_a), (body_b, _, later_b) = self.names(a), self.names(b)
+        self.assertEqual((body_a, body_b), (default_name(a), default_name(b)))
+        self.assertEqual({body_a, *later_a} & {body_b, *later_b}, set())
+
+    def test_label_is_the_mark_that_clean_reads(self):
+        a = self.make_checkout('a b=c$x 日本')
+        _, label, _ = self.names(a)
+        self.assertEqual(label, ['--label', f'{MARK}={sha256(a)}', '--label', f'{MARK_PATH}={a}'])
+
+
 class FakeIsolationTests(FakePodmanCase):
     def test_outer_bash_functions_do_not_reach_the_child(self):
         # 外側で export された podman 関数や BASH_ENV があると、子の bash はダミーより先にそれを使う
@@ -280,7 +357,7 @@ class GuardTests(FakePodmanCase):
     def guard(self, mode, name=NAME, **extra):
         script = (extract_functions(self, 'image_mark', 'guard_test_image')
                   + extract_array(self, 'TEST_IMAGE_SUFFIXES')
-                  + f'CHECKOUT_HASH={self.OWN}; IMAGE="$2"; guard_test_image "$1"')
+                  + f'CHECKOUT_HASH={self.OWN}; IMAGE="$2"; LATER_IMAGE="$2-{self.OWN[:16]}"; guard_test_image "$1"')
         return self.run_bash('-c', script, '_', mode, name, **extra)
 
     def assert_refused(self, result, name):
@@ -290,13 +367,16 @@ class GuardTests(FakePodmanCase):
 
     def test_build_refuses_other_checkout(self):
         self.set_state({'1': image([self.NAME + ':latest', 'localhost/x:a'], OTHER)})
-        self.assert_refused(self.guard('build'), self.NAME)
-        self.assert_refused(self.guard('build', 'localhost/x:a', TEST_IMAGE='localhost/x:a'), 'localhost/x:a')
+        for mode in ('full', 'build'):
+            self.assert_refused(self.guard(mode), self.NAME)
+            self.assert_refused(self.guard(mode, 'localhost/x:a', TEST_IMAGE='localhost/x:a'), 'localhost/x:a')
 
     def test_build_refuses_derived_name_of_other_checkout(self):
-        self.set_state({'1': image([self.NAME + '-neg1:latest'], OTHER)})
-        self.assert_refused(self.guard('build'), self.NAME + '-neg1')
-        self.assertEqual(self.guard('use').returncode, 0)  # 読むだけの段は派生の名前を使わない
+        name = f'{self.NAME}-{self.OWN[:16]}-neg1'
+        self.set_state({'1': image([name + ':latest'], OTHER)})
+        self.assert_refused(self.guard('full'), name)
+        for mode in ('build', 'use'):  # 本体だけをビルドする段と、読むだけの段は、後半の名前を使わない
+            self.assertEqual(self.guard(mode).returncode, 0)
 
     def test_build_refuses_unmarked_derived_names(self):
         # 後半の段はこの名前を上書きして消す。印の無いものは、誰が作ったか分からない（#353）
@@ -304,15 +384,16 @@ class GuardTests(FakePodmanCase):
         self.assertEqual(len(listed), 11)
         for suffix in listed:
             with self.subTest(suffix=suffix):
-                name = f'localhost/x:a-{suffix}'
+                name = f'localhost/x:a-{self.OWN[:16]}-{suffix}'
                 self.set_state({'1': image([name])})
-                result = self.guard('build', 'localhost/x:a', TEST_IMAGE='localhost/x:a')
+                result = self.guard('full', 'localhost/x:a', TEST_IMAGE='localhost/x:a')
                 self.assert_refused(result, name)
                 self.assertIn(f'podman rmi {name}', result.stderr)
                 self.assertEqual(list(self.images()), ['1'])
-                self.assertEqual(self.guard('use', 'localhost/x:a', TEST_IMAGE='localhost/x:a').returncode, 0)
-        self.set_state({'1': image(['localhost/x:a-neg1'], self.OWN)})
-        self.assertEqual(self.guard('build', 'localhost/x:a', TEST_IMAGE='localhost/x:a').returncode, 0)
+                for mode in ('build', 'use'):
+                    self.assertEqual(self.guard(mode, 'localhost/x:a', TEST_IMAGE='localhost/x:a').returncode, 0)
+        self.set_state({'1': image([f'localhost/x:a-{self.OWN[:16]}-neg1'], self.OWN)})
+        self.assertEqual(self.guard('full', 'localhost/x:a', TEST_IMAGE='localhost/x:a').returncode, 0)
 
     def test_use_refuses_default_name_of_other_checkout(self):
         self.set_state({'1': image([self.NAME + ':latest'], OTHER)})
@@ -327,7 +408,7 @@ class GuardTests(FakePodmanCase):
         for images in ({'1': image([self.NAME + ':latest'], self.OWN)},
                        {'1': image([self.NAME + ':latest'])}, {}):
             self.set_state(images)
-            for mode in ('build', 'use'):
+            for mode in ('full', 'build', 'use'):
                 with self.subTest(images=images, mode=mode):
                     result = self.guard(mode)
                     self.assertEqual((result.returncode, result.stderr), (0, ''))
@@ -335,13 +416,29 @@ class GuardTests(FakePodmanCase):
     def test_query_failure_stops(self):
         for fail in ('exists', 'inspect'):
             self.set_state({'1': image([self.NAME + ':latest'], self.OWN)}, fail=[fail])
-            for mode in ('build', 'use'):
+            for mode in ('full', 'build', 'use'):
                 with self.subTest(fail=fail, mode=mode):
                     self.assert_refused(self.guard(mode), self.NAME)
 
+    def test_modes_look_only_at_names_they_write(self):
+        # 入口から走らせる。守りを通ると静的チェックへ進む（その先は、ダミーの curl で止まる）
+        checkout = self.make_checkout('checkout')
+        self.write_command('curl', '#!/bin/sh\nexit 22\n')
+        later = f'localhost/x:a-{sha256(checkout)[:16]}-neg1'
+        for images, argv, passes in (({'1': image([later])}, ['--build-only'], True),
+                                     ({'1': image([later])}, [], False),
+                                     ({'1': image(['localhost/x:a'], OTHER)}, ['--build-only'], False)):
+            with self.subTest(images=images, argv=argv):
+                self.set_state(images)
+                result = self.run_bash(checkout / 'test-build.sh', *argv, TEST_IMAGE='localhost/x:a')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual('## 静的チェック' in result.stdout, passes, result.stdout)
+                self.assertEqual('テストイメージの名前を使えない' in result.stdout, not passes)
+                self.assertEqual(self.images(), images)
+
     def test_guard_is_wired(self):
         source = TEST_BUILD.read_text(encoding='utf-8')
-        build = re.search(r'^if ! guard_output=\$\(guard_test_image build 2>&1\); then\n(.*?)^fi\n',
+        build = re.search(r'^if ! guard_output=\$\(guard_test_image "\$guard_mode" 2>&1\); then\n(.*?)^fi\n',
                           source, re.M | re.S)
         self.assertIsNotNone(build)
         self.assertLess(build.end(), source.index('log "## 静的チェック"'))
@@ -384,6 +481,14 @@ class CleanTests(FakePodmanCase):
         self.assertNotIn('イメージがない', result.stdout)
         for call in self.calls():
             self.assertFalse({'prune', '-f', '--force'} & set(call), call)
+
+    def test_clean_through_symlink_to_the_script_keeps_the_link_side(self):
+        (self.b / 'test-build.sh').unlink()
+        (self.b / 'test-build.sh').symlink_to(self.a / 'test-build.sh')
+        others = {'2': made_by(self.b, default_name(self.b) + ':latest'), '3': made_by(self.b)}
+        self.set_state({'1': made_by(self.a, self.name + ':latest'), **others})
+        self.assert_rc(self.run_clean(self.b), 0)
+        self.assertEqual(self.images(), others)
 
     def test_clean_odd_paths(self):
         names = ('a b=c$x 日本', 'a b=c$x 日本2', 'A b=c$x 日本')
@@ -473,6 +578,17 @@ class CleanTests(FakePodmanCase):
         self.assertIn('image is in use', result.stderr)
         self.assertNotIn('イメージがない', result.stdout)
 
+    def test_clean_skips_images_removed_meanwhile(self):
+        # 一覧を取った後に、並走する別の checkout が自分のイメージを消しても、失敗にしない
+        for when in ('gone_after_list', 'gone_after_tags'):
+            with self.subTest(when=when):
+                self.set_state({'1': made_by(self.b, 'localhost/live:latest'),
+                                '2': made_by(self.a, self.name + '-x:latest')}, **{when: ['1']})
+                result = self.run_clean(self.a)
+                self.assert_rc(result, 0)
+                self.assertEqual(self.images(), {})
+                self.assertNotIn('ERROR:', result.stderr)
+
     def assert_query_failure(self, fail):
         images = {'1': made_by(self.a, self.name + ':latest'), '2': made_by(self.a)}
         self.set_state(images, fail=[fail])
@@ -490,6 +606,12 @@ class CleanTests(FakePodmanCase):
 
     def test_clean_reports_inspect_failure(self):
         self.assertEqual(self.assert_query_failure('inspect'), self.images())
+        # 今の名前のものが無く、一覧のものだけが読めないとき。まだあるのに「無くなった」と飛ばさない
+        self.set_state({'1': made_by(self.a)}, fail=['inspect'])
+        result = self.run_clean(self.a)
+        self.assert_rc(result, 1)
+        self.assertIn('ERROR:', result.stderr)
+        self.assertEqual(list(self.images()), ['1'])
 
     def test_clean_with_nothing(self):
         result = self.run_clean(self.a)
@@ -512,7 +634,10 @@ class StaticNameTests(unittest.TestCase):
         for line in code_lines():
             assigned = re.fullmatch(r'(\w+)_IMAGE=(.*)', line)
             if assigned:
-                derived = re.fullmatch(r'"\$\{IMAGE\}-([a-z0-9-]+)"', assigned.group(2))
+                if assigned.group(1) == 'LATER':
+                    self.assertEqual(assigned.group(2), '"${IMAGE}-${CHECKOUT_HASH:0:16}"')
+                    continue
+                derived = re.fullmatch(r'"\$\{LATER_IMAGE\}-([a-z0-9-]+)"', assigned.group(2))
                 self.assertIsNotNone(derived, line)
                 suffixes.append(derived.group(1))
         self.assertEqual(len(suffixes), 11)
@@ -623,6 +748,7 @@ class ConfigRoProjectTests(ConfigRoCase):
             self.run_tests(DEST_EXISTS_RC=125)
             self.assertEqual(self.podman_calls(), [])
             self.assertEqual(len(self.failed_checks()), 1)
+            self.assertEqual(list(self.tmp.iterdir()), [])
         with self.subTest('自分の印'):
             self.run_tests(DEST_EXISTS_RC=0, DEST_MARK=self.OWN)
             self.assertEqual(self.destination(), destination)
@@ -635,6 +761,13 @@ class ConfigRoProjectTests(ConfigRoCase):
         self.run_tests(override='test_full_hash() { return 1; }')
         self.assertEqual(self.podman_calls(), [])
         self.assertEqual(len(self.failed_checks()), 1)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_refused_image_leaves_nothing(self):
+        self.run_tests(override='guard_test_image() { return 1; }')
+        self.assertEqual(self.podman_calls(), [])
+        self.assertEqual(len(self.failed_checks()), 1)
+        self.assertEqual(list(self.tmp.iterdir()), [])
 
 
 class ConfigRoTmpTests(ConfigRoCase):
@@ -677,10 +810,9 @@ class ConfigRoTmpTests(ConfigRoCase):
                 self.run_tests(TAG_RC=0, COUNT=count, NTH=nth, override=(
                     'mktemp() { printf x >>"$COUNT"; [ "$(wc -c <"$COUNT")" -ne "$NTH" ] || return 1; command mktemp "$@"; }'))
                 self.assertEqual(len(count.read_text()), nth)
-                self.assertEqual(self.podman_calls(), [])
+                self.assertEqual(self.calls_file.read_text(encoding='utf-8'), '')
                 self.assertEqual(len(self.failed_checks()), 1)
                 self.assertEqual(list(self.tmp.iterdir()), [])
-
 
     def test_tmpdir_changed_after_the_guard(self):
         # 入口の守りは試しに作ったものを見るだけなので、実際に使う 3 つも 1 つずつ見る
@@ -694,8 +826,40 @@ class ConfigRoTmpTests(ConfigRoCase):
                 self.run_tests(TMPDIR=work / 'link', TAG_RC=0, COUNT=count, NTH=nth, LINK=work / 'link', override=(
                     'mktemp() { printf x >>"$COUNT"; [ "$(wc -c <"$COUNT")" -ne "$NTH" ] || ln -sfn x:y "$LINK"; '
                     'command mktemp "$@"; }'))
-                self.assertEqual(self.podman_calls(), [])
+                self.assertEqual(self.calls_file.read_text(encoding='utf-8'), '')
                 self.assertEqual(len(self.failed_checks()), 1)
+                self.assertEqual(list((work / 'safe').iterdir()) + list((work / 'x:y').iterdir()), [])
+
+    def test_used_tmp_in_fixed_mount_is_refused(self):
+        # 固定のマウント先の判定も、入口（1 回目）だけでなく、実際に使う 3 つに当てる
+        for nth in (2, 3, 4):
+            with self.subTest(nth=nth):
+                count = self.work / f'fixed-count{nth}'
+                self.run_tests(TAG_RC=0, COUNT=count, NTH=nth, override=(
+                    'launcher_tmp_in_fixed_mount() { printf x >>"$COUNT"; [ "$(wc -c <"$COUNT")" -eq "$NTH" ]; }'))
+                self.assertEqual(len(count.read_text()), nth)
+                self.assertEqual(self.calls_file.read_text(encoding='utf-8'), '')
+                self.assertEqual(len(self.failed_checks()), 1)
+                self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_mode_stops_when_used_tmp_is_unsafe(self):
+        # 入口の守りの後に置き場が変わったとき、--config-ro-only は podman もランチャー側の試験も始めない
+        checkout = self.make_checkout('checkout')
+        self.write_command('mktemp', '#!/bin/bash\nprintf x >>"$COUNT"\n'
+                           '[ "$(wc -c <"$COUNT")" -ne "$NTH" ] || ln -sfn x:y "$LINK"\n'
+                           f'exec {shutil.which("mktemp")} "$@"\n')
+        for nth in (2, 3, 4):
+            with self.subTest(nth=nth):
+                work = self.work / f'mode{nth}'
+                (work / 'safe').mkdir(parents=True)
+                (work / 'x:y').mkdir()
+                (work / 'link').symlink_to('safe')
+                result = self.run_bash(checkout / 'test-build.sh', '--config-ro-only', TMPDIR=work / 'link',
+                                       COUNT=self.work / f'mode-count{nth}', NTH=nth, LINK=work / 'link')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('結果: PASS=0  FAIL=1\n', result.stdout)
+                self.assertNotIn('launcher_sandbox_init', result.stdout)
+                self.assertEqual(self.calls_file.read_text(encoding='utf-8'), '')
                 self.assertEqual(list((work / 'safe').iterdir()) + list((work / 'x:y').iterdir()), [])
 
     def test_mode_stops_after_the_guard(self):

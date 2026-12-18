@@ -12,6 +12,9 @@ c3c は冒頭で内部の変数の名前の export を外す（`export -n \\` �
 取り出しがヒアドキュメントの本文の範囲を読み違えうる次の形も挙げる: [[ … ]] の中の語の先頭の #、=~ の右辺の括弧の中の改行、
 bash が先頭のタブを除くか継続をつないだ本文の中の入れ子のヒアドキュメントとコメント、区切りの行が見つからないまま終わった
 ヒアドキュメント（テキストの終わりで保留のまま残ったものも）、区切りの語の単一引用の中の \\<改行>。
+コマンドと展開の形では、変数に代入しうるが取り出しが扱わないコマンド（UNSUPPORTED_COMMANDS の let・getopts・select・coproc・eval・
+source・.、wait -p）、コマンド名が実行時に決まる形、bash 5.3 の ${ コマンド; }・${| コマンド; }（今のシェルで走る置換）、
+語の中の行の継続（\\ の前が空白でない \\<改行>）も挙げる。
 
 次の形は範囲の外で、検出を保証しない（字面が検査に当たれば挙がる）:
 - 名前・添字・区切りが展開の値で決まるもの（i='X=0' のときの ${a[i]}、$(printf 'a[X=0]')、nameref、declare -a a=($x)、波括弧の展開など）
@@ -21,6 +24,9 @@ bash が先頭のタブを除くか継続をつないだ本文の中の入れ子
 - 算術か添字の中の $(…)・バッククォートの、さらに内側の引用符・コメント、ヒアドキュメントを保留した行で改行をまたぐ $(…)、
   extglob のパターン（#334）
 - 添字のほかに算術として計算され代入が起きる場所（${x:i++}・[[ 1 -eq X=1 ]]・declare -i の変数への代入など。#333）
+- 取り出しが `[[` と見ない位置の `[[`（`time -p [[ … ]]` の `time -p` の後ろなど）。そこでは、上の `[[ … ]]` の中の語の先頭の # の
+  読み（#296）が効かず、`[[` の中の # の行は挙がらない（`time [[ … ]]` は `[[` と見るので挙がる）。
+- 誤って挙がる形（広めに挙げる側の誤り）: `printf '%s\\n' '['` のように、引用した `[` の 1 語だけの引数も、添字の始まりとして挙がる
 """
 
 import bisect
@@ -53,6 +59,8 @@ HEREDOC_WORD = re.compile(r'''(?:[^\s;&|<>()$`'"\\]|'[^'"$`\\\t]*'|"[^"'$`\\\t]*
 SIMPLE_SUBSCRIPT = re.compile(r'@|\*|-?\d+|' + NAME + r'|\$' + NAME + r'|\$\{' + NAME + r'\}|\'' + NAME + r'\'|"' + NAME + r'"|-?\d*:-?\d*|')
 # 名前と [ の間や ] と = の間に挟まる引用の欠片（'・"・$'・$"・\）の連なり。
 QUOTE_PIECES = r'(?:\$?[\'"]|\\)'
+# $'…' の中身（閉じる ' までの、\ で逃がした文字を含む並び）。
+ANSI_C_QUOTED = re.compile(r"\$'((?:[^'\\]|\\.)*)'")
 
 # 一覧に入れてはいけない名前（利用者の環境から podman・compose に渡る名前）。
 # podman・compose のほか、git・gh・ssh・Codex・Claude Code が読む名前も含める。
@@ -140,6 +148,8 @@ class _Parser:
     本文の範囲を読み違えうる形は、位置を unread に入れる: [[ … ]] の中の語の先頭の #、=~ の右辺の括弧の中の改行、
     bash が先頭のタブを除くか継続をつないだ本文の中の入れ子のヒアドキュメントとコメント、区切りの行が見つからないまま
     終わったヒアドキュメント（テキストの終わりで保留のまま残ったものも）、区切りの語の単一引用の中の \\<改行>。
+    読み取った語の列から挙げる形（UNSUPPORTED_COMMANDS・wait -p・`${ コマンド; }`・`${| コマンド; }`・語の中の行の継続）は
+    _analyze と unsupported_forms が決める。ファイル冒頭の説明に一覧がある。
     """
 
     def __init__(self, text):
@@ -709,11 +719,12 @@ def _has_unread_subscript(line):
             # 規則 D: 境に貼った引用の欠片。
             if close is None or re.match(QUOTE_PIECES + r'*\+?=', line[close + 1:]):
                 return True
+    # 規則 D の 2 つ目: ] の後に引用の欠片を貼った代入（a[0]'='1 など。= が引用の中に隠れて、代入と読めない）。
     if re.search(r'\]' + QUOTE_PIECES + r'+\+?=', line):
         return True
     # 規則 C: $'…' の中の \x・\u・\U・8 進数は、字面と違う字になる。閉じなければ論理行の残りを見る。
     for match in re.finditer(r"(?=\$')", line):
-        quoted = re.compile(r"\$'((?:[^'\\]|\\.)*)'").match(line, match.start())
+        quoted = ANSI_C_QUOTED.match(line, match.start())
         body = quoted.group(1) if quoted else line[match.start() + 2:]
         if re.search(r'\\[xuU0-7]', body):
             return True
@@ -1085,6 +1096,20 @@ class ShellNameExtractionTests(unittest.TestCase):
         self.assertEqual(unsupported_forms('cat <<$A <<$B\nx\n$A\ny\n$B'), ['cat <<$A <<$B'])
         self.assertEqual(unsupported_forms('x=1 \\\n  cat <<$E\nb\n$E'), ['x=1 \\'])
         self.assertEqual(unsupported_forms('cat <<$E\n$E\ncat <<$E\n$E'), ['cat <<$E', 'cat <<$E'])
+
+    def test_comment_line_does_not_join_continuation(self):
+        # コメントのある行の末尾の \\ は次の行につながない（bash も継続にしない）。つなぐと次の行の区切りを見落とす。
+        self.assertEqual(unsupported_forms('x=1 # c \\\ncat <<$E\nb\n$E'), ['cat <<$E'])
+
+    def test_heredoc_op_inside_substitution_in_changed_body_is_reported(self):
+        # <<- の本文（先頭のタブを除く）の中のバッククォートにあるヒアドキュメントは、内側を変わる前の本文で読むので、
+        # 範囲が bash と違いうる。merge が内側の演算子の位置を足さないと、その行が挙がらず見落とす。
+        self.assertEqual(unsupported_forms('cat <<-E\n\t`cat <<F\nx\nF\n`\nE'), ['`cat <<F'])
+
+    def test_continued_closing_delimiter_line_is_not_nested(self):
+        # 閉じる区切りの行を \ で継いでも、その行は本文の「変わった行」に数えない。数えると、本文の中の正当な
+        # 入れ子のヒアドキュメントまで見落とし扱いで挙げる。挙げるのは継いだ行（E\）だけ。
+        self.assertEqual(unsupported_forms('cat <<E\n`cat <<F\nF\n`\nE\\\n\nx=1'), ['E\\'])
 
     def test_complex_subscripts_are_reported(self):
         # 添字は算術として計算され、中で代入しうる（連想配列ではしない）。添字の終わりも字句からは決められない（空白・<<・

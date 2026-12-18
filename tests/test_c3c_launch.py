@@ -610,7 +610,10 @@ class EntryResolutionTests(LaunchCase):
         self.assertNotIn('RUN DIR:', result.stdout)
         self.assertEqual(self.calls, [])
         real = os.path.realpath(self.root)
-        self.assertIn(f"c3c の置き場 $'{real}/runner\\n' の実体の名前", result.stderr)
+        # c3c と同じ %q の綴りを bash に作らせる（一時ディレクトリのパスに %q がエスケープする文字があっても、期待が割れない。#340）。
+        quoted = subprocess.run(['bash', '-c', 'printf %q "$1"', '_', f'{real}/runner\n'],
+                                capture_output=True, text=True, check=True).stdout
+        self.assertIn(f'c3c の置き場 {quoted} の実体の名前', result.stderr)
         self.assertNotIn(f'{real}/runner\n', result.stderr)
 
     def test_relative_symlink_in_directory_with_trailing_newline(self):

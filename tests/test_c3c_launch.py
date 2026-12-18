@@ -128,6 +128,9 @@ elif head == 'image inspect':
             return ''
         print(re.sub(r'[{][{](.*?)[}][}]', lambda m: pin_value(m.group(1).strip()), fmt))
     elif 'io.c3c.image-layout' in fmt:
+        if 'layout_failing_output' in state:
+            sys.stdout.write(state['layout_failing_output'])
+            sys.exit(125)
         print(state.get('layout', '3'))
     elif 'io.c3c.claude-managed-settings' in fmt:
         if state.get('managed_inspect_rc'):
@@ -499,13 +502,20 @@ class ClaudeJsonDiagnosticTests(LaunchCase):
         fake = self.root / 'fake-readlink'
         fake.mkdir()
         real = shutil.which('readlink', path=os.environ['PATH'])
-        (fake / 'readlink').write_text('#!/bin/sh\ncase "$2" in */.claude.json) exit 1 ;; esac\n'
-                                       f'exec {shlex.quote(real)} "$@"\n')
-        (fake / 'readlink').chmod(0o755)
-        result = self.run_c3c(str(self.proj), env_extra={'PATH': str(fake) + ':' + self.env['PATH']})
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn('は壊れた symlink です（リンク先を辿れません', result.stderr)
-        self.assert_no_containers()
+        # 途中まで出力してから失敗したときも、その途中の文字を見せない（#330 の 1）。終了コード 10 は、末尾の 0 だけを
+        # 見て成功と取り違えないかを確かめる。
+        for label, action in (('no output', 'exit 1'),
+                              ('partial output', "printf 'partial\\n.\\n'; exit 1"),
+                              ('partial output, rc 10', "printf 'partial\\n'; exit 10")):
+            with self.subTest(readlink=label):
+                (fake / 'readlink').write_text(f'#!/bin/sh\ncase "$2" in */.claude.json) {action} ;; esac\n'
+                                               f'exec {shlex.quote(real)} "$@"\n')
+                (fake / 'readlink').chmod(0o755)
+                result = self.run_c3c(str(self.proj), env_extra={'PATH': str(fake) + ':' + self.env['PATH']})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('は壊れた symlink です（リンク先を辿れません', result.stderr)
+                self.assertNotIn('partial', result.stderr)
+                self.assert_no_containers()
 
 
 class EntryResolutionTests(LaunchCase):
@@ -1495,6 +1505,39 @@ class ClaudeBypassTests(LaunchCase):
         self.assertIn('[OK]   Claude bypass mode: io.c3c.claude-permission-mode-support=1', result.stdout)
         result = self.run_c3c('--check', str(self.proj))
         self.assertNotIn('Claude bypass mode', result.stdout)
+
+    def test_label_with_trailing_newline_is_refused(self):
+        # label の末尾の改行を落として比べると、--check --bypass が [OK] を出し、同じイメージの --bypass は
+        # pin_run_image() で止まる（#343 の 3）。--check と、その label を見る起動の両方で止める。
+        cases = (('permission_mode_support', '1\n', 'io.c3c.claude-permission-mode-support', ['--bypass']),
+                 ('layout', '3\n', 'io.c3c.image-layout', []),
+                 ('managed', '1\n', 'io.c3c.claude-managed-settings', []))
+        for key, value, name, launch_args in cases:
+            with self.subTest(label=name):
+                for other in ('permission_mode_support', 'layout', 'managed'):
+                    self.state.pop(other, None)
+                self.state[key] = value
+                result = self.run_c3c('--check', '--bypass', str(self.proj))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('結果: FAIL', result.stdout)
+                self.assertIn(f'label {name}=', result.stdout)
+                self.assertNotIn(f': {name}=', result.stdout)  # [OK] の行を出さない
+                result = self.run_c3c(*launch_args, str(self.proj))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f'label {name}=', result.stderr)
+                self.assertEqual(self.compose_calls(), [])
+
+    def test_failed_layout_inspect_output_is_not_taken_for_sentinel(self):
+        # 配置の inspect が途中まで出力して失敗したとき、その出力の「改行と x」を番兵と取り違えて 3 と読まない。
+        self.state['layout_failing_output'] = '3\nx\n'
+        result = self.run_c3c('--check', str(self.proj))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('label io.c3c.image-layout=', result.stdout)
+        self.assertNotIn(': io.c3c.image-layout=', result.stdout)
+        result = self.run_c3c(str(self.proj))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('label io.c3c.image-layout=', result.stderr)
+        self.assertEqual(self.compose_calls(), [])
 
     def test_bypass_launch_does_not_add_image_exists_calls(self):
         result = self.run_c3c('--bypass', str(self.proj))

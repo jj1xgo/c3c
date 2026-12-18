@@ -1693,6 +1693,13 @@ record_project_in_ledger 2>&-; echo reached' _ "$(dirname "$ledger")" "$d") || t
     bash -c '[ "$1" = reached ] && cmp -s "$2" "$3"' _ "$got" "$ledger" "$root/ledger-t2"
   { echo "got=$got"; diff "$root/ledger-t2" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
 
+  # T2c: 改行を含むパスでも、台帳の判定より前に state ディレクトリを 700 で作る（判定を mkdir -p より前へ動かす回帰を見る。#340）。
+  bash -euo pipefail -c "$fn"'
+CC_STATE_DIR="$1"; CC_LEDGER_FILE="$1/projects"; WORKING_DIR="$2"
+record_project_in_ledger 2>/dev/null' _ "$root/t2c-state" "$d" || true
+  check "改行を含むパスでも、台帳の判定の前に state ディレクトリを 700 で作る（#308）" \
+    bash -c '[ -d "$1" ] && [ "$(stat -c %a "$1")" = 700 ] && [ ! -e "$2" ]' _ "$root/t2c-state" "$root/t2c-state/projects"
+
   # T3: 名前の末尾が改行のディレクトリを、改行の無い同名（a）と取り違えない。
   mkdir -p "$root/a/.c3c" "$root/a"$'\n'
   rm -f "$home/podman-args"
@@ -1712,6 +1719,10 @@ record_project_in_ledger 2>&-; echo reached' _ "$(dirname "$ledger")" "$d") || t
     _ "$rc" "$nc" "$na" "$rmi_awk" "$home/podman-args" "$home/.local/state/c3c/mcp-approvals" "$ledger" "$root/ledger-t3"
   printf '%s\n' "$out" >> "$LOG_FILE"
   { echo "rc=$rc na=$na nc=$nc"; diff "$root/ledger-t3" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
+  # プロジェクト名の独立の計算（#340）: basename を整えた名前と、末尾の改行を含むパス全体の sha256 の先頭 8 文字。
+  check "プロジェクト名はパス全体（末尾の改行を含む）の sha256 の先頭 8 文字で独立に計算した値と一致する（#308）" \
+    bash -c '[ "$1" = "a-$(printf %s "$2" | sha256sum | cut -c1-8)" ] && [ "$3" = "a-$(printf %s "$4" | sha256sum | cut -c1-8)" ]' \
+    _ "$na" "$root/a" "$nc" "$root/a"$'\n'
   rm -f "$home/podman-args"
   proj="$root/a"$'\n'; run_launcher
   nl=$(sed -n 's/^PROJECT: //p' <<<"$out")
@@ -1769,13 +1780,13 @@ l1="$4"; l2="$5"; l3="$6"
 armed=0
 set -T
 trap '"'"'if [[ $armed == 1 ]]; then armed=2; printf "%s\n" "$l1" "$l2" "$l3" > "$CC_LEDGER_FILE"; elif [[ $armed == 0 && $BASH_COMMAND == *CC_LEDGER_FILE* ]]; then armed=1; fi'"'"' DEBUG
-clean_project >/dev/null 2>&1
+clean_project >"$7" 2>&1 && crc=0 || crc=$?
 trap - DEBUG
-echo "armed=$armed"' _ "$ledger" "$d" "$root/no-build-context" "$root/one" "$root/two" "$root/keep") || true
+echo "armed=$armed crc=$crc"' _ "$ledger" "$d" "$root/no-build-context" "$root/one" "$root/two" "$root/keep" "$root/t7-out") && grc=0 || grc=$?
   printf '%s\n' "$root/one" "$root/two" "$root/keep" > "$root/ledger-t7"
-  check "台帳の確認の直後に台帳ができても改行を含むパスで台帳を書き換えない（#308）" \
-    bash -c '[ "$1" = armed=2 ] && cmp -s "$2" "$3"' _ "$got" "$ledger" "$root/ledger-t7"
-  { echo "got=$got"; diff "$root/ledger-t7" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
+  check "台帳の確認の直後に台帳ができても改行を含むパスで台帳を書き換えず、清掃は成功で終わる（#308。子の終了コードも見る。#340）" \
+    bash -c '[ "$1" -eq 0 ] && [ "$2" = "armed=2 crc=0" ] && cmp -s "$3" "$4"' _ "$grc" "$got" "$ledger" "$root/ledger-t7"
+  { echo "got=$got grc=$grc"; cat "$root/t7-out" 2>/dev/null; diff "$root/ledger-t7" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
 
   # T8: 起動の前（BASH_ENV）に PWD に属性が付いていたら、通常の出力の前に止まる（#316。#308 の T8 は
   # 起動できることを見ていた）。-l は判定を後ろへ動かしても同じ結果になるので、最初の cd より前にあることは

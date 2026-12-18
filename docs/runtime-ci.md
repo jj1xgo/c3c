@@ -56,7 +56,8 @@ gh run download -R jj1xgo/c3c <run-id> --dir ./runtime-results
 ```bash
 PODMAN_COMPOSE_PROVIDER=/usr/bin/podman-compose bash tests/test-runtime.sh
 # 起動検査だけを反復するとき。ビルドは not run として記録する。
-bash tests/test-runtime.sh --image localhost/claude-test
+image=localhost/claude-test-…   # ./test-build.sh の始めに出る名前を入れる
+bash tests/test-runtime.sh --image "$image"
 ```
 
 `RUNTIME_RESULTS_DIR` で結果の保存先を指定できる。既定は

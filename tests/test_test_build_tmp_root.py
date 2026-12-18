@@ -68,6 +68,7 @@ LAUNCHER_RUNS = (
     'run_base_image_launcher_tests',
     'run_codex_dir_launcher_tests',
     'run_env_file_launcher_tests',
+    'run_env_exclusion_launcher_tests',
     'run_clean_ledger_launcher_tests',
     'run_missing_directory_launcher_tests',
     'run_ledger_newline_launcher_tests',
@@ -308,8 +309,10 @@ class SandboxInitFailureTests(unittest.TestCase):
 
     def setUp(self):
         self.functions = extract_functions(
-            self, 'launcher_sandbox_init', 'launcher_physical_dir',
+            self, 'launcher_sandbox_init', 'copy_launcher_runner', 'launcher_physical_dir',
             'launcher_tmp_safe_chars', 'launcher_tmp_display', 'finish_by_result')
+        self.functions += re.search(
+            r'^LAUNCHER_RUNNER_FILES=\(.*?\)\n', TEST_BUILD.read_text(encoding='utf-8'), re.M | re.S).group(0)
         self.real_log = extract_functions(self, 'log')
         work = tempfile.TemporaryDirectory(dir='/tmp')
         self.addCleanup(work.cleanup)
@@ -319,7 +322,7 @@ class SandboxInitFailureTests(unittest.TestCase):
         self.tmp.mkdir()
 
     def run_init(self, tmpdir, override='', extra_env=None):
-        env = dict(os.environ, TMPDIR=str(tmpdir), LOG_OUT=str(self.log_out))
+        env = dict(os.environ, TMPDIR=str(tmpdir), LOG_OUT=str(self.log_out), SCRIPT_DIR=str(TEST_BUILD.parent))
         env.update(extra_env or {})
         script = (f'{self.functions}'
                   'log() { printf \'%s\\n\' "$*" >>"$LOG_OUT"; }\n'

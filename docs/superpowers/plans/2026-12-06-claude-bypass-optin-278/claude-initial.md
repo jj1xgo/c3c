@@ -69,7 +69,7 @@
 - **M4.** `check_claude_permission_mode_support` を `check_claude_managed_settings || return 1` の後に置くので、`--check` で managed settings が FAIL すると bypass の行は出ません。意図どおりならその旨を計画に 1 行書いてください。
 - **M5.** injection の試験に、シェル環境の `BYPASS=1` を足すと手軽に守れます。今はスクリプト冒頭の `BYPASS=0` の初期化で上書きされますが、初期化を消すような回帰を捕まえられます。
 - **M6.** Task 3 の「セキュリティモデル」は (a)〜(d) を足すとしか書いていません。769 行冒頭の「Claude は `--permission-mode auto` で起動する」と、781 行の「現在の既定 auto 下の挙動は未計測」の文を書き換えることも明記してください。また (b) は実測しない（公式文書の記述に頼る）ので、「確認日」は文書を確認した日だと書き分けてください。
-- **M7.** Task 4 Step 1 は `<checkout>` を「変更前の c3c」として使います。その HEAD に新しい label が無いこと（`grep claude-permission-mode-support "$checkout/Dockerfile.claude"`（`checkout` は c3c の checkout のパス） が 0 件）を、先に確かめる手順を入れてください（ほかのセッションが進めている可能性があるため）。
+- **M7.** Task 4 Step 1 は `<checkout>` を「変更前の c3c」として使います。その HEAD に新しい label が無いこと（`grep claude-permission-mode-support "$checkout/Dockerfile.claude"`（`checkout` は c3c の checkout のパス）が 0 件）を、先に確かめる手順を入れてください（ほかのセッションが進めている可能性があるため）。
 - **M8.** Task 4 で想定外の結果が出たときの扱いがありません（例: 旧イメージが止まらない、`podman top` が auto を示す）。「止まって jj1xgo に報告する」か、「その場で調べる（`**REQUIRED SUB-SKILL:** Use superpowers:systematic-debugging`）」かを決めて書いてください。
 - **M9.** root `AGENTS.md` は「`c3c`・`entrypoint.sh`・`compose.yml`・`Dockerfile.claude` を変える前に不変条件の該当節を読む」と定めていますが、Task 1・2 の先頭にその手順がありません。
 - **M10.** Task 5 に、区切りごとに台帳（`knowledge/モデル別の実績-本運用-2026-12.md`）へ書くことと、初回のレビューで `review-data` へ書くことがありません（グローバル指示「モデルと実装者の使い分け」の 2 項目め）。

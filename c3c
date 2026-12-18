@@ -1321,8 +1321,10 @@ check_image_layout() {
   esac
   # 番兵 x で label の末尾の改行を残し、podman が付ける改行 1 つだけを外す。落とすと、--check --bypass が [OK] と
   # 出したイメージを、同じ label を厳しく読む pin_run_image() が止める（#343）。下の 2 つの label も同じ。
-  layout=$(podman image inspect --format "{{index .Labels \"$IMAGE_LAYOUT_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null && printf x) || true
-  layout=${layout%$'\n'x}
+  # 失敗した inspect の出力には番兵が付かないので、成功したときだけ外す。
+  if layout=$(podman image inspect --format "{{index .Labels \"$IMAGE_LAYOUT_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null && printf x); then
+    layout=${layout%$'\n'x}
+  fi
   if [[ "$layout" != "$IMAGE_LAYOUT_VERSION" ]]; then
     guard_fail "ERROR: イメージ $IMAGE_NAME は今の c3c のコンテナ内の配置に対応していません（label $IMAGE_LAYOUT_LABEL=${layout:-なし}、必要な値 $IMAGE_LAYOUT_VERSION）。この c3c より前にビルドしたイメージは、コンテナ内のパスや環境変数の配置が違うため、-b で再ビルドしてください。起動を中止します。" || return 1
   fi

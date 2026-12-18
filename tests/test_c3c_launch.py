@@ -128,6 +128,9 @@ elif head == 'image inspect':
             return ''
         print(re.sub(r'[{][{](.*?)[}][}]', lambda m: pin_value(m.group(1).strip()), fmt))
     elif 'io.c3c.image-layout' in fmt:
+        if 'layout_failing_output' in state:
+            sys.stdout.write(state['layout_failing_output'])
+            sys.exit(125)
         print(state.get('layout', '3'))
     elif 'io.c3c.claude-managed-settings' in fmt:
         if state.get('managed_inspect_rc'):
@@ -1523,6 +1526,18 @@ class ClaudeBypassTests(LaunchCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn(f'label {name}=', result.stderr)
                 self.assertEqual(self.compose_calls(), [])
+
+    def test_failed_layout_inspect_output_is_not_taken_for_sentinel(self):
+        # 配置の inspect が途中まで出力して失敗したとき、その出力の「改行と x」を番兵と取り違えて 3 と読まない。
+        self.state['layout_failing_output'] = '3\nx\n'
+        result = self.run_c3c('--check', str(self.proj))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('label io.c3c.image-layout=', result.stdout)
+        self.assertNotIn(': io.c3c.image-layout=', result.stdout)
+        result = self.run_c3c(str(self.proj))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('label io.c3c.image-layout=', result.stderr)
+        self.assertEqual(self.compose_calls(), [])
 
     def test_bypass_launch_does_not_add_image_exists_calls(self):
         result = self.run_c3c('--bypass', str(self.proj))

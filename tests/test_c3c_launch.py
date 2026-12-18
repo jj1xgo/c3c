@@ -499,13 +499,20 @@ class ClaudeJsonDiagnosticTests(LaunchCase):
         fake = self.root / 'fake-readlink'
         fake.mkdir()
         real = shutil.which('readlink', path=os.environ['PATH'])
-        (fake / 'readlink').write_text('#!/bin/sh\ncase "$2" in */.claude.json) exit 1 ;; esac\n'
-                                       f'exec {shlex.quote(real)} "$@"\n')
-        (fake / 'readlink').chmod(0o755)
-        result = self.run_c3c(str(self.proj), env_extra={'PATH': str(fake) + ':' + self.env['PATH']})
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn('は壊れた symlink です（リンク先を辿れません', result.stderr)
-        self.assert_no_containers()
+        # 途中まで出力してから失敗したときも、その途中の文字を見せない（#330 の 1）。終了コード 10 は、末尾の 0 だけを
+        # 見て成功と取り違えないかを確かめる。
+        for label, action in (('no output', 'exit 1'),
+                              ('partial output', "printf 'partial\\n.\\n'; exit 1"),
+                              ('partial output, rc 10', "printf 'partial\\n'; exit 10")):
+            with self.subTest(readlink=label):
+                (fake / 'readlink').write_text(f'#!/bin/sh\ncase "$2" in */.claude.json) {action} ;; esac\n'
+                                               f'exec {shlex.quote(real)} "$@"\n')
+                (fake / 'readlink').chmod(0o755)
+                result = self.run_c3c(str(self.proj), env_extra={'PATH': str(fake) + ':' + self.env['PATH']})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('は壊れた symlink です（リンク先を辿れません', result.stderr)
+                self.assertNotIn('partial', result.stderr)
+                self.assert_no_containers()
 
 
 class EntryResolutionTests(LaunchCase):
@@ -1495,6 +1502,27 @@ class ClaudeBypassTests(LaunchCase):
         self.assertIn('[OK]   Claude bypass mode: io.c3c.claude-permission-mode-support=1', result.stdout)
         result = self.run_c3c('--check', str(self.proj))
         self.assertNotIn('Claude bypass mode', result.stdout)
+
+    def test_label_with_trailing_newline_is_refused(self):
+        # label の末尾の改行を落として比べると、--check --bypass が [OK] を出し、同じイメージの --bypass は
+        # pin_run_image() で止まる（#343 の 3）。--check と、その label を見る起動の両方で止める。
+        cases = (('permission_mode_support', '1\n', 'io.c3c.claude-permission-mode-support', ['--bypass']),
+                 ('layout', '3\n', 'io.c3c.image-layout', []),
+                 ('managed', '1\n', 'io.c3c.claude-managed-settings', []))
+        for key, value, name, launch_args in cases:
+            with self.subTest(label=name):
+                for other in ('permission_mode_support', 'layout', 'managed'):
+                    self.state.pop(other, None)
+                self.state[key] = value
+                result = self.run_c3c('--check', '--bypass', str(self.proj))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('結果: FAIL', result.stdout)
+                self.assertIn(f'label {name}=', result.stdout)
+                self.assertNotIn(f': {name}=', result.stdout)  # [OK] の行を出さない
+                result = self.run_c3c(*launch_args, str(self.proj))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f'label {name}=', result.stderr)
+                self.assertEqual(self.compose_calls(), [])
 
     def test_bypass_launch_does_not_add_image_exists_calls(self):
         result = self.run_c3c('--bypass', str(self.proj))

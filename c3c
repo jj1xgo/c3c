@@ -1319,7 +1319,10 @@ check_image_layout() {
       guard_fail "ERROR: イメージ $IMAGE_NAME の有無を確認できません（podman image exists の終了コード $exists_rc）。Podman のストレージを確認してから再実行してください。起動を中止します。" || return 1
       ;;
   esac
-  layout=$(podman image inspect --format "{{index .Labels \"$IMAGE_LAYOUT_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null || true)
+  # 番兵 x で label の末尾の改行を残し、podman が付ける改行 1 つだけを外す。落とすと、--check --bypass が [OK] と
+  # 出したイメージを、同じ label を厳しく読む pin_run_image() が止める（#343）。下の 2 つの label も同じ。
+  layout=$(podman image inspect --format "{{index .Labels \"$IMAGE_LAYOUT_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null && printf x) || true
+  layout=${layout%$'\n'x}
   if [[ "$layout" != "$IMAGE_LAYOUT_VERSION" ]]; then
     guard_fail "ERROR: イメージ $IMAGE_NAME は今の c3c のコンテナ内の配置に対応していません（label $IMAGE_LAYOUT_LABEL=${layout:-なし}、必要な値 $IMAGE_LAYOUT_VERSION）。この c3c より前にビルドしたイメージは、コンテナ内のパスや環境変数の配置が違うため、-b で再ビルドしてください。起動を中止します。" || return 1
   fi
@@ -1333,9 +1336,10 @@ check_image_layout() {
 # イメージの存在（rc 0）と配置を確かめた後にだけ呼ぶので、podman image exists は呼び直さない。
 check_claude_managed_settings() {
   local v
-  if ! v=$(podman image inspect --format "{{index .Labels \"$CLAUDE_MANAGED_SETTINGS_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null); then
+  if ! v=$(podman image inspect --format "{{index .Labels \"$CLAUDE_MANAGED_SETTINGS_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null && printf x); then
     guard_fail "ERROR: イメージ $IMAGE_NAME を inspect できないため、managed settings への対応を確認できません。起動を中止します。" || return 1
   fi
+  v=${v%$'\n'x}
   if [[ "$v" != "$CLAUDE_MANAGED_SETTINGS_VERSION" ]]; then
     guard_fail "ERROR: イメージ $IMAGE_NAME はコンテナの中の /cd を止める managed settings を持っていません（label $CLAUDE_MANAGED_SETTINGS_LABEL=${v:-なし}、必要な値 $CLAUDE_MANAGED_SETTINGS_VERSION）。-b で再ビルドしてください（#243）。起動を中止します。" || return 1
   fi
@@ -1352,9 +1356,10 @@ check_claude_managed_settings() {
 check_claude_permission_mode_support() {
   [[ $BYPASS -eq 1 ]] || return 0
   local v
-  if ! v=$(podman image inspect --format "{{index .Labels \"$CLAUDE_PERMISSION_MODE_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null); then
+  if ! v=$(podman image inspect --format "{{index .Labels \"$CLAUDE_PERMISSION_MODE_LABEL\"}}" "$IMAGE_NAME" 2>/dev/null && printf x); then
     guard_fail "ERROR: イメージ $IMAGE_NAME を inspect できないため、--bypass への対応を確認できません。起動を中止します。" || return 1
   fi
+  v=${v%$'\n'x}
   if [[ "$v" != "$CLAUDE_PERMISSION_MODE_VERSION" ]]; then
     guard_fail "ERROR: イメージ $IMAGE_NAME は --bypass に対応していません（label $CLAUDE_PERMISSION_MODE_LABEL=${v:-なし}、必要な値 $CLAUDE_PERMISSION_MODE_VERSION）。-b で再ビルドしてください（#278）。起動を中止します。" || return 1
   fi
@@ -1753,9 +1758,10 @@ guard_claude_json() {
   resolve_claude_config_base || return 0
   f="$CLAUDE_CONFIG_BASE_REAL/.claude.json"
   if [[ -L "$f" && ! -e "$f" ]]; then
-    # リンク先は番兵で末尾の改行を保ち、%q で 1 語にして見せる（制御文字を端末に効かせない。#322）。
-    # readlink が失敗したらリンク先を出さない。起動の前に readonly にされうる変数に代入しないよう、位置引数で受ける。
-    guard_fail "ERROR: $f は壊れた symlink です（リンク先$(set -- "$(readlink -- "$f" && printf .)" && [[ "$1" == *$'\n.' ]] && printf ' %q ' "${1%$'\n.'}")を辿れません。存在しないかループしています）。リンク先を直すか、実ファイルに置き換えてください。起動を中止します。" || return 1
+    # リンク先は、後ろに付けた readlink の終了コードを番兵にして末尾の改行を保ち、%q で 1 語にして見せる（制御文字を
+    # 端末に効かせない。#322）。終了コードが 0 のとき（末尾が改行と 0）だけ出し、途中まで出力して失敗したものは
+    # 出さない（#330）。起動の前に readonly にされうる変数に代入しないよう、位置引数で受ける。
+    guard_fail "ERROR: $f は壊れた symlink です（リンク先$(set -- "$(readlink -- "$f"; printf %s "$?")" && [[ "$1" == *$'\n0' ]] && printf ' %q ' "${1%$'\n0'}")を辿れません。存在しないかループしています）。リンク先を直すか、実ファイルに置き換えてください。起動を中止します。" || return 1
   elif [[ ! -e "$f" && ! -L "$f" ]]; then
     guard_fail "ERROR: $f がありません。ホストで Claude Code に一度ログインすると作られます。起動を中止します。" || return 1
   elif [[ -L "$f" && -d "$f" ]]; then

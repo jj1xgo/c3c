@@ -62,10 +62,14 @@ record = {'args': args, 'stdin': stdin,
                                                   'C3C_TEST_PARENT_EXPORT')},
           'env_keys': sorted(os.environ)}
 # #321: 呼ばれた時点でブロックしている信号（/proc/self/status の SigBlk）。
-with open('/proc/self/status') as handle:
-    for line in handle:
-        if line.startswith('SigBlk:'):
-            record['sigblk'] = int(line.split(':', 1)[1].strip(), 16)
+# 読めない環境（procfs が無い・読めない）では記録を省く。0 として扱わない（信号の試験だけが「観測できなかった」として落ちる。#328）。
+try:
+    with open('/proc/self/status') as handle:
+        for line in handle:
+            if line.startswith('SigBlk:'):
+                record['sigblk'] = int(line.split(':', 1)[1].strip(), 16)
+except OSError:
+    pass
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
 is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
@@ -2256,9 +2260,10 @@ os.execvp(args[3], args[3:])
                 # 制御端末にはしない。切断時の EIO と SIGPIPE を SIGHUP と分けて見る。
                 try:
                     proc = subprocess.Popen(['bash', self.c3c, self.proj], env=self.env, cwd=self.root,
-                                            stdin=subprocess.DEVNULL, stderr=writer, start_new_session=True,
-                                            preexec_fn=unblock_signals,
-                                            stdout=writer if kind == 'pty' else subprocess.DEVNULL)
+                                            stdin=subprocess.DEVNULL,
+                                            stdout=writer if kind == 'pty' else subprocess.DEVNULL,
+                                            stderr=writer, start_new_session=True,
+                                            preexec_fn=unblock_signals)
                 finally:
                     os.close(writer)
                 try:

@@ -47,12 +47,16 @@ record = {'args': args, 'stdin': stdin,
                                                   'C3C_LAUNCH_IDENTITY_FILE')}}
 # #301: 呼ばれた時点で無視している信号（/proc/self/status の SigIgn）。承認の記録を書く間の無視が漏れていないかを見る。
 # #321: SigBlk（ブロックしている信号）も残す。
-with open('/proc/self/status') as handle:
-    for line in handle:
-        if line.startswith('SigIgn:'):
-            record['sigign'] = int(line.split(':', 1)[1].strip(), 16)
-        if line.startswith('SigBlk:'):
-            record['sigblk'] = int(line.split(':', 1)[1].strip(), 16)
+# 読めない環境（procfs が無い・読めない）では記録を省く。0 として扱わない（信号の試験だけが「観測できなかった」として落ちる。#328）。
+try:
+    with open('/proc/self/status') as handle:
+        for line in handle:
+            if line.startswith('SigIgn:'):
+                record['sigign'] = int(line.split(':', 1)[1].strip(), 16)
+            if line.startswith('SigBlk:'):
+                record['sigblk'] = int(line.split(':', 1)[1].strip(), 16)
+except OSError:
+    pass
 # #281: 本起動（検査用の override の無い compose run）に渡った起動の身元情報のファイルを、その時点で読んで残す。
 is_preflight = any(a.endswith('compose.preflight.yml') for a in args)
 if args[:1] == ['compose'] and 'run' in args and not is_preflight and os.environ.get('C3C_LAUNCH_IDENTITY_FILE'):
@@ -201,8 +205,11 @@ def unblock_signals():
     起動時に外さない（SIGCHLD だけは外す）。そのため、試験のプロセスが HUP・INT・TERM をブロックしていると、
     グループに送った信号が launcher に届かず、正しい実装でも信号の試験が落ちる。端末から普通に起動したときと
     同じく、何もブロックしない状態にする。fork した子は保留中の信号を受け継がない。
-    tty の側では `setsid()` と `TIOCSCTTY` の後に呼ぶ（#321）。順を入れ替えても子が受ける信号は同じで、
-    `setsid()` の前に親のグループへ届いた信号は、ブロック中なら保留になり、外したときに届く。"""
+    tty の側では `setsid()` と `TIOCSCTTY` の後に呼ぶ（#321。#321 の完了の条件に合わせた順で、今も残している）。
+    順で変わらないこと: `setsid()` より前に（子が親のプロセスグループにいる間に）子にも送られた信号は、
+    ブロック中なら保留になり、`setsid()` を経ても外したときに届く。どちらの順でも子は受ける。
+    `setsid()` の後に古いグループへ送った信号は、どちらの順でも子に届かない。
+    順で変わりうること: 同じ標準の信号がブロック中に 2 回送られると 1 回にまとまるので、届く回数は順で変わりうる。"""
     signal.pthread_sigmask(signal.SIG_SETMASK, [])
 
 

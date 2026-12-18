@@ -5,6 +5,7 @@ test-build.sh から check() の定義だけを取り出し、本物の unittest
 
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -80,6 +81,19 @@ class CheckSkipLinesTests(unittest.TestCase):
             'env', 'PYTHONDONTWRITEBYTECODE=1', 'python3', '-m', 'unittest', 'discover',
             '-s', str(self.tmp), '-p', 'test_sample.py', '-v', extra_env=extra_env,
         )
+
+    def run_fake_unittest(self, text):
+        """`python3 -m unittest` が、与えた text をそのまま標準エラー出力に書いて終わる形にして check() を走らせる。
+
+        標準ライブラリの unittest を、PYTHONPATH の同名のパッケージで隠す。check() に渡る出力を試験が決めるので、
+        Python の版で色が出るかどうか（3.14 から）に頼らない。"""
+        fake = self.tmp / 'fake'
+        (fake / 'unittest').mkdir(parents=True)
+        (fake / 'unittest' / '__init__.py').write_text('', encoding='utf-8')
+        (fake / 'unittest' / '__main__.py').write_text(
+            f'import sys\nsys.stderr.write({text!r})\n', encoding='utf-8')
+        return self.run_check_command(
+            'env', f'PYTHONPATH={fake}', 'python3', '-m', 'unittest', 'discover')
 
     def only_line(self, lines, text):
         found = [line for line in lines if text in line]
@@ -192,6 +206,26 @@ class Plain(unittest.TestCase):
                 self.assertNotIn('\x1b', line)
         self.assertNotIn('unittest の集計', stdout)
 
+    def test_colored_output_is_read_independent_of_python(self):
+        # SGR で色を付けた結果の行と集計の行を、Python の版によらず check() に渡す（#332 の 2）。
+        text = ("\x1b[33mtest_c (m.C)\x1b[0m ... \x1b[33mskipped 'reason-color'\x1b[0m\n\n"
+                "\x1b[32mOK\x1b[0m (skipped=1)\n")
+        stdout = self.run_fake_unittest(text)[0]
+        lines = stdout.splitlines()
+        skip_lines = [line for line in lines if line.startswith('    skip: ')]
+        self.assertEqual(skip_lines, ["    skip: test_c (m.C) ... skipped 'reason-color'"], lines)
+        self.assertNotIn('\x1b', stdout)
+        self.assertNotIn('unittest の集計', stdout)
+
+    def test_last_summary_line_is_used(self):
+        # 集計の行が複数あるときは最後のものを使う（#332 の 6）。最初の `skipped=3` を使うと件数が合わない行が出る。
+        text = "OK (skipped=3)\ntest_c (m.C) ... skipped 'r'\nOK (skipped=1)\n"
+        stdout = self.run_fake_unittest(text)[0]
+        lines = stdout.splitlines()
+        self.assertNotIn('unittest の集計', stdout)
+        self.assertEqual([line for line in lines if line.startswith('    skip: ')],
+                         ["    skip: test_c (m.C) ... skipped 'r'"], lines)
+
     def test_non_unittest_output_adds_nothing(self):
         stdout = self.run_check_command('printf', "a (b.c) ... skipped 'x'\\n")[0]
         lines = stdout.splitlines()
@@ -226,13 +260,28 @@ class Plain(unittest.TestCase):
         self.only_line(lines, '[PASS]')
         self.assertEqual(lines[-1], UNREADABLE_LINE, lines)
 
+    def unittest_calls(self):
+        """test-build.sh の unittest を走らせる check の呼び出しを、`\\` で継いだ行もつないで語に分けて返す。"""
+        text = re.sub(r'\\\n[ \t]*', ' ', TEST_BUILD.read_text(encoding='utf-8'))
+        calls = []
+        for line in text.splitlines():
+            if not re.match(r'\s*check "', line) or 'unittest' not in line:
+                continue
+            words = shlex.split(line, comments=True)
+            for index in range(1, len(words)):
+                if words[index - 1] == '-m' and words[index] == 'unittest':
+                    calls.append(words[index + 1:])
+                    break
+        return calls
+
     def test_every_unittest_call_is_verbose(self):
-        calls = [line for line in TEST_BUILD.read_text(encoding='utf-8').splitlines()
-                 if re.match(r'\s*check "', line) and 'python3 -m unittest discover' in line]
+        calls = self.unittest_calls()
         self.assertGreaterEqual(len(calls), 19)
-        for line in calls:
-            self.assertRegex(line.split('python3 -m unittest', 1)[1], r'(?<!\S)-v(?!\S)')
-        self.assertTrue(any('-p "test_test_build_check.py"' in line for line in calls))
+        for rest in calls:
+            self.assertIn('-v', rest, rest)
+        patterns = {rest[rest.index('-p') + 1] for rest in calls if '-p' in rest}
+        for name in ('test_c3c_launch.py', 'test_test_build_check.py'):
+            self.assertIn(name, patterns)
 
 
 if __name__ == '__main__':

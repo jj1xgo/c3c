@@ -1780,12 +1780,12 @@ l1="$4"; l2="$5"; l3="$6"
 armed=0
 set -T
 trap '"'"'if [[ $armed == 1 ]]; then armed=2; printf "%s\n" "$l1" "$l2" "$l3" > "$CC_LEDGER_FILE"; elif [[ $armed == 0 && $BASH_COMMAND == *CC_LEDGER_FILE* ]]; then armed=1; fi'"'"' DEBUG
-clean_project >"$7" 2>&1 && crc=0 || crc=$?
+clean_project >"$7" 2>&1
 trap - DEBUG
-echo "armed=$armed crc=$crc"' _ "$ledger" "$d" "$root/no-build-context" "$root/one" "$root/two" "$root/keep" "$root/t7-out") && grc=0 || grc=$?
+echo "armed=$armed"' _ "$ledger" "$d" "$root/no-build-context" "$root/one" "$root/two" "$root/keep" "$root/t7-out") && grc=0 || grc=$?
   printf '%s\n' "$root/one" "$root/two" "$root/keep" > "$root/ledger-t7"
-  check "台帳の確認の直後に台帳ができても改行を含むパスで台帳を書き換えず、清掃は成功で終わる（#308。子の終了コードも見る。#340）" \
-    bash -c '[ "$1" -eq 0 ] && [ "$2" = "armed=2 crc=0" ] && cmp -s "$3" "$4"' _ "$grc" "$got" "$ledger" "$root/ledger-t7"
+  check "台帳の確認の直後に台帳ができても改行を含むパスで台帳を書き換えず、清掃は成功で終わる（#308。子の終了コードも見る。単独の呼び出しなので途中の失敗は set -e で止まる。#340）" \
+    bash -c '[ "$1" -eq 0 ] && [ "$2" = "armed=2" ] && cmp -s "$3" "$4"' _ "$grc" "$got" "$ledger" "$root/ledger-t7"
   { echo "got=$got grc=$grc"; cat "$root/t7-out" 2>/dev/null; diff "$root/ledger-t7" "$ledger"; } >> "$LOG_FILE" 2>&1 || true
 
   # T8: 起動の前（BASH_ENV）に PWD に属性が付いていたら、通常の出力の前に止まる（#316。#308 の T8 は

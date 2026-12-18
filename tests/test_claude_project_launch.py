@@ -5,6 +5,7 @@ tests/test_launch_preflight.py の LaunchCase（隔離 HOME・fixture project・
 検査用コンテナの protocol は fake compose が state['claude_preflight'] から返す。
 """
 
+import hashlib
 import itertools
 import json
 import os
@@ -19,6 +20,8 @@ import unittest
 from test_launch_preflight import LaunchCase
 
 HASH_A = 'a' * 64
+# use_mcp() が書く .mcp.json の stdio の部分を `jq -S -c` した形に改行を足したものの sha256。MCP の承認記録の中身（#340）。
+MCP_RECORD_HASH = hashlib.sha256(b'[{"key":"s","value":{"command":"x"}}]\n').hexdigest()
 HASH_B = 'b' * 64
 SIG_MASK = (1 << 0) | (1 << 1) | (1 << 14)  # HUP・INT・TERM（SigIgn のビットは信号番号 - 1）
 # --clean <dir> のスキップの表示（#302）。rc 1 は入れない、rc 2 は見つからないか確かめられない。
@@ -833,7 +836,7 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         record = self.store / self.project_name()
         self.assertTrue(record.is_file() and not record.is_symlink())
-        self.assertRegex(record.read_text(), r'\A[0-9a-f]{64}\Z')
+        self.assertEqual(record.read_text(), MCP_RECORD_HASH)
         self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.store.stat().st_mode), 0o700)
         self.assertEqual(list(self.store.glob('.tmp.*')), [])
@@ -868,7 +871,7 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
         self.assertEqual(len(self.main_runs()), 1)
         record = self.store / self.project_name()
         self.assertTrue(record.is_file() and not record.is_symlink())
-        self.assertRegex(record.read_text(), r'\A[0-9a-f]{64}\Z')
+        self.assertEqual(record.read_text(), MCP_RECORD_HASH)
         self.assertEqual(list(self.store.glob('.tmp.*')), [])
 
     def test_mcp_record_leaf_symlink_is_replaced_not_followed(self):
@@ -894,7 +897,7 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
                 else:
                     self.assertEqual(self.outside_tree(target), before)
                 self.assertFalse(record.is_symlink())
-                self.assertRegex(record.read_text(), r'\A[0-9a-f]{64}\Z')
+                self.assertEqual(record.read_text(), MCP_RECORD_HASH)
 
     def test_mcp_record_position_is_real_dir_stops(self):
         # 記録の位置が実体のディレクトリなら、mv -T が失敗して起動を止め、ディレクトリの中身を残す。
@@ -926,7 +929,7 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
         self.use_mcp()
 
         def check(text):
-            self.assertRegex(text, r'\A[0-9a-f]{64}\Z')
+            self.assertEqual(text, MCP_RECORD_HASH)
         self.assert_record_survives_group_signal('mcp-approvals', self.store / self.project_name(), check)
 
     def test_hup_term_restored_after_mcp_record_write(self):
@@ -934,7 +937,7 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
         self.use_mcp()
 
         def check(text):
-            self.assertRegex(text, r'\A[0-9a-f]{64}\Z')
+            self.assertEqual(text, MCP_RECORD_HASH)
         self.assert_hup_term_restored_after_record_write(self.store / self.project_name(), check)
 
     def test_signal_ignore_does_not_leak_to_later_commands(self):

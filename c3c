@@ -387,7 +387,7 @@ fi
 # dirname と pwd -P の出力には番兵を付け、名前の末尾の改行を落とさない（落とすと改行の無い同名のディレクトリを
 # 基点にする。#315）。番兵の前が空（dirname の出力が空）なら止める。置き場の実体の名前に制御文字があれば止める
 # （改行を保った置き場は、同梱の empty.gitconfig の bind の検査とビルドのキャッシュの読み方で割れるため。#315）。
-# エラーはパスを %q で見せる（#322）。
+# 置き場の名前の制御文字のエラーは、パスを %q で見せる（#322）。
 resolve_launcher_path() {
   local target="$1" link dir hops=0
   while [[ -L "$target" ]]; do
@@ -1768,7 +1768,7 @@ guard_claude_json() {
   return 0
 }
 
-# CLAUDE_CONFIG_DIR（未設定なら HOME）の基点を解決する。guard_fail も export もしない
+# CLAUDE_CONFIG_DIR（未設定か空なら HOME）の基点を解決する。guard_fail も export もしない
 # （guard_claude_json() と prepare_claude_config_ro() が同じ基点を見るための共通処理。#159）。
 # 成功時は CLAUDE_CONFIG_BASE_REAL（compose に渡す実体）と CLAUDE_CONFIG_BASE_HOST（plugin
 # 別名用の「~ 展開済み・実体未解決」の綴り）を設定して 0 を返す。失敗時は種類を返す:

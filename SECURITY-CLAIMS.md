@@ -111,7 +111,7 @@ trust は全プロジェクトで 1 つになる。一度受け入れると、�
 `io.c3c.claude-project-audit-protocol` が対応 protocol と一致しなければ `-b` を案内して止める。ホストに python3 が
 無ければ止める。検査用コンテナ（非 TTY、stdin は `/dev/null`）でイメージ内の `claude-project-audit.py` が 2 ファイルの
 ファイル全体を hash し、表示用の内容と合わせて protocol の JSON 1 文書を出す。launcher はそれを厳密に検証し、
-初回・変更時にホストで内容（`env` の値を含む。ASCII 制御文字は除く）を表示して確認する。承認記録
+初回・変更時にホストで内容（各ファイルの先頭 200 行まで。`env` の値を含む。ASCII 制御文字は除く）を表示して確認する。承認記録
 （protocol と hash だけ）はホスト側に、置き場の途中の symlink を辿らずに atomic に書き（#284。保証は、段へ入る前の lstat の判定と、入るたびの全段の device と inode の照合〈#297〉まで。段の名前が続いていることと、照合の途中・後の差し替えは確かめない。記録を読む処理と bind は置き場のパスで開くので symlink を辿りうる。README の限界）、本起動には `:ro` で渡す。本起動の `entrypoint.sh` は
 `.mcp.json` ゲートの後・秘密の export より前に同じ helper で再照合し、一致しなければ `/dev/tty` で確認する
 （TTY が無ければ止める。記録はしない）。確認を出さずに止める条件: `enabledPlugins` に `false` でない値、
@@ -146,8 +146,11 @@ c3c は対象 repo で git を実行せず、ホストの `~/.claude.json` に�
 - `~/.claude.json` の `projects["/workspace"]` に、侵害されたセッションが local scope の MCP 等を書き足す経路は
   残る（README の既存の記述と同じ）。
 - 定義の承認であり、hook が呼ぶスクリプトや依存パッケージの内容や安全性を保証しない。
+- 確認で表示するのは各ファイルの先頭 200 行までで、それより後ろは省略した行数だけを出す。201 行目より後ろの hook や
+  `env` は画面に出ないまま承認できる（hash はファイル全体から計算するので、省略した部分の変更も次の起動で検出し、確認を出す）。
+  省略が出たら、承認の前にファイルを直接読む。
 - 表示から除くのは ASCII 制御文字（C0 と DEL）だけで、C1 制御文字（U+0080〜U+009F）や Unicode の bidi 制御等は
-  除かない。`env` の値は表示に出る（秘密を置けば見える。永続化するのは hash だけ）。
+  除かない。ただし行の分割に使う文字（C1 の U+0085 と、U+2028・U+2029 を含む）は改行として表示し、文字そのものは残らない。`env` の値は表示に出る（秘密を置けば見える。永続化するのは hash だけ）。
 - `.claude/skills` 自体と、各項目 `.claude/skills/<name>` から `.claude-plugin/plugin.json` までのどこかの段が、`/workspace` の外を指す symlink や解決できない symlink だと、判定不能で起動しない。それより下にある skill の他のファイル（`SKILL.md` など）の symlink は辿らず、止めない（本文を審査しないのと同じ扱い）。
 - 作業ディレクトリが Claude Code の設定ディレクトリの親（既定ではホームディレクトリ）だと、user 設定（settings と skills）が `/workspace/.claude/` の配下として見え、project 設定として審査される。user 設定での plugin の有効化・`extraKnownMarketplaces`・`CLAUDE_CODE_PLUGIN_*`・skills-directory plugin・外を指す symlink も、確認の前に止める対象や判定不能になる。
 - 網羅性（審査対象の集合）は、実装時（2026-09-26）の公式ドキュメント（permissions の「What runs before you trust

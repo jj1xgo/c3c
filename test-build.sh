@@ -2451,6 +2451,19 @@ run_codex_dir_launcher_tests() {
   reject_case_expect "H31: CODEX_HOME が CODEX_DIR の中を通って .. で出る" "$home/.codex-container" \
     "ホストの Codex の設定（CODEX_HOME=$h31_home の $h31_home）へ向かう解決の途中の段（$cc_real/sub。" CODEX_HOME="$h31_home"
   rmdir "$home/.codex-container/sub"
+  # H32〜H34: CODEX_HOME の途中が通常ファイルでたどれないとき（<通常ファイル>/sub）も、たどれない段も名前として扱い、
+  # .. を処理した位置で比べる（#286。HOME_MOUNT と同じ）。重ならなければ起動は進み、途中のファイルが CODEX_DIR の中に
+  # あれば止まる。
+  : > "$home/nf"; : > "$home/.codex-container/nf"
+  ln -s "$home/.codex-container/nf/sub" "$home/chl"
+  run_launcher CODEX_HOME="$home/nf/sub" CODEX_DIR="$home/.codex-container"
+  check "H32: 途中が通常ファイルの CODEX_HOME は、重ならなければ起動が進む（rc=$rc）" [ "$rc" -eq 0 ]
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  reject_case_expect "H33: CODEX_HOME の symlink の先の途中の通常ファイルが CODEX_DIR の中にある" "$home/.codex-container" \
+    "$cc_real/nf/sub）と重なります" CODEX_HOME="$home/chl"
+  reject_case_expect "H34: CODEX_HOME が CODEX_DIR の中の通常ファイルを通って .. で出る" "$home/.codex-container" \
+    "へ向かう解決の途中の段（$cc_real/nf。" CODEX_HOME="$home/.codex-container/nf/../../chx"
+  rm -f "$home/nf" "$home/.codex-container/nf" "$home/chl"
   # H23・H24: .. の前に symlink がある値は、カーネルと同じ物理解決（cd -P）の実体をつなぎ、検査もその実体にする。論理的な
   # cd で link/.. を文字で畳むと、-d・-ef が見た実体と別のディレクトリ（ここではホストの ~/.codex・CODEX_HOME）を rw で
   # つなぐ（PR #285 の PR 後レビューの C1）。物理解決の実体はホストの設定ディレクトリではないので、起動は進む。
@@ -3340,15 +3353,16 @@ run_home_mount_launcher_tests() {
 
   # 異常系: 起動は rc≠0・同じ ERROR 行にキー名が語として現れる（HOME_MOUNT は HOME_MOUNT_RO の一部に一致しない）・
   # compose へ到達しない。--check も rc≠0 と同じ条件。別のガードの ERROR と INFO のキー名の一覧の組では通らない。
-  # 引数: $1=期待するキー名、$2=説明。env は呼び出し側が $proj/.c3c/env に書く。
+  # 引数: $1=期待するキー名、$2=説明、$3=同じ ERROR 行に現れる文（出どころの名前。#287。省くと見ない）、$4 以降=シェル環境の変数。
+  # .c3c/env は呼び出し側が $proj/.c3c/env に書く。
   hm_expect_reject() {
-    run_launcher
+    run_launcher "${@:4}"
     check "$2（起動）" \
-      bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qE "(^|[^A-Z_])$4([^A-Z_]|\$)" && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root" "$1"
+      bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -F -- "$5" | grep -qE "(^|[^A-Z_])$4([^A-Z_]|\$)" && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root" "$1" "${3:-}"
     printf '%s\n' "$out" >> "$LOG_FILE"
-    run_launcher_check
+    run_launcher_check "${@:4}"
     check "$2（--check）" \
-      bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qE "(^|[^A-Z_])$3([^A-Z_]|\$)"' _ "$rc" "$out" "$1"
+      bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -F -- "$4" | grep -qE "(^|[^A-Z_])$3([^A-Z_]|\$)"' _ "$rc" "$out" "$1" "${3:-}"
   }
 
   # 正常系
@@ -3532,14 +3546,16 @@ run_home_mount_launcher_tests() {
   for value in 'SECRETS_DIR=rsec' 'GITCONFIG_FILE=rgc'; do
     for key in HOME_MOUNT HOME_MOUNT_RO; do
       printf '%s\n%s=~/data/pair\n' "$value" "$key" > "$proj/.c3c/env"
-      hm_expect_reject "$key" "相対パスの守っている領域があると止まる: $value と $key"
+      hm_expect_reject "$key" "相対パスの守っている領域があると止まる: $value と $key" \
+        "ERROR: HOME_MOUNT か HOME_MOUNT_RO を使うときは、${value%%=*}（${value#*=}）を絶対パスか"
     done
   done
 
   # 守っている領域のパスを解決できない（symlink のループ）と、比べずに通さず止める（#260 の PR 後レビュー）。
   ln -s "$home/cxa" "$home/.codex"; ln -s "$home/.codex" "$home/cxa"
   printf 'HOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
-  hm_expect_reject HOME_MOUNT "守っている領域のパスが symlink のループで解決できないと止まる"
+  hm_expect_reject HOME_MOUNT "守っている領域のパスが symlink のループで解決できないと止まる" \
+    "ERROR: HOME の .codex（"
   rm -- "$home/.codex" "$home/cxa"
   # realpath 自体が失敗したときも止める（Sol I2 の再現の形。shim はこのパスのときだけ失敗し、ほかは本物に渡す）。
   mkdir -p "$home/rpfail"; chmod 700 "$home/rpfail"
@@ -3559,7 +3575,8 @@ SHIM
   ln -s "$home/dotf/claude.json" "$home/.claude.json"
   for key in HOME_MOUNT HOME_MOUNT_RO; do
     printf '%s=~/dotf\n' "$key" > "$proj/.c3c/env"
-    hm_expect_reject "$key" "基点の .claude.json の実体と重なると止まる: $key=~/dotf"
+    hm_expect_reject "$key" "基点の .claude.json の実体と重なると止まる: $key=~/dotf" \
+      "秘密か認証の置き場（HOME の Claude 設定: "
   done
   rm -- "$home/.claude.json"; mv -- "$home/dotf/claude.json" "$home/.claude.json"
 
@@ -3595,7 +3612,8 @@ SHIM
     }
     local SCRIPT_DIR="$home/tools/c3c"
     printf 'HOME_MOUNT=~/tools\n' > "$proj/.c3c/env"
-    hm_expect_reject HOME_MOUNT "HOME_MOUNT が守っている領域を含むと止まる: RUN_DIR と ~/tools"
+    hm_expect_reject HOME_MOUNT "HOME_MOUNT が守っている領域を含むと止まる: RUN_DIR と ~/tools" \
+      "守っている領域（c3c の checkout: "
   }
   hm_run_dir_case
 
@@ -3609,7 +3627,7 @@ SHIM
       printf '%s=%s\n' "$key" "$value" > "$proj/.c3c/env"
       hm_expect_reject "$key" "ホストの ~/.codex が symlink のとき、その実体と重なると止まる: $key=$value"
       check "ホストの ~/.codex が symlink のとき、止まる理由は ~/.codex の実体との重なり: $key=$value" \
-        bash -c 'grep -F "ERROR:" <<< "$1" | grep -F "秘密か認証の置き場" | grep -qF "$2/cxtop/codex）"' _ "$out" "$real_home"
+        bash -c 'grep -F "ERROR:" <<< "$1" | grep -F "秘密か認証の置き場（HOME の .codex: " | grep -qF "$2/cxtop/codex）"' _ "$out" "$real_home"
     done
   done
   rm -- "$home/.codex"
@@ -3638,11 +3656,11 @@ SHIM
       printf '%s=%s\n' "$key" "$value" > "$proj/.c3c/env"
       run_launcher CODEX_HOME="$real_home/chome"
       check "ホストの CODEX_HOME と重なると止まる: $key=$value（起動）" \
-        bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（$4/chome）" && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root" "$real_home"
+        bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（シェル環境の CODEX_HOME: $4/chome）" && [ ! -e "$3/compose-env" ]' _ "$rc" "$out" "$root" "$real_home"
       printf '%s\n' "$out" >> "$LOG_FILE"
       run_launcher_check CODEX_HOME="$real_home/chome"
       check "ホストの CODEX_HOME と重なると止まる: $key=$value（--check）" \
-        bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（$3/chome）"' _ "$rc" "$out" "$real_home"
+        bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（シェル環境の CODEX_HOME: $3/chome）"' _ "$rc" "$out" "$real_home"
     done
   done
   printf 'HOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
@@ -3651,9 +3669,133 @@ SHIM
   # 末尾の / は比べる側（home_mount_forms()）が正規化するので、ここで落とさない（CODEX_HOME=/ が空になって漏れる）。
   run_launcher CODEX_HOME=/
   check "ホストの CODEX_HOME が / なら、どの HOME_MOUNT とも重なって止まる" \
-    bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（/）"' _ "$rc" "$out"
+    bash -c '[ "$1" != 0 ] && grep -F "ERROR:" <<< "$2" | grep -qF "秘密か認証の置き場（シェル環境の CODEX_HOME: /）"' _ "$rc" "$out"
   printf '%s\n' "$out" >> "$LOG_FILE"
   rm -rf -- "${home:?}/chome"
+
+  # エラー文に、比べた相手の出どころの名前を出す（#287）。行: キー|.c3c/env の設定（無ければ空）|キーの値|期待する文。
+  mkdir -p "$home/.codex/plugins" "$home/cxp/cache" "$home/dotf"
+  ln -s "$home/cxp/cache" "$home/.codex/plugins/cache"
+  ln -s "$home/data/pair/mid" "$home/gc4"; ln -s "$home/dot/gitconfig" "$home/data/pair/mid"
+  ln -s "$home/data/pair/rmid" "$home/ro4"; ln -s "$home/data/guard" "$home/data/pair/rmid"
+  ln -s "$home/data/pair/smid" "$home/sec4"; ln -s "$home/secrets/c3c" "$home/data/pair/smid"
+  local row setting expect
+  for row in 'HOME_MOUNT_RO|SECRETS_DIR=~/secrets/c3c|~/secrets|秘密か認証の置き場（SECRETS_DIR: ' \
+             'HOME_MOUNT_RO|CODEX_DIR=~/data/guard/codex|~/data/guard|秘密か認証の置き場（CODEX_DIR: ' \
+             'HOME_MOUNT_RO|CLAUDE_CONFIG_DIR=~/cfg|~/cfg|秘密か認証の置き場（CLAUDE_CONFIG_DIR: ' \
+             'HOME_MOUNT|SECRETS_DIR=~/sec4|~/data/pair|秘密か認証の置き場（SECRETS_DIR）へ向かう解決の途中の段（' \
+             'HOME_MOUNT|GITCONFIG_FILE=~/dot/gitconfig|~/dot|守っている領域（GITCONFIG_FILE: ' \
+             'HOME_MOUNT|GITCONFIG_FILE=~/gc4|~/data/pair|守っている領域（GITCONFIG_FILE）へ向かう解決の途中の段（' \
+             'HOME_MOUNT|HOME_MOUNT_RO=~/ro4|~/data/pair|守っている領域（HOME_MOUNT_RO）へ向かう解決の途中の段（' \
+             'HOME_MOUNT|AGENTS_DIR=~/x/agents|~/x|守っている領域（AGENTS_DIR: ' \
+             'HOME_MOUNT||~/cxp|守っている領域（HOME の .codex: ' \
+             'HOME_MOUNT_RO|SECRETS_DIR=rsec|~/data/guard|SECRETS_DIR（rsec）を絶対パスか'; do
+    IFS='|' read -r key setting value expect <<< "$row"
+    printf '%s\n%s=%s\n' "$setting" "$key" "$value" > "$proj/.c3c/env"
+    hm_expect_reject "$key" "エラー文に出どころの名前を出す: ${setting:-~/.codex} と $key=$value" "$expect"
+  done
+  rm -rf -- "${home:?}/.codex" "${home:?}/cxp"
+  # HOME_MOUNT_RO だけでも、plugins/cache が symlink のループなら止まる（#286。止める動きは残すと決めた）。
+  mkdir -p "$home/.codex/plugins"
+  ln -s "$home/pcl" "$home/.codex/plugins/cache"; ln -s "$home/.codex/plugins/cache" "$home/pcl"
+  printf 'HOME_MOUNT_RO=~/data/guard\n' > "$proj/.c3c/env"
+  hm_expect_reject HOME_MOUNT_RO "HOME_MOUNT_RO だけでも plugins/cache が symlink のループなら止まる" \
+    "ERROR: HOME の .codex（$home/.codex/plugins/cache）のパスを解決できません"
+  rm -rf -- "${home:?}/.codex" "${home:?}/pcl"
+  # パスに | があっても、名前との区切りがずれない（最初の | だけで分ける）。4 つの比較の loop を 1 つずつ通す。
+  mkdir -p "$home/data/pair/a|b" "$home/data/pair/g|c"
+  printf '[user]\n' > "$home/data/pair/g|c/gitconfig"
+  ln -s "$home/data/pair/m|s" "$home/secp"; ln -s "$home/secrets/c3c" "$home/data/pair/m|s"
+  ln -s "$home/data/pair/m|g" "$home/gcp"; ln -s "$home/dot/gitconfig" "$home/data/pair/m|g"
+  printf 'HOME_MOUNT_RO=~/data/pair\n' > "$proj/.c3c/env"
+  hm_expect_reject HOME_MOUNT_RO "パスに | がある（秘密の置き場との重なり）" \
+    "秘密か認証の置き場（シェル環境の CODEX_HOME: $home/data/pair/a|b）" CODEX_HOME="$home/data/pair/a|b"
+  printf 'SECRETS_DIR=~/secp\nHOME_MOUNT_RO=~/data/pair\n' > "$proj/.c3c/env"
+  hm_expect_reject HOME_MOUNT_RO "パスに | がある（秘密の置き場へ向かう途中の段）" \
+    "秘密か認証の置き場（SECRETS_DIR）へ向かう解決の途中の段（$home/data/pair/m|s。"
+  printf 'GITCONFIG_FILE=~/data/pair/g|c/gitconfig\nHOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
+  hm_expect_reject HOME_MOUNT "パスに | がある（守っている領域との重なり）" \
+    "守っている領域（GITCONFIG_FILE: $home/data/pair/g|c/gitconfig）"
+  printf 'GITCONFIG_FILE=~/gcp\nHOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
+  hm_expect_reject HOME_MOUNT "パスに | がある（守っている領域へ向かう途中の段）" \
+    "守っている領域（GITCONFIG_FILE）へ向かう解決の途中の段（$home/data/pair/m|g。"
+  # 古い bash の互換水準をシェル環境から受け継いでも、名前とパスの分け方が変わらない（4.2 以下では、置換の文字列の中の
+  # 引用符が文字として残る。4 つの比較の loop を 1 つずつ通す）。
+  for value in BASH_COMPAT=4.2 BASHOPTS=compat42; do
+    printf 'SECRETS_DIR=~/secrets/c3c\nHOME_MOUNT_RO=~/secrets\n' > "$proj/.c3c/env"
+    hm_expect_reject HOME_MOUNT_RO "$value でも止まる（秘密の置き場との重なり）" \
+      "秘密か認証の置き場（SECRETS_DIR: $home/secrets/c3c）" "$value"
+    printf 'SECRETS_DIR=~/secp\nHOME_MOUNT_RO=~/data/pair\n' > "$proj/.c3c/env"
+    hm_expect_reject HOME_MOUNT_RO "$value でも止まる（秘密の置き場へ向かう途中の段）" \
+      "秘密か認証の置き場（SECRETS_DIR）へ向かう解決の途中の段（$home/data/pair/m|s。" "$value"
+    printf 'GITCONFIG_FILE=~/data/pair/g|c/gitconfig\nHOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
+    hm_expect_reject HOME_MOUNT "$value でも止まる（守っている領域との重なり）" \
+      "守っている領域（GITCONFIG_FILE: $home/data/pair/g|c/gitconfig）" "$value"
+    printf 'GITCONFIG_FILE=~/gcp\nHOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
+    hm_expect_reject HOME_MOUNT "$value でも止まる（守っている領域へ向かう途中の段）" \
+      "守っている領域（GITCONFIG_FILE）へ向かう解決の途中の段（$home/data/pair/m|g。" "$value"
+  done
+  # 起動の前（BASH_ENV など）に readonly の変数があっても、名前を付ける処理のために新しく止まらない（local での宣言と
+  # 代入が失敗する。i と claude_label は、名前を付ける処理が一度使って外した名前。ほかの名前は #362）。
+  printf 'HOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
+  for value in i claude_label; do
+    printf 'readonly %s=1\n' "$value" > "$root/readonly-name.sh"
+    run_launcher BASH_ENV="$root/readonly-name.sh"
+    check "起動の前から $value が readonly でも、重ならない HOME_MOUNT は止めない（起動）" \
+      bash -c '[ "$1" = 0 ] && grep -qxF "C3C_HOME_MOUNT_SOURCE=$3/data/pair" "$2/compose-env"' _ "$rc" "$root" "$real_home"
+    printf '%s\n' "$out" >> "$LOG_FILE"
+  done
+  # --check は宣言の失敗で止まらず診断だけが出るので、診断が無いことも見る（i は別の処理も使い、そこの診断が出る。#362）。
+  run_launcher_check BASH_ENV="$root/readonly-name.sh"
+  check "起動の前から claude_label が readonly でも、--check は診断を出さずに通る" \
+    bash -c '[ "$1" = 0 ] && [[ "$2" == *"[OK]   HOME_MOUNT: "* && "$2" != *"readonly variable"* ]]' _ "$rc" "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  # 2 つの領域が同時に重なるときは、先に比べる方の名前を出す（比べる順を固定する）。
+  printf 'SECRETS_DIR=~/secrets/c3c\nHOME_MOUNT_RO=~/secrets\n' > "$proj/.c3c/env"
+  hm_expect_reject HOME_MOUNT_RO "同時に重なるときは先に比べる方の名前を出す（秘密の側）" \
+    "秘密か認証の置き場（SECRETS_DIR: " CODEX_HOME="$home/secrets"
+  printf '[user]\n' > "$home/x/gitconfig"
+  printf 'GITCONFIG_FILE=~/x/gitconfig\nAGENTS_DIR=~/x/agents\nHOME_MOUNT=~/x\n' > "$proj/.c3c/env"
+  hm_expect_reject HOME_MOUNT "同時に重なるときは先に比べる方の名前を出す（守っている領域の側）" \
+    "守っている領域（GITCONFIG_FILE: "
+  # CODEX_HOME='~' は HOME と読んで止める。原因がシェル環境の CODEX_HOME だと文で分かる。
+  printf 'HOME_MOUNT_RO=~/data/guard\n' > "$proj/.c3c/env"
+  # shellcheck disable=SC2088  # 展開前の綴りをそのまま渡す
+  hm_expect_reject HOME_MOUNT_RO "エラー文に出どころの名前を出す: CODEX_HOME=~" "秘密か認証の置き場（シェル環境の CODEX_HOME: $home）" CODEX_HOME='~'
+  check "CODEX_HOME=~ で止まる --check の終了コードは 1（rc=$rc）" [ "$rc" -eq 1 ]
+  run_launcher CODEX_HOME='~'
+  check "CODEX_HOME=~ で止まる起動の終了コードは 1（rc=$rc）" [ "$rc" -eq 1 ]
+  # 相対パスの CODEX_HOME も、原因がシェル環境の CODEX_HOME だと文で分かる。
+  hm_expect_reject HOME_MOUNT_RO "エラー文に出どころの名前を出す: 相対パスの CODEX_HOME" \
+    "シェル環境の CODEX_HOME（rcx）を絶対パスか" CODEX_HOME=rcx
+
+  # たどれない値（途中が通常ファイル、入れないディレクトリ）は、たどれない段も名前として扱い、.. を処理した位置で比べる。
+  # 重ならなければ止めず、途中のものがつなぐ範囲の中にあれば止める（#286）。
+  printf 'HOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
+  : > "$home/nf"; : > "$home/data/pair/nf"
+  ln -s "$home/data/pair/nf/sub" "$home/chl"
+  run_launcher CODEX_HOME="$home/nf/sub"
+  check "途中が通常ファイルの CODEX_HOME は、重ならなければ止めない" bash -c '[ "$1" = 0 ]' _ "$rc"
+  printf '%s\n' "$out" >> "$LOG_FILE"
+  hm_expect_reject HOME_MOUNT "途中の通常ファイルが HOME_MOUNT の中にあると止まる（symlink の先）" \
+    "秘密か認証の置き場（シェル環境の CODEX_HOME: " CODEX_HOME="$home/chl"
+  hm_expect_reject HOME_MOUNT "途中の通常ファイルが HOME_MOUNT の中にあると止まる（.. で出る）" \
+    "秘密か認証の置き場（シェル環境の CODEX_HOME）へ向かう解決の途中の段（$home/data/pair/nf。" CODEX_HOME="$home/data/pair/nf/../../../chx"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    log "  （root で実行中のため、入れないディレクトリの先の CODEX_HOME の試験を省きます）"
+  else
+    mkdir -p "$home/np/in" "$home/data/pair/np/in"
+    ln -s "$home/data/pair/np/in" "$home/chl2"
+    chmod 000 "$home/np" "$home/data/pair/np"
+    check "入れないディレクトリの試験の前提: 2 つのディレクトリに入れない" \
+      bash -c '[ -d "$1" ] && [ ! -x "$1" ] && [ -d "$2" ] && [ ! -x "$2" ]' _ "$home/np" "$home/data/pair/np"
+    run_launcher CODEX_HOME="$home/np/in"
+    check "入れないディレクトリの先の CODEX_HOME は、重ならなければ止めない" bash -c '[ "$1" = 0 ]' _ "$rc"
+    printf '%s\n' "$out" >> "$LOG_FILE"
+    hm_expect_reject HOME_MOUNT "入れないディレクトリが HOME_MOUNT の中にあると止まる" \
+      "秘密か認証の置き場（シェル環境の CODEX_HOME: " CODEX_HOME="$home/chl2"
+    chmod 700 "$home/np" "$home/data/pair/np"
+  fi
 
   # HOME_MOUNT と HOME_MOUNT_RO の重なり
   for pair in '~/data/pair|~/data/pair' '~/d|~/d/g' '~/d/g|~/d' '~/f|~/f/l' '~/s1|~/s2'; do
@@ -3675,7 +3817,7 @@ SHIM
   printf 'HOME_MOUNT=~/xdg\n' > "$proj/.c3c/env"
   run_launcher_check
   check "未作成の state directory の親が HOME_MOUNT の中への symlink でも止まる（--check）" \
-    bash -c '[ "$1" != 0 ] && [[ "$2" == *"ERROR:"*"HOME_MOUNT"* ]] && [ ! -e "$3/xdg/local/state" ]' _ "$rc" "$out" "$home"
+    bash -c '[ "$1" != 0 ] && grep -F "ERROR: HOME_MOUNT=" <<< "$2" | grep -qF "守っている領域（c3c の state directory: " && [ ! -e "$3/xdg/local/state" ]' _ "$rc" "$out" "$home"
   : > "$proj/.c3c/env"
   launcher_sandbox_cleanup
 }

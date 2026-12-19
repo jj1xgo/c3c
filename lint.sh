@@ -77,7 +77,7 @@ check_public_host_paths() {
   # [c] と [-] は、この式を公開の文書に引用しても自分に当たらないようにするため。意味は変わらない。
   # shellcheck disable=SC2088 # 検査する式なので ~ を展開しない
   local re='~/Projects/[[:alnum:]]|~/bin/[c]3c|~/obsidian[-]vault'
-  local work rc=0 warn f shown dir rest bad=0
+  local work rc=0 warned=0 f shown dir rest bad=0
   local -a listed=() files=()
   if ! work=$(mktemp -d); then
     echo "ERROR: docs/ の一覧を置く一時ディレクトリを作れません" >&2
@@ -85,20 +85,29 @@ check_public_host_paths() {
   fi
   # 一覧・警告・終了コードは、同じ 1 回の git から取る。読めないディレクトリがあると、git は警告を出すだけで
   # 終了コード 0 になり、その中の未追跡のファイルを黙って外すので、何か出たら止める（#341）。
-  # 一覧は NUL 区切りなので、$(...) でなくファイルで受ける。
-  git ls-files -z -co --exclude-standard --deduplicate -- docs/ > "$work/list" 2> "$work/warn" || rc=1
+  # 一覧は NUL 区切りなので、$(...) でなくファイルで受ける。mapfile は読み取りが途中で失敗しても終了コード 0 で
+  # 返すので、終わりの印（docs/ で始まらない "."）を足しておき、そこまで読めたことを確かめる。
+  { git ls-files -z -co --exclude-standard --deduplicate -- docs/ 2> "$work/warn" && printf '.\0'; } > "$work/list" || rc=1
   mapfile -d '' -t listed < "$work/list" || rc=1
-  warn=$(cat "$work/warn") || rc=1
+  if ((${#listed[@]})) && [[ "${listed[-1]}" == . ]]; then
+    unset 'listed[-1]'
+  else
+    rc=1
+  fi
+  if [[ -s "$work/warn" ]]; then
+    warned=1
+    cat -- "$work/warn" >&2 || rc=1
+  fi
   rm -rf -- "$work"
-  [[ -z "$warn" ]] || printf '%s\n' "$warn" >&2
   if ((rc != 0)); then
     echo "ERROR: docs/ のファイルを git ls-files で集められません" >&2
     return 1
   fi
-  if [[ -n "$warn" ]]; then
-    echo "ERROR: docs/ に git ls-files で見られない所があります" >&2
+  if ((warned)); then
+    echo "ERROR: git ls-files が警告を出しました（上の行）。docs/ に見られていない所があるかもしれません" >&2
     return 1
   fi
+  # 名前を出すのは printf にする。echo は、xpg_echo の設定があると %q の中の \n を改行に戻す。
   for f in "${listed[@]}"; do
     printf -v shown '%q' "$f"
     # 親を上から 1 つずつ見る。[[ -L ]] は末尾しか見ないので、symlink の親を辿らないためと、
@@ -109,7 +118,7 @@ check_public_host_paths() {
       rest=${rest#*/}
       [[ ! -L "$dir" && -d "$dir" ]] || continue 2
       if [[ ! -x "$dir" ]]; then
-        echo "ERROR: ファイルの種類を確かめられません（親を検索できません）: $shown" >&2
+        printf 'ERROR: ファイルの種類を確かめられません（親を検索できません）: %s\n' "$shown" >&2
         bad=1
         continue 2
       fi
@@ -117,7 +126,7 @@ check_public_host_paths() {
     done
     # 種類によらず止める。作業ツリーから消しただけ（まだ git rm していない）のものは数えない。
     if [[ "$f" == docs/superpowers || "$f" == docs/superpowers/* ]] && [[ -e "$f" || -L "$f" ]]; then
-      echo "ERROR: 計画・設計・検証の記録は公開側に置きません（docs/superpowers/）: $shown" >&2
+      printf 'ERROR: 計画・設計・検証の記録は公開側に置きません（docs/superpowers/）: %s\n' "$shown" >&2
       bad=1
     fi
     if [[ -f "$f" && ! -L "$f" ]]; then
@@ -130,13 +139,13 @@ check_public_host_paths() {
     grep -aqE -- "$re" "$f"
     case $? in
       0)
-        echo "ERROR: 公開の文書（docs/）に保守者のホストのパスがあります: $shown" >&2
+        printf 'ERROR: 公開の文書（docs/）に保守者のホストのパスがあります: %s\n' "$shown" >&2
         grep -anE -- "$re" "$f" >&2
         bad=1
         ;;
       1) ;;
       *)
-        echo "ERROR: docs/ のファイルを読めません: $shown" >&2
+        printf 'ERROR: docs/ のファイルを読めません: %s\n' "$shown" >&2
         bad=1
         ;;
     esac

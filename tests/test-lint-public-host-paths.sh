@@ -37,11 +37,12 @@ new_repo() {
   mkdir -p "$R/docs/notes/sub"
 }
 add_all() { env -i PATH="$PATH" HOME="$tmp/home" git -C "$R" add -A; }
-# run_harness [PATH の先頭に足すディレクトリ]
+# run_harness [PATH の先頭に足すディレクトリ] [検査の前に読ませるファイル]
 run_harness() {
-  local path="${1:+$1:}$PATH"
+  local path="${1:+$1:}$PATH" prelude="${2:-}"
   RC=0
   (cd "$R" && env -i PATH="$path" HOME="$tmp/home" LC_ALL=C.UTF-8 GIT_CEILING_DIRECTORIES="$tmp" \
+    BASH_ENV="$prelude" \
     /bin/bash "$tmp/harness") > "$tmp/out" 2> "$tmp/err" || RC=$?
 }
 rc_is() { [[ "$RC" -eq "$1" ]]; }
@@ -174,6 +175,10 @@ printf 'ok\n%s\n' "$p" > "$(docs_dir)/"$'q\nr:3: z.md'
 add_all; run_harness
 odd_hit() { hit "\$'docs/notes/sub/q\\nr:3: z.md'"; }
 check odd_name 'rc_is 1 && files_are 1 && lines_are 2 && odd_hit'
+# echo が \n を解釈する設定でも、名前は 1 行のまま出る。
+printf 'shopt -s xpg_echo\n' > "$tmp/xpg"
+run_harness '' "$tmp/xpg"
+check odd_name_xpg_echo 'rc_is 1 && files_are 1 && lines_are 2 && odd_hit'
 
 if [[ "$(id -u)" -eq 0 ]]; then
   echo "skip - unreadable_dir（root）"
@@ -183,7 +188,7 @@ else
   chmod 311 "$(docs_dir)/closed"
   run_harness
   chmod 755 "$(docs_dir)/closed"
-  check unreadable_dir 'rc_is 1 && err_has "見られない所があります" && files_are 0'
+  check unreadable_dir 'rc_is 1 && err_has "git ls-files が警告を出しました" && files_are 0'
 fi
 
 # 偽の git: 呼ばれた回数を数えて本物を呼ぶ。fakewarn は、一覧を返したうえで警告を出し、終了コード 0 で終わる。
@@ -200,9 +205,24 @@ printf 'ok\n' > "$(docs_dir)/a.md"; add_all
 calls_are() { [[ "$(wc -l < "$tmp/calls")" -eq "$1" ]]; }
 check one_listing 'rc_is 0 && err_empty && calls_are 1'
 run_harness "$tmp/fakewarn"
-check git_warning 'rc_is 1 && err_has "見られない所があります"'
+check git_warning 'rc_is 1 && err_has "git ls-files が警告を出しました"'
+# 警告が改行だけでも見逃さない（$(...) で受けると空に見える）。
+mkdir "$tmp/fakeblank"
+printf '#!/bin/bash\n"%s" "$@" && echo >&2\n' "$real_git" > "$tmp/fakeblank/git"
+chmod +x "$tmp/fakeblank/git"
+run_harness "$tmp/fakeblank"
+check git_warning_blank 'rc_is 1 && err_has "git ls-files が警告を出しました"'
 run_harness "$tmp/fakemktemp"
 check mktemp_error 'rc_is 1 && err_has "一時ディレクトリを作れません"'
+
+# mapfile は、読み取りが途中で失敗しても終了コード 0 で返す。一覧の終わりまで届かなかったら失敗にする。
+new_repo
+printf '%s\n' "$p" > "$(docs_dir)/a.md"; add_all
+cat > "$tmp/shortread" <<'EOS'
+mapfile() { builtin mapfile "$@"; unset 'listed[-1]'; }
+EOS
+run_harness '' "$tmp/shortread"
+check list_short_read 'rc_is 1 && err_has "git ls-files で集められません"'
 
 new_repo
 mkdir -p "$R/docs/superpowers/specs"; printf 'ok\n' > "$R/docs/superpowers/specs/a.md"

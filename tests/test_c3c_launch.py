@@ -518,7 +518,7 @@ class ClaudeJsonDiagnosticTests(LaunchCase):
 
 
 class EntryResolutionTests(LaunchCase):
-    """c3c を symlink インストールから呼んでも新 parser と正しいアセット基点になる（計画 §8-1）。"""
+    """c3c を symlink インストールから呼んでも新 parser と正しいアセット基点になる。"""
 
     def assert_run_dir(self, result, entry_is_c3c=True):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -106,7 +106,7 @@ class ConfigCase(LaunchCase):
 
 
 class SelectionTableTests(ConfigCase):
-    """計画第5節の配置表。通常起動（c3c 直接と旧名 symlink 経由）と --check の双方で同じ結果になる。"""
+    """冒頭の配置表。通常起動（c3c 直接と旧名 symlink 経由）と --check の双方で同じ結果になる。"""
 
     def test_no_config_dir_uses_c3c_as_reference_without_creating_it(self):
         self.use_no_layout()
@@ -527,7 +527,7 @@ class BuildInputDefaultTests(ConfigCase):
     """Node/Codex の既定ビルド入力（c3c 第2b-2段階 Task 4）。
 
     `node-version.txt`・`codex-version.txt` は project 優先→同梱 default。project の空ファイルは明示 opt-out で、
-    missing と同一視して Codex を勝手に導入しない（計画 §8-5）。新旧 directory それぞれで absent/default・
+    missing と同一視して Codex を勝手に導入しない。新旧 directory それぞれで absent/default・
     project pin・project empty の 3 通りを通常起動（staging・hash・採用元の表示）と `--check` で検証する。
     `allowed-ports.txt`・`base-image.txt` の missing 契約は変えない。
     """
@@ -633,7 +633,7 @@ class BuildInputDefaultTests(ConfigCase):
         self.assertEqual(empty_staged['node-version.txt'], EMPTY_SHA256)
 
     def test_empty_project_file_is_an_explicit_opt_out_not_missing(self):
-        """計画 §8-5: 空の project 設定を missing と同一視して Codex を勝手に導入しない。"""
+        """空の project 設定を missing と同一視して Codex を勝手に導入しない。"""
         for label, conf in self.layouts():
             with self.subTest(layout=label):
                 (conf / 'node-version.txt').write_text('')

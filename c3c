@@ -961,9 +961,8 @@ guard_legacy_vars() {
   fi
 }
 
-# 旧製品名の env キー（CLAUDE_CONTAINER_*）は v16 で廃止した（改名 第 2 段。spec
-# docs/superpowers/specs/2026-09-27-rename-legacy-identifiers-design.md）。許可リスト外のキーは load_env_file() で
-# export されず汎用の「解釈しない」WARNING になるだけなので、guard_legacy_vars() と同じく .c3c/env の行と
+# 旧製品名の env キー（CLAUDE_CONTAINER_*）は v16 で廃止した（改名 第 2 段、PR #186）。許可リスト外のキーは
+# load_env_file() で export されず汎用の「解釈しない」WARNING になるだけなので、guard_legacy_vars() と同じく .c3c/env の行と
 # シェル環境の両方を見て、空でない値があれば止めて新キー名を案内する（黙ってファイアウォール有効・IPv4 で
 # 起動し、「無効にならない」と迷わせないため）。空文字は未設定と同じ扱い。
 guard_legacy_env_keys() {
@@ -3214,7 +3213,7 @@ stage_build_context() {
 
   # node-version.txt / codex-version.txt は同梱 default があるため WARNING を出さない
   # （採用元の表示は guard_build_input_defaults() が両モードで行う）。project 側の空ファイルは
-  # 明示 opt-out で、default で埋めずに空のままステージする（計画 §8-5: 空を missing と同一視して
+  # 明示 opt-out で、default で埋めずに空のままステージする（空を missing と同一視して
   # Codex を勝手に導入しない）。allowed-ports.txt は任意機能で移行元が無く、無ければ静かに
   # 空ファイルを生成する。空の意味（既定値 443,22 の適用）は init-firewall.sh 自身が解釈する
   # （`#31`）。apt-sources.txt（#273）も同じく任意機能で、空は「外部の取得元を足さない」。

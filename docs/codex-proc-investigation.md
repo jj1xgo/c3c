@@ -1,5 +1,7 @@
 # Codex の /proc マウント失敗（#140）
 
+注記（2026-12-19）: 下の本文が指す README の「Codex CLI を対話で使う」節は、v22 で外した。コンテナの中の Codex の使い方は、README の「[Codex CLI をセカンドオピニオンとして使う](../README.md#codex-cli-をセカンドオピニオンとして使う)」節を参照する。
+
 2026-09-22 の調査記録。対象は [#140](https://github.com/jj1xgo/c3c/issues/140)。#140 の時点では製品の起動設定を変更していない（#145 の変更は後述「#145: 同梱版の優先」）。システム版 bubblewrap の追加を戻して再ビルドした利用側から、通常起動と境界の受入完了が報告され、issue はクローズ済み（後述「利用側の受入結果」）。
 
 ## 確認できたこと
@@ -98,7 +100,7 @@ bundled の結果は exec 段階まで進んだことを示すが、目的のコ
 | プロセス制限 | CapInh/Prm/Eff/Bnd/Amb=0、NoNewPrivs=1、Seccomp=2 |
 | `shell_environment_policy.set.PATH="/usr/bin:/bin"` を指定 | 元の `Can't mount proc on /proc` で rc 1（文書化した対象外条件が実在する） |
 
-`git status` の rc 128 は #149 で対処した。`GITCONFIG_FILE` 未設定時の bind 元を c3c 同梱の空ファイル（`empty.gitconfig`、`:ro`）にし、`~/.gitconfig` が通常ファイルになるようにした。対処後の実測は `docs/superpowers/plans/2026-09-24-issue149-gitconfig-empty-fallback.md` の末尾に記録する。
+`git status` の rc 128 は #149 で対処した。`GITCONFIG_FILE` 未設定時の bind 元を c3c 同梱の空ファイル（`empty.gitconfig`、`:ro`）にし、`~/.gitconfig` が通常ファイルになるようにした。対処後は、2026-09-24 に、`GITCONFIG_FILE` を設定していない隔離プロジェクトと Codex 0.156.0 で、`codex sandbox` の read-only と workspace-write のどちらでも `git status --short --branch` が rc 0 になることを確かめた。
 
 コンテナ側では、非特権の `iptables -S` が拒否され、Codex プロセスの capability は 0 だった。HTTPS は `api.github.com` が 200、`example.com` と `http://api.github.com` は接続できなかった。node は固定リンク・その親・同梱実体とその親のいずれにも書き込めない（root:root、755）。
 
@@ -123,7 +125,7 @@ bundled の結果は exec 段階まで進んだことを示すが、目的のコ
 
 ## #152: Claude 経路などから名前で呼ぶ codex
 
-#145 の PATH 変更は `entrypoint.sh` の Codex 経路の中だけにあり、Claude 経路のセッション（Claude の Bash ツール）や、ログインシェル、`podman exec` から名前で呼ぶ `codex` には効かなかった。ログインシェルでは Debian の `/etc/profile` が PATH を作り直すので、entrypoint が PATH の先頭に足した要素も消える。そこで c3c は、npm の symlink `/usr/local/bin/codex` を起動口 `codex-launcher.sh` に置き換えた。起動口は、固定リンクの置き場を PATH の先頭へ加えてから `codex.js` を exec する。設計は README「Codex CLI を対話で使う」節の sandbox の bubblewrap、計画は `docs/superpowers/plans/2026-09-25-issue152-codex-launcher.md` にある。
+#145 の PATH 変更は `entrypoint.sh` の Codex 経路の中だけにあり、Claude 経路のセッション（Claude の Bash ツール）や、ログインシェル、`podman exec` から名前で呼ぶ `codex` には効かなかった。ログインシェルでは Debian の `/etc/profile` が PATH を作り直すので、entrypoint が PATH の先頭に足した要素も消える。そこで c3c は、npm の symlink `/usr/local/bin/codex` を起動口 `codex-launcher.sh` に置き換えた。起動口は、固定リンクの置き場を PATH の先頭へ加えてから `codex.js` を exec する。設計は README「Codex CLI を対話で使う」節の sandbox の bubblewrap にある。
 
 ### #152 の受入
 

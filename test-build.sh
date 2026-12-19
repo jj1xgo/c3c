@@ -295,7 +295,7 @@ finish_by_result() {
 #   input/expected は printf '%b' で展開するエスケープ表記
 #   （\t \r \n \000 \357\273\277=BOM \343\200\200=U+3000）を含みうる。
 #   件数: packages 34（有効9・除外7・無効18）／requirements 35（有効11・除外4・無効20）
-#   ／apt-sources 19（有効4・除外2・無効13。#273）／総計88／reject 51（計画「ベクタ表」節と1行＝1ベクタで対応、件数はここから機械導出）。
+#   ／apt-sources 19（有効4・除外2・無効13。#273）／総計88／reject 51（下の表の1行＝1ベクタ）。
 VBI_VECTORS=(
   # packages 有効(9)
   'packages|accept|htop\n|htop\n'
@@ -465,7 +465,7 @@ run_validator_layer1() {
   done
 
   # 件数アサーション5件（抽出漏れ・区切り記号依存を機械的に検出する。数は
-  # 計画「ベクタ表」節の表から機械導出した値で、転記しない）。
+  # 上の VBI_VECTORS の表の件数）。
   if [ "$pkg_count" -eq 34 ]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); log "  [FAIL] layer1 packages件数=$pkg_count (期待34)"; fi
   if [ "$req_count" -eq 35 ]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); log "  [FAIL] layer1 requirements件数=$req_count (期待35)"; fi
   if [ "$apt_count" -eq 19 ]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); log "  [FAIL] layer1 apt-sources件数=$apt_count (期待19)"; fi
@@ -475,8 +475,8 @@ run_validator_layer1() {
   rm -rf "$t"
 }
 
-# 終了コード契約の異常系・outfile 保全ケース（E1〜E8・P1、計画「4つ組では踏めない
-# ケース」節のケースID付き表と1対1対応。1行＝1ケース＝PASS 1件）。
+# 終了コード契約の異常系・outfile 保全ケース（E1〜E8・P1。VBI_VECTORS の4つ組では
+# 踏めないケース。1行＝1ケース＝PASS 1件）。
 run_validator_contract() {
   local vbi="${SCRIPT_DIR}/validate-build-input.sh"
   local t infile outfile expfile actual_rc
@@ -1579,7 +1579,7 @@ run_launcher_tests() {
   check "テスト用イメージの名前・印・--clean の対象と、試験の写しへの隔離（#346・#351）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_test_build_images.py" -v
   check "lint の compose config 検査（provider 差: 短縮 / long syntax、:ro と TTY 無効）" bash "${SCRIPT_DIR}/tests/test-lint-compose-checks.sh"
   check "lint の ruff の検査（無い・必須・版違い・版の読み取り・引数・終了コード・対象の集め方・配線）" bash "${SCRIPT_DIR}/tests/test-lint-ruff.sh"
-  check "lint の公開の文書のホストのパスの検査（決め打ちの形・行ごと・未追跡も見る・gitignore と外と symlink は見ない・自分を引用しても当たらない・git の外と読めないときは落ちる・配線）" bash "${SCRIPT_DIR}/tests/test-lint-public-host-paths.sh"
+  check "lint の公開の文書の検査（ホストのパスの決め打ちの形・行ごと・docs/ の全体・docs/superpowers を塞ぐ・未追跡も見る・gitignore と外と symlink は見ない・名前の表示・自分を引用しても当たらない・git の外と読めない所があるときは落ちる・配線）" bash "${SCRIPT_DIR}/tests/test-lint-public-host-paths.sh"
   run_base_image_launcher_tests
   run_codex_dir_launcher_tests
   run_env_file_launcher_tests

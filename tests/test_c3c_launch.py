@@ -6,8 +6,7 @@ tests/test_launch_preflight.py と同じ方式（隔離 HOME・fixture project�
 旧名 `claude-container` は fixture 外部の bin に置いた symlink（→ runner/c3c）としてだけ検証し、配布ツリーには
 再作成しない。fixture は symlink を保ったまま runner へコピーする。
 
-契約は計画の第4節「2a の利用者向け契約」。v22 で CLI の選択と記憶を外した
-（docs/superpowers/specs/2026-12-12-remove-codex-interactive-design.md）。
+契約は c3c 第2a段階で決めた（PR #134）。v22 で CLI の選択と記憶を外した（PR #285）。
 """
 
 import fcntl

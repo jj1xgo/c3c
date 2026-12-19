@@ -1,5 +1,5 @@
 #!/bin/bash
-# 集約 lint target: bash -n + shellcheck + podman compose config + Python の構文 + Python の静的な検査（ruff の F 系）+ Markdown のアンカー + 公開の文書のホストのパスをまとめて実行する。
+# 集約 lint target: bash -n + shellcheck + podman compose config + Python の構文 + Python の静的な検査（ruff の F 系）+ Markdown のアンカー + 公開の文書（ホストのパスと、塞いだ置き場）をまとめて実行する。
 # 対象の bash スクリプトは git ls-files（追跡済み + 未追跡。gitignore 対象は除く）+
 # shebang 判定で動的に決定する
 # （ハードコードのファイルリストを持たない — 追加/削除時のリスト同期漏れを構造的に防ぐ）。
@@ -69,20 +69,38 @@ collect_py_files() {
   shopt -u nullglob dotglob
 }
 
-# 公開の計画と設計（docs/superpowers/）の追跡済み・未追跡の通常のファイルに、保守者のホストの置き場の
-# パスが無いか確かめる（#324）。試験（tests/test-lint-public-host-paths.sh）が `sed` で
+# 公開の文書（docs/）を 2 つの点で確かめる。追跡済み・未追跡の通常のファイルに、保守者のホストの置き場の
+# パスが無いこと（#324）。計画・設計・検証の記録の前の置き場（docs/superpowers）に何も無いこと（#364）。試験（tests/test-lint-public-host-paths.sh）が `sed` で
 # `^check_public_host_paths()` から行頭の `}` までを抜き出すので、開始と終了の行の形を変えず、
 # 中に行頭の `}` を置かない。
 check_public_host_paths() {
   # [c] と [-] は、この式を公開の文書に引用しても自分に当たらないようにするため。意味は変わらない。
   # shellcheck disable=SC2088 # 検査する式なので ~ を展開しない
   local re='~/Projects/[[:alnum:]]|~/bin/[c]3c|~/obsidian[-]vault'
-  local fd pid f rc dir rest unknown=0
-  local -a files=() st=()
-  # $(...) で受けると NUL が落ちるので、fd で読み、git の終了コードは wait で取る。
-  exec {fd}< <(git ls-files -z -co --exclude-standard --deduplicate -- docs/superpowers/)
-  pid=$!
-  while IFS= read -r -d '' -u "$fd" f; do
+  local work rc=0 warn f shown dir rest bad=0
+  local -a listed=() files=()
+  if ! work=$(mktemp -d); then
+    echo "ERROR: docs/ の一覧を置く一時ディレクトリを作れません" >&2
+    return 1
+  fi
+  # 一覧・警告・終了コードは、同じ 1 回の git から取る。読めないディレクトリがあると、git は警告を出すだけで
+  # 終了コード 0 になり、その中の未追跡のファイルを黙って外すので、何か出たら止める（#341）。
+  # 一覧は NUL 区切りなので、$(...) でなくファイルで受ける。
+  git ls-files -z -co --exclude-standard --deduplicate -- docs/ > "$work/list" 2> "$work/warn" || rc=1
+  mapfile -d '' -t listed < "$work/list" || rc=1
+  warn=$(cat "$work/warn") || rc=1
+  rm -rf -- "$work"
+  [[ -z "$warn" ]] || printf '%s\n' "$warn" >&2
+  if ((rc != 0)); then
+    echo "ERROR: docs/ のファイルを git ls-files で集められません" >&2
+    return 1
+  fi
+  if [[ -n "$warn" ]]; then
+    echo "ERROR: docs/ に git ls-files で見られない所があります" >&2
+    return 1
+  fi
+  for f in "${listed[@]}"; do
+    printf -v shown '%q' "$f"
     # 親を上から 1 つずつ見る。[[ -L ]] は末尾しか見ないので、symlink の親を辿らないためと、
     # 検索できない親の下を「消えた」と取り違えないため。
     dir="" rest=$f
@@ -91,40 +109,39 @@ check_public_host_paths() {
       rest=${rest#*/}
       [[ ! -L "$dir" && -d "$dir" ]] || continue 2
       if [[ ! -x "$dir" ]]; then
-        echo "ERROR: ファイルの種類を確かめられません（親を検索できません）: $f" >&2
-        unknown=1
+        echo "ERROR: ファイルの種類を確かめられません（親を検索できません）: $shown" >&2
+        bad=1
         continue 2
       fi
       dir+=/
     done
+    # 種類によらず止める。作業ツリーから消しただけ（まだ git rm していない）のものは数えない。
+    if [[ "$f" == docs/superpowers || "$f" == docs/superpowers/* ]] && [[ -e "$f" || -L "$f" ]]; then
+      echo "ERROR: 計画・設計・検証の記録は公開側に置きません（docs/superpowers/）: $shown" >&2
+      bad=1
+    fi
     if [[ -f "$f" && ! -L "$f" ]]; then
       files+=("$f")
     fi
   done
-  exec {fd}<&-
-  if ! wait "$pid"; then
-    echo "ERROR: docs/superpowers/ のファイルを git ls-files で集められません" >&2
-    return 1
-  fi
-  ((unknown == 0)) || return 1
-  ((${#files[@]})) || return 0
-  # 当たった行は変数に取らない（行の中の NUL が落ちる）。
-  grep -anHE -- "$re" "${files[@]}" |
-    sed 's/^\([^:]*:[0-9][0-9]*\):/\1: /; s/^/ERROR: 公開の文書（docs\/superpowers\/）に保守者のホストのパスがあります: /' >&2
-  st=("${PIPESTATUS[@]}")
-  rc=${st[0]}
-  if ((st[1] != 0)); then
-    echo "ERROR: docs/superpowers/ の検査結果の整形に失敗しました" >&2
-    return 1
-  fi
-  case "$rc" in
-    0) return 1 ;;
-    1) return 0 ;;
-    *)
-      echo "ERROR: docs/superpowers/ のファイルを読めません" >&2
-      return 1
-      ;;
-  esac
+  for f in "${files[@]}"; do
+    printf -v shown '%q' "$f"
+    # 当たった行は変数に取らない（行の中の NUL が落ちる）。名前は別の行に出し、行番号と混ざらないようにする（#341）。
+    grep -aqE -- "$re" "$f"
+    case $? in
+      0)
+        echo "ERROR: 公開の文書（docs/）に保守者のホストのパスがあります: $shown" >&2
+        grep -anE -- "$re" "$f" >&2
+        bad=1
+        ;;
+      1) ;;
+      *)
+        echo "ERROR: docs/ のファイルを読めません: $shown" >&2
+        bad=1
+        ;;
+    esac
+  done
+  ((bad == 0))
 }
 
 status=0

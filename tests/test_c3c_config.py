@@ -5,7 +5,7 @@ tests/test_c3c_launch.py の隔離 HOME・fixture project・fake podman/compose 
 旧名 `claude-container` の外部 symlink 経由で起動する（旧入口は削除済みで、どちらも同じ parser）。
 実 Podman・実ユーザー設定・認証には触れない。
 
-契約は計画の第5節「2b-1: 設定名だけの移行」の配置表:
+契約は、c3c 第2b-1段階で決めた次の配置表:
 
 | `.c3c` | `.claude-container.d` | 通常起動 / check |
 |---|---|---|

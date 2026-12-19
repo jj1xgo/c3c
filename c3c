@@ -961,9 +961,8 @@ guard_legacy_vars() {
   fi
 }
 
-# 旧製品名の env キー（CLAUDE_CONTAINER_*）は v16 で廃止した（改名 第 2 段。spec
-# docs/superpowers/specs/2026-09-27-rename-legacy-identifiers-design.md）。許可リスト外のキーは load_env_file() で
-# export されず汎用の「解釈しない」WARNING になるだけなので、guard_legacy_vars() と同じく .c3c/env の行と
+# 旧製品名の env キー（CLAUDE_CONTAINER_*）は v16 で廃止した（改名 第 2 段、PR #186）。許可リスト外のキーは
+# load_env_file() で export されず汎用の「解釈しない」WARNING になるだけなので、guard_legacy_vars() と同じく .c3c/env の行と
 # シェル環境の両方を見て、空でない値があれば止めて新キー名を案内する（黙ってファイアウォール有効・IPv4 で
 # 起動し、「無効にならない」と迷わせないため）。空文字は未設定と同じ扱い。
 guard_legacy_env_keys() {

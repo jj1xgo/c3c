@@ -1,6 +1,6 @@
 # lint.sh（podman compose config を含む）とビルド不要のテスト、および同梱 hook の回帰テストを回す。
-# 全体実行（実 podman build）は対象外。設計: docs/superpowers/specs/2026-09-12-ci-design.md、
-# 追随: docs/superpowers/plans/2026-09-12-ci-review-followup.md。Compose 検証の追加は #66。
+# 全体実行（実 podman build）は対象外。導入は PR #63、追随は PR #68、
+# Compose 検証の追加は #66。
 name: CI
 
 on:

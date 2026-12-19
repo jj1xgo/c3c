@@ -284,6 +284,27 @@ class PreflightTests(ClaudeProjectLaunchCase):
                 self.assertEqual(self.main_runs(), [])
                 self.assertFalse(self.claude_record().exists())
 
+    def test_preflight_temp_files_are_owner_only(self):
+        modes = self.root / 'modes'
+        (self.bin / 'python3').write_text(f'''#!/bin/bash
+{shlex.quote(sys.executable)} "$@"
+rc=$?
+if [[ "${{1:-}}" == -I && "${{2:-}}" == - && "${{4:-}}" == */summary ]]; then
+  stat -c '%a' "${{4%/*}}" "$3" "$4" > {shlex.quote(str(modes))} 2>&1
+fi
+exit $rc
+''')
+        (self.bin / 'python3').chmod(0o755)
+        self.approve_claude()
+        old = os.umask(0o022)
+        try:
+            result = self.launch()
+        finally:
+            os.umask(old)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(modes.read_text().split(), ['700', '600', '600'])
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
     def test_launcher_strips_control_characters_from_preflight_lines(self):
         # #175 (a): 検査用コンテナの表示行に ESC 等が混じっても、launcher 側（run_claude_project_preflight の
         # CONTROL.sub）で除いてから端末へ出す。helper 側の除去とは独立の二重の防御。

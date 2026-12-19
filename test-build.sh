@@ -2451,8 +2451,9 @@ run_codex_dir_launcher_tests() {
   reject_case_expect "H31: CODEX_HOME が CODEX_DIR の中を通って .. で出る" "$home/.codex-container" \
     "ホストの Codex の設定（CODEX_HOME=$h31_home の $h31_home）へ向かう解決の途中の段（$cc_real/sub。" CODEX_HOME="$h31_home"
   rmdir "$home/.codex-container/sub"
-  # H32〜H34: CODEX_HOME の途中が通常ファイルでたどれないとき（<通常ファイル>/sub）も、たどれない段も名前として扱い、.. を処理した位置で比べる（#286。
-  # HOME_MOUNT と同じ）。重ならなければ起動は進み、途中のファイルが CODEX_DIR の中にあれば止まる。
+  # H32〜H34: CODEX_HOME の途中が通常ファイルでたどれないとき（<通常ファイル>/sub）も、たどれない段も名前として扱い、
+  # .. を処理した位置で比べる（#286。HOME_MOUNT と同じ）。重ならなければ起動は進み、途中のファイルが CODEX_DIR の中に
+  # あれば止まる。
   : > "$home/nf"; : > "$home/.codex-container/nf"
   ln -s "$home/.codex-container/nf/sub" "$home/chl"
   run_launcher CODEX_HOME="$home/nf/sub" CODEX_DIR="$home/.codex-container"
@@ -3718,6 +3719,22 @@ SHIM
   printf 'GITCONFIG_FILE=~/gcp\nHOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
   hm_expect_reject HOME_MOUNT "パスに | がある（守っている領域へ向かう途中の段）" \
     "守っている領域（GITCONFIG_FILE）へ向かう解決の途中の段（$home/data/pair/m|g。"
+  # 古い bash の互換水準をシェル環境から受け継いでも、名前とパスの分け方が変わらない（4.2 以下では、置換の文字列の中の
+  # 引用符が文字として残る。4 つの比較の loop を 1 つずつ通す）。
+  for value in BASH_COMPAT=4.2 BASHOPTS=compat42; do
+    printf 'SECRETS_DIR=~/secrets/c3c\nHOME_MOUNT_RO=~/secrets\n' > "$proj/.c3c/env"
+    hm_expect_reject HOME_MOUNT_RO "$value でも止まる（秘密の置き場との重なり）" \
+      "秘密か認証の置き場（SECRETS_DIR: $home/secrets/c3c）" "$value"
+    printf 'SECRETS_DIR=~/secp\nHOME_MOUNT_RO=~/data/pair\n' > "$proj/.c3c/env"
+    hm_expect_reject HOME_MOUNT_RO "$value でも止まる（秘密の置き場へ向かう途中の段）" \
+      "秘密か認証の置き場（SECRETS_DIR）へ向かう解決の途中の段（$home/data/pair/m|s。" "$value"
+    printf 'GITCONFIG_FILE=~/data/pair/g|c/gitconfig\nHOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
+    hm_expect_reject HOME_MOUNT "$value でも止まる（守っている領域との重なり）" \
+      "守っている領域（GITCONFIG_FILE: $home/data/pair/g|c/gitconfig）" "$value"
+    printf 'GITCONFIG_FILE=~/gcp\nHOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
+    hm_expect_reject HOME_MOUNT "$value でも止まる（守っている領域へ向かう途中の段）" \
+      "守っている領域（GITCONFIG_FILE）へ向かう解決の途中の段（$home/data/pair/m|g。" "$value"
+  done
   # 2 つの領域が同時に重なるときは、先に比べる方の名前を出す（比べる順を固定する）。
   printf 'SECRETS_DIR=~/secrets/c3c\nHOME_MOUNT_RO=~/secrets\n' > "$proj/.c3c/env"
   hm_expect_reject HOME_MOUNT_RO "同時に重なるときは先に比べる方の名前を出す（秘密の側）" \
@@ -3729,13 +3746,16 @@ SHIM
   # CODEX_HOME='~' は HOME と読んで止める。原因がシェル環境の CODEX_HOME だと文で分かる。
   printf 'HOME_MOUNT_RO=~/data/guard\n' > "$proj/.c3c/env"
   # shellcheck disable=SC2088  # 展開前の綴りをそのまま渡す
-  hm_expect_reject HOME_MOUNT_RO "エラー文に出どころの名前を出す: CODEX_HOME=~" "秘密か認証の置き場（シェル環境の CODEX_HOME: " CODEX_HOME='~'
+  hm_expect_reject HOME_MOUNT_RO "エラー文に出どころの名前を出す: CODEX_HOME=~" "秘密か認証の置き場（シェル環境の CODEX_HOME: $home）" CODEX_HOME='~'
   check "CODEX_HOME=~ で止まる --check の終了コードは 1（rc=$rc）" [ "$rc" -eq 1 ]
   run_launcher CODEX_HOME='~'
   check "CODEX_HOME=~ で止まる起動の終了コードは 1（rc=$rc）" [ "$rc" -eq 1 ]
+  # 相対パスの CODEX_HOME も、原因がシェル環境の CODEX_HOME だと文で分かる。
+  hm_expect_reject HOME_MOUNT_RO "エラー文に出どころの名前を出す: 相対パスの CODEX_HOME" \
+    "シェル環境の CODEX_HOME（rcx）を絶対パスか" CODEX_HOME=rcx
 
-  # たどれない値（途中が通常ファイル、入れないディレクトリ）は、たどれない段も名前として扱い、.. を処理した位置で比べる。重ならなければ止めず、途中のものが
-  # つなぐ範囲の中にあれば止める（#286）。
+  # たどれない値（途中が通常ファイル、入れないディレクトリ）は、たどれない段も名前として扱い、.. を処理した位置で比べる。
+  # 重ならなければ止めず、途中のものがつなぐ範囲の中にあれば止める（#286）。
   printf 'HOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
   : > "$home/nf"; : > "$home/data/pair/nf"
   ln -s "$home/data/pair/nf/sub" "$home/chl"
@@ -3752,6 +3772,8 @@ SHIM
     mkdir -p "$home/np/in" "$home/data/pair/np/in"
     ln -s "$home/data/pair/np/in" "$home/chl2"
     chmod 000 "$home/np" "$home/data/pair/np"
+    check "入れないディレクトリの試験の前提: 2 つのディレクトリに入れない" \
+      bash -c '[ -d "$1" ] && [ ! -x "$1" ] && [ -d "$2" ] && [ ! -x "$2" ]' _ "$home/np" "$home/data/pair/np"
     run_launcher CODEX_HOME="$home/np/in"
     check "入れないディレクトリの先の CODEX_HOME は、重ならなければ止めない" bash -c '[ "$1" = 0 ]' _ "$rc"
     printf '%s\n' "$out" >> "$LOG_FILE"

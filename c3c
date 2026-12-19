@@ -2286,14 +2286,19 @@ home_mount_forms() {
 
 # home_mount_forms() の結果を _hm_forms と _hm_mids に置き直す。失敗したら止める（比べる対象を欠いたまま通さない）。
 # 要素は <名前>|<パス>。名前は | を含まない固定の文字列にし、値を入れない（使う側は最初の | で分ける。#287）。
+# 前置きは 1 要素ずつの代入で行う。"${a[@]/#/"$label|"}" の形は、bash の互換水準が 4.2 以下（シェル環境の BASH_COMPAT・
+# BASHOPTS。c3c は切らない）だと引用符が文字として残り、パスが " で始まって 4 つの比較がすべて外れる。
 # $1 = 表示に使う出どころの名前、$2 = パス。
 home_mount_collect() {
-  local label="$1" path="$2" rc=0
+  local label="$1" path="$2" rc=0 i
   _hm_forms=()
   _hm_mids=()
   home_mount_forms "$path" || rc=$?
   case "$rc" in
-    0) _hm_forms=("${_hm_forms[@]/#/"$label|"}"); _hm_mids=("${_hm_mids[@]/#/"$label|"}"); return 0 ;;
+    0)
+      for i in "${!_hm_forms[@]}"; do _hm_forms[i]="$label|${_hm_forms[i]}"; done
+      for i in "${!_hm_mids[@]}"; do _hm_mids[i]="$label|${_hm_mids[i]}"; done
+      return 0 ;;
     2) guard_fail "ERROR: HOME_MOUNT か HOME_MOUNT_RO を使うときは、$label（$path）を絶対パスか ~/ 始まりで指定してください（相対パスでは、つなぐ範囲と重なるかを比べられません）。起動を中止します。" || return 1 ;;
     *) guard_fail "ERROR: $label（$path）のパスを解決できません（symlink のループなど）。HOME_MOUNT・HOME_MOUNT_RO と重なるかを比べられないため、起動を中止します。" || return 1 ;;
   esac

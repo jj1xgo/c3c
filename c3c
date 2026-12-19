@@ -53,7 +53,7 @@ export -n \
   _chp_line _hm_forms _hm_mids _hm_source _hm_spelled _hm_target _lef_file _lef_ignored _lef_key _lef_line \
   _legacy_vars_found _lek_new _lek_old _lek_pair _lek_rc _li_reason _li_sources _lv a age agents_path alias \
   approval_store arg argc args auth_json_perm b bad base boundary_keys_found build_epoch c candidate candidates \
-  cfg cfg_real chain check_paths codex_cachebust codex_dir_logical codex_dir_perm codex_dir_real codex_homes codex_real_msg \
+  cfg cfg_real chain check_paths claude_label codex_cachebust codex_dir_logical codex_dir_perm codex_dir_real codex_homes codex_real_msg \
   codex_value combined comp config_rc content_hash create created credentials credentials_mids cur current_hash \
   current_ref d dir dir_forms dir_ids dir_mids entry_rc exists_rc expected export_dir_perm extra f fail fail_names \
   fallback fetch_rc file files fixed form forms_rc found fp fp_desc fp_json from_ledger from_ledger_flags \
@@ -2242,6 +2242,8 @@ home_mount_resolve() {
 # HOME_MOUNT の祖先にある symlink、たとえば $HOME 自体を両方向で比べると、必ず重なりになる。#260 の確認限定巡の N1）。
 # 両端は標準の realpath で出し、途中の段は readlink で 1 段ずつ辿って見つける。辿った終点が realpath -m と
 # 一致しなければ失敗にする（自前の辿り方が標準の解決とずれたら、比べずに通さない）。
+# 未作成のパスと、途中が通常ファイルか入れないディレクトリでたどれないパスは、失敗にしない。たどれない段も名前として扱い、
+# . と .. を処理しながら解決を続けた位置を返す（realpath -m と同じ。.. で出る段は _hm_mids に入る。#286）。
 # 空なら何もしない。失敗は rc で返し、表示は呼び出し側がする: 2 = 相対パス、3 = 解決できない。
 home_mount_forms() {
   local path="$1" spelled real resolved="" rest part link target hops=0
@@ -2283,16 +2285,17 @@ home_mount_forms() {
 }
 
 # home_mount_forms() の結果を _hm_forms と _hm_mids に置き直す。失敗したら止める（比べる対象を欠いたまま通さない）。
-# $1 = 表示に使うキー名、$2 = パス。
+# 要素は <名前>|<パス>。名前は | を含まない固定の文字列にし、値を入れない（使う側は最初の | で分ける。#287）。
+# $1 = 表示に使う出どころの名前、$2 = パス。
 home_mount_collect() {
   local label="$1" path="$2" rc=0
   _hm_forms=()
   _hm_mids=()
   home_mount_forms "$path" || rc=$?
   case "$rc" in
-    0) return 0 ;;
-    2) guard_fail "ERROR: HOME_MOUNT か HOME_MOUNT_RO を使うときは、$label=$path を絶対パスか ~/ 始まりで指定してください（相対パスでは、つなぐ範囲と重なるかを比べられません）。起動を中止します。" || return 1 ;;
-    *) guard_fail "ERROR: $label=$path のパスを解決できません（symlink のループなど）。HOME_MOUNT・HOME_MOUNT_RO と重なるかを比べられないため、起動を中止します。" || return 1 ;;
+    0) _hm_forms=("${_hm_forms[@]/#/"$label|"}"); _hm_mids=("${_hm_mids[@]/#/"$label|"}"); return 0 ;;
+    2) guard_fail "ERROR: HOME_MOUNT か HOME_MOUNT_RO を使うときは、$label（$path）を絶対パスか ~/ 始まりで指定してください（相対パスでは、つなぐ範囲と重なるかを比べられません）。起動を中止します。" || return 1 ;;
+    *) guard_fail "ERROR: $label（$path）のパスを解決できません（symlink のループなど）。HOME_MOUNT・HOME_MOUNT_RO と重なるかを比べられないため、起動を中止します。" || return 1 ;;
   esac
   return 1
 }
@@ -2318,7 +2321,7 @@ guard_home_mounts() {
   local _hm_source _hm_target _hm_spelled
   local -a _hm_forms=() _hm_mids=()
   local rw_source rw_target rw_spelled ro_source ro_target ro_spelled key source spelled target alias
-  local item path mine other config_rc=0
+  local item label path mine other config_rc=0 claude_label="HOME の Claude 設定"
   local -a protected=() credentials=() own=() protected_mids=() credentials_mids=() codex_homes=()
   home_mount_resolve HOME_MOUNT || return 1
   rw_source="$_hm_source"; rw_target="$_hm_target"; rw_spelled="$_hm_spelled"
@@ -2347,6 +2350,7 @@ guard_home_mounts() {
   # Claude 設定の基点（CLAUDE_CONFIG_DIR）は prepare_claude_config_ro() と同じ関数で解決する（失敗したら
   # 後の prepare_claude_config_ro() が起動を止めるので、ここでは比べない）。
   resolve_claude_config_base || config_rc=$?
+  [[ -n "${CLAUDE_CONFIG_DIR:-}" ]] && claude_label=CLAUDE_CONFIG_DIR
   # 秘密と認証の置き場。どちらのキーでも、重なれば止める（#259 の PR 前レビュー）。秘密と認証の置き場を ~ の
   # 別の位置に見せると、パスで隠す仕組み（作り直していない古いイメージに残る Copilot の起動口の sandbox など）から
   # 読めるようになり、パスで隠す仕組みを今後足しても効かなくなるため。秘密は決まったマウント先だけに置く。
@@ -2354,7 +2358,7 @@ guard_home_mounts() {
   if [[ "$config_rc" == 0 ]]; then
     for item in "$CLAUDE_CONFIG_BASE_REAL/.claude" "${CLAUDE_CONFIG_BASE_HOST%/}/.claude" \
                 "$CLAUDE_CONFIG_BASE_REAL/.claude.json" "${CLAUDE_CONFIG_BASE_HOST%/}/.claude.json"; do
-      home_mount_collect CLAUDE_CONFIG_DIR "$item" || return 1
+      home_mount_collect "$claude_label" "$item" || return 1
       credentials+=("${_hm_forms[@]}")
       credentials_mids+=("${_hm_mids[@]}")
     done
@@ -2373,7 +2377,7 @@ guard_home_mounts() {
   # ほかの中の項目（skills など）が symlink のときの実体は比べない（README「HOME 配下を ~ の同じ位置につなぐ」の限界）。
   codex_homes=("HOME の .codex|$HOME/.codex")
   # 末尾の / は home_mount_forms() が正規化する（ここで落とすと CODEX_HOME=/ が空になって比べる対象から漏れる）。
-  [[ -n "${CODEX_HOME:-}" ]] && codex_homes+=("CODEX_HOME|$CODEX_HOME")
+  [[ -n "${CODEX_HOME:-}" ]] && codex_homes+=("シェル環境の CODEX_HOME|$CODEX_HOME")
   for item in "${codex_homes[@]}"; do
     for path in "${item#*|}" "${item#*|}/auth.json" "${item#*|}/config.toml"; do
       home_mount_collect "${item%%|*}" "$path" || return 1
@@ -2385,7 +2389,7 @@ guard_home_mounts() {
   # 警告に留めている（README「ホストの Claude Code 設定の読み取り専用保護」の限界 (1)）が、新しいキーは最初から塞ぐ。
   # 相対パスの GITCONFIG_FILE も、HOME_MOUNT_RO だけのときを含めて止める（比べられないため）。
   for item in "GITCONFIG_FILE|${GITCONFIG_FILE:-}" "AGENTS_DIR|${AGENTS_DIR:-}" "AGENTS_DIR|${AGENTS_DIR_SPELLED:-}" \
-              "RUN_DIR|$RUN_DIR" "state directory|$CC_STATE_DIR" \
+              "c3c の checkout|$RUN_DIR" "c3c の state directory|$CC_STATE_DIR" \
               "HOME_MOUNT_RO|$ro_source" "HOME_MOUNT_RO|$ro_spelled"; do
     home_mount_collect "${item%%|*}" "${item#*|}" || return 1
     protected+=("${_hm_forms[@]}")
@@ -2403,32 +2407,36 @@ guard_home_mounts() {
     if [[ "$key" == HOME_MOUNT ]]; then source="$rw_source"; spelled="$rw_spelled"; else source="$ro_source"; spelled="$ro_spelled"; fi
     [[ -n "$source" ]] || continue
     own=("$source" "$spelled")
-    for path in "${credentials[@]}"; do
+    for item in "${credentials[@]}"; do
+      label="${item%%|*}"; path="${item#*|}"
       for mine in "${own[@]}"; do
         if home_mount_overlap "$mine" "$path"; then
-          guard_fail "ERROR: $key=$source が秘密か認証の置き場（$path）と重なります。別の位置に見せるとパスで隠す経路から読めるようになるため、重ならないディレクトリを指定してください。起動を中止します。" || return 1
+          guard_fail "ERROR: $key=$source が秘密か認証の置き場（$label: $path）と重なります。別の位置に見せるとパスで隠す経路から読めるようになるため、重ならないディレクトリを指定してください。起動を中止します。" || return 1
         fi
       done
     done
-    for path in "${credentials_mids[@]}"; do
+    for item in "${credentials_mids[@]}"; do
+      label="${item%%|*}"; path="${item#*|}"
       for mine in "${own[@]}"; do
         if home_mount_contains "$mine" "$path"; then
-          guard_fail "ERROR: $key=$source の中に、秘密か認証の置き場へ向かう解決の途中の段（$path。symlink か .. で出るディレクトリ）があります。コンテナから差し替えられるため、重ならないディレクトリを指定してください。起動を中止します。" || return 1
+          guard_fail "ERROR: $key=$source の中に、秘密か認証の置き場（$label）へ向かう解決の途中の段（$path。symlink か .. で出るディレクトリ）があります。コンテナから差し替えられるため、重ならないディレクトリを指定してください。起動を中止します。" || return 1
         fi
       done
     done
     [[ "$key" == HOME_MOUNT ]] || continue
-    for path in "${protected[@]}"; do
+    for item in "${protected[@]}"; do
+      label="${item%%|*}"; path="${item#*|}"
       for mine in "${own[@]}"; do
         if home_mount_overlap "$mine" "$path"; then
-          guard_fail "ERROR: HOME_MOUNT=$source が c3c の守っている領域（$path）と重なります。コンテナから書けると :ro の保護やホストの設定・秘密を壊せるため、重ならないディレクトリを指定してください。起動を中止します。" || return 1
+          guard_fail "ERROR: HOME_MOUNT=$source が c3c の守っている領域（$label: $path）と重なります。コンテナから書けると :ro の保護やホストの設定・秘密を壊せるため、重ならないディレクトリを指定してください。起動を中止します。" || return 1
         fi
       done
     done
-    for path in "${protected_mids[@]}"; do
+    for item in "${protected_mids[@]}"; do
+      label="${item%%|*}"; path="${item#*|}"
       for mine in "${own[@]}"; do
         if home_mount_contains "$mine" "$path"; then
-          guard_fail "ERROR: HOME_MOUNT=$source の中に、c3c の守っている領域へ向かう解決の途中の段（$path。symlink か .. で出るディレクトリ）があります。コンテナから差し替えると次の起動の参照先を変えられるため、重ならないディレクトリを指定してください。起動を中止します。" || return 1
+          guard_fail "ERROR: HOME_MOUNT=$source の中に、c3c の守っている領域（$label）へ向かう解決の途中の段（$path。symlink か .. で出るディレクトリ）があります。コンテナから差し替えると次の起動の参照先を変えられるため、重ならないディレクトリを指定してください。起動を中止します。" || return 1
         fi
       done
     done

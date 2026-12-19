@@ -53,7 +53,7 @@ export -n \
   _chp_line _hm_forms _hm_mids _hm_source _hm_spelled _hm_target _lef_file _lef_ignored _lef_key _lef_line \
   _legacy_vars_found _lek_new _lek_old _lek_pair _lek_rc _li_reason _li_sources _lv a age agents_path alias \
   approval_store arg argc args auth_json_perm b bad base boundary_keys_found build_epoch c candidate candidates \
-  cfg cfg_real chain check_paths claude_label codex_cachebust codex_dir_logical codex_dir_perm codex_dir_real codex_homes codex_real_msg \
+  cfg cfg_real chain check_paths codex_cachebust codex_dir_logical codex_dir_perm codex_dir_real codex_homes codex_real_msg \
   codex_value combined comp config_rc content_hash create created credentials credentials_mids cur current_hash \
   current_ref d dir dir_forms dir_ids dir_mids entry_rc exists_rc expected export_dir_perm extra f fail fail_names \
   fallback fetch_rc file files fixed form forms_rc found fp fp_desc fp_json from_ledger from_ledger_flags \
@@ -2290,14 +2290,15 @@ home_mount_forms() {
 # BASHOPTS。c3c は切らない）だと引用符が文字として残り、パスが " で始まって 4 つの比較がすべて外れる。
 # $1 = 表示に使う出どころの名前、$2 = パス。
 home_mount_collect() {
-  local label="$1" path="$2" rc=0 i
+  local label="$1" path="$2" rc=0
   _hm_forms=()
   _hm_mids=()
   home_mount_forms "$path" || rc=$?
   case "$rc" in
     0)
-      for i in "${!_hm_forms[@]}"; do _hm_forms[i]="$label|${_hm_forms[i]}"; done
-      for i in "${!_hm_mids[@]}"; do _hm_mids[i]="$label|${_hm_mids[i]}"; done
+      # 添字には rc を使い回す。変数を足すと、起動の前からその名前が readonly の環境で、重なりが無くても止まる（#362）。
+      for rc in "${!_hm_forms[@]}"; do _hm_forms[rc]="$label|${_hm_forms[rc]}"; done
+      for rc in "${!_hm_mids[@]}"; do _hm_mids[rc]="$label|${_hm_mids[rc]}"; done
       return 0 ;;
     2) guard_fail "ERROR: HOME_MOUNT か HOME_MOUNT_RO を使うときは、$label（$path）を絶対パスか ~/ 始まりで指定してください（相対パスでは、つなぐ範囲と重なるかを比べられません）。起動を中止します。" || return 1 ;;
     *) guard_fail "ERROR: $label（$path）のパスを解決できません（symlink のループなど）。HOME_MOUNT・HOME_MOUNT_RO と重なるかを比べられないため、起動を中止します。" || return 1 ;;
@@ -2326,7 +2327,7 @@ guard_home_mounts() {
   local _hm_source _hm_target _hm_spelled
   local -a _hm_forms=() _hm_mids=()
   local rw_source rw_target rw_spelled ro_source ro_target ro_spelled key source spelled target alias
-  local item label path mine other config_rc=0 claude_label="HOME の Claude 設定"
+  local item label path mine other config_rc=0
   local -a protected=() credentials=() own=() protected_mids=() credentials_mids=() codex_homes=()
   home_mount_resolve HOME_MOUNT || return 1
   rw_source="$_hm_source"; rw_target="$_hm_target"; rw_spelled="$_hm_spelled"
@@ -2355,7 +2356,8 @@ guard_home_mounts() {
   # Claude 設定の基点（CLAUDE_CONFIG_DIR）は prepare_claude_config_ro() と同じ関数で解決する（失敗したら
   # 後の prepare_claude_config_ro() が起動を止めるので、ここでは比べない）。
   resolve_claude_config_base || config_rc=$?
-  [[ -n "${CLAUDE_CONFIG_DIR:-}" ]] && claude_label=CLAUDE_CONFIG_DIR
+  label="HOME の Claude 設定"
+  [[ -n "${CLAUDE_CONFIG_DIR:-}" ]] && label=CLAUDE_CONFIG_DIR
   # 秘密と認証の置き場。どちらのキーでも、重なれば止める（#259 の PR 前レビュー）。秘密と認証の置き場を ~ の
   # 別の位置に見せると、パスで隠す仕組み（作り直していない古いイメージに残る Copilot の起動口の sandbox など）から
   # 読めるようになり、パスで隠す仕組みを今後足しても効かなくなるため。秘密は決まったマウント先だけに置く。
@@ -2363,7 +2365,7 @@ guard_home_mounts() {
   if [[ "$config_rc" == 0 ]]; then
     for item in "$CLAUDE_CONFIG_BASE_REAL/.claude" "${CLAUDE_CONFIG_BASE_HOST%/}/.claude" \
                 "$CLAUDE_CONFIG_BASE_REAL/.claude.json" "${CLAUDE_CONFIG_BASE_HOST%/}/.claude.json"; do
-      home_mount_collect "$claude_label" "$item" || return 1
+      home_mount_collect "$label" "$item" || return 1
       credentials+=("${_hm_forms[@]}")
       credentials_mids+=("${_hm_mids[@]}")
     done

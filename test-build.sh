@@ -3735,6 +3735,21 @@ SHIM
     hm_expect_reject HOME_MOUNT "$value でも止まる（守っている領域へ向かう途中の段）" \
       "守っている領域（GITCONFIG_FILE）へ向かう解決の途中の段（$home/data/pair/m|g。" "$value"
   done
+  # 起動の前（BASH_ENV など）に readonly の変数があっても、名前を付ける処理のために新しく止まらない（local での宣言と
+  # 代入が失敗する。i と claude_label は、名前を付ける処理が一度使って外した名前。ほかの名前は #362）。
+  printf 'HOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
+  for value in i claude_label; do
+    printf 'readonly %s=1\n' "$value" > "$root/readonly-name.sh"
+    run_launcher BASH_ENV="$root/readonly-name.sh"
+    check "起動の前から $value が readonly でも、重ならない HOME_MOUNT は止めない（起動）" \
+      bash -c '[ "$1" = 0 ] && grep -qxF "C3C_HOME_MOUNT_SOURCE=$3/data/pair" "$2/compose-env"' _ "$rc" "$root" "$real_home"
+    printf '%s\n' "$out" >> "$LOG_FILE"
+  done
+  # --check は宣言の失敗で止まらず診断だけが出るので、診断が無いことも見る（i は別の処理も使い、そこの診断が出る。#362）。
+  run_launcher_check BASH_ENV="$root/readonly-name.sh"
+  check "起動の前から claude_label が readonly でも、--check は診断を出さずに通る" \
+    bash -c '[ "$1" = 0 ] && [[ "$2" == *"[OK]   HOME_MOUNT: "* && "$2" != *"readonly variable"* ]]' _ "$rc" "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
   # 2 つの領域が同時に重なるときは、先に比べる方の名前を出す（比べる順を固定する）。
   printf 'SECRETS_DIR=~/secrets/c3c\nHOME_MOUNT_RO=~/secrets\n' > "$proj/.c3c/env"
   hm_expect_reject HOME_MOUNT_RO "同時に重なるときは先に比べる方の名前を出す（秘密の側）" \
@@ -3765,7 +3780,7 @@ SHIM
   hm_expect_reject HOME_MOUNT "途中の通常ファイルが HOME_MOUNT の中にあると止まる（symlink の先）" \
     "秘密か認証の置き場（シェル環境の CODEX_HOME: " CODEX_HOME="$home/chl"
   hm_expect_reject HOME_MOUNT "途中の通常ファイルが HOME_MOUNT の中にあると止まる（.. で出る）" \
-    "秘密か認証の置き場（シェル環境の CODEX_HOME）へ向かう解決の途中の段（" CODEX_HOME="$home/data/pair/nf/../../../chx"
+    "秘密か認証の置き場（シェル環境の CODEX_HOME）へ向かう解決の途中の段（$home/data/pair/nf。" CODEX_HOME="$home/data/pair/nf/../../../chx"
   if [[ "$(id -u)" -eq 0 ]]; then
     log "  （root で実行中のため、入れないディレクトリの先の CODEX_HOME の試験を省きます）"
   else

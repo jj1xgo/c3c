@@ -21,6 +21,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import termios
@@ -1292,13 +1293,15 @@ class MountSourceRuleTests(LaunchCase):
     """
 
     def make(self, path, key, mode=0o700):
-        """key の種類に合う対象（GITCONFIG_FILE は通常ファイル、ほかはディレクトリ）を作る。"""
+        """key の検査を通る対象（GITCONFIG_FILE は通常ファイル、ほかはディレクトリ）を作る。"""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         if key == 'GITCONFIG_FILE':
             path.write_text('[user]\n')
         else:
             path.mkdir(mode=mode)
+        if key == 'CLAUDE_CONFIG_DIR':
+            (path / '.claude.json').write_text('{}')
         return path
 
     def write_env(self, **settings):
@@ -1559,13 +1562,18 @@ class MountSourceRuleTests(LaunchCase):
         self.assertLessEqual(OTHER_COMPOSE_NAMES & allowed, NOT_A_PATH)
 
     def test_every_mount_setting_stops_on_relative_and_missing(self):
-        # 相対パスは、種類の違いでなく形を理由に止まったことまで見る（どの設定の文にも「絶対パス」が入る）。ファイルの設定を
-        # 足して make() の種類を合わせ忘れると、種類の違いの文で止まって落ちる。
+        # 同じ実物を、絶対パスで書けば通り、相対パスで書けば止まる。止まる理由は形だけになる（設定を足して make() の
+        # 種類を合わせ忘れると、絶対パスのほうが落ちる）。
         missing = self.home / 'missing'
         for key in sorted(set(MOUNT_SETTINGS.values())):
-            self.make(self.proj / f'rel-{key}', key)
-            with self.subTest(key=key, value='rel'):
-                self.assert_stops(key, f'rel-{key}', '絶対パス')
+            target = self.make(self.home / f'target-{key}', key)
+            relative = os.path.relpath(target, self.proj)
+            self.assertTrue((self.proj / relative).samefile(target))
+            with self.subTest(key=key, value='absolute'):
+                self.write_env(**{key: target})
+                self.assert_passes_check()
+            with self.subTest(key=key, value='relative'):
+                self.assert_stops(key, relative, '絶対パス')
             with self.subTest(key=key, value='missing'):
                 self.assert_stops(key, missing, '')
                 self.assertFalse(os.path.lexists(missing))
@@ -1638,6 +1646,29 @@ class MountSourceRuleTests(LaunchCase):
                     self.assert_changed_after_check(result, key)
                     self.assertEqual(self.compose_calls('run'), [])
 
+    def test_special_file_changed_to_another_kind_stops(self):
+        # 通常ファイルでもディレクトリでもないものどうしの入れ替わりも、種類の変化として止める。
+        base = self.root / 'special'
+        base.mkdir()
+        target, replacement = base / 'target', base / 'replacement'
+        os.mkfifo(target)
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(replacement))
+        self.state['change_source'] = {'when': 'build', 'path': str(target), 'replacement': str(replacement)}
+        self.write_env(EXTRA_MOUNT=target)
+        result = self.run_c3c('-b', str(self.proj))
+        self.assertTrue(target.is_socket())
+        self.assert_changed_after_check(result, 'EXTRA_MOUNT')
+        self.assertEqual(self.compose_calls('run'), [])
+
+    def test_special_files_are_accepted(self):
+        fifo = self.root / 'fifo'
+        os.mkfifo(fifo)
+        for value in ('/dev/null', str(fifo)):
+            with self.subTest(value=value):
+                self.write_env(EXTRA_MOUNT=value)
+                self.assertEqual(self.mounted('EXTRA_MOUNT'), value)
+
     def test_gitconfig_link_moved_before_the_overlap_check_stops(self):
         # 検査した実体が HOME_MOUNT の中に在れば、重なりを比べる前に元の symlink が外へ向いても止まる。
         data = self.home / 'data'
@@ -1667,6 +1698,18 @@ class MountSourceRuleTests(LaunchCase):
         for text in (self.run_c3c(str(self.proj)).stderr, self.assert_passes_check().stdout):
             (line,) = self.key_lines(text, 'WARNING:', 'EXTRA_MOUNT')
             self.assertIn('書き直してください', line)
+
+    def test_spelling_with_newline_stays_on_one_line(self):
+        # .c3c/env には改行を書けないので、シェル環境から渡す。
+        base = self.root / 'spellnl'
+        (base / 'phys' / 'in').mkdir(parents=True)
+        (base / 'li\nnk').symlink_to(base / 'phys' / 'in')
+        self.make(base / 'phys' / 'target', 'EXTRA_MOUNT')
+        self.write_env()
+        result = self.run_c3c(str(self.proj), env_extra={'EXTRA_MOUNT': f'{base}/li\nnk/../target'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (line,) = self.key_lines(result.stderr, 'WARNING:', 'EXTRA_MOUNT')
+        self.assertIn('書き直してください', line)
 
     def test_rewritten_source_at_the_same_place_is_accepted(self):
         # git config --global などは、同じ場所へ新しいファイルを mv で置き直す。場所は同じなので止めない。

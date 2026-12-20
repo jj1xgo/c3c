@@ -1051,7 +1051,8 @@ resolve_mount_source() {
   if old=$(realpath -mL -- "$value" 2>/dev/null && printf .); then
     old="${old%$'\n.'}"
     if [[ "$old" != "$_ms_real" ]]; then
-      # 前の先の名前は検査していないので、改行などがあっても 1 行に収める。
+      # 書かれた綴りと前の先の名前は検査していないので、改行などがあっても 1 行に収める。
+      if [[ "$value" =~ [[:cntrl:]] ]]; then printf -v value '%q' "$value"; fi
       if [[ "$old" =~ [[:cntrl:]] ]]; then printf -v old '%q' "$old"; fi
       guard_warn "WARNING: $key=$value の symlink の後の .. は、symlink をたどってから上がる実体（$_ms_real）につなぎます。前の版は $old につないでいました（無ければ空のディレクトリを作っていました）。意図した先かを確かめ、.. を使わない値に書き直してください。"
     fi
@@ -1059,21 +1060,26 @@ resolve_mount_source() {
   return 0
 }
 
-# $2 が種類 $1 のものとして在るか。any は種類を問わず、other は通常ファイルでもディレクトリでもないもの（/dev/null など）。
+# $2 が種類 $1 のものとして在るか。any は種類を問わない。知らない種類は rc 1。
 mount_source_has_kind() {
   case "$1" in
     file) [[ -f "$2" ]] ;;
     dir) [[ -d "$2" ]] ;;
-    other) [[ -e "$2" && ! -f "$2" && ! -d "$2" ]] ;;
-    *) [[ -e "$2" ]] ;;
+    char) [[ -c "$2" ]] ;;
+    block) [[ -b "$2" ]] ;;
+    fifo) [[ -p "$2" ]] ;;
+    socket) [[ -S "$2" ]] ;;
+    any) [[ -e "$2" ]] ;;
+    *) return 1 ;;
   esac
 }
 
 # コンテナを起動する直前に、4 つの設定の compose に渡す実体が、まだ検査したときと同じ場所に在るかを確かめ直す。
 # 検査との間には、ビルドの準備（前の版のファイルを消す）、イメージのビルド、承認の確認の画面がはさまる。消えた場所を
 # そのまま渡すと、podman-compose が空のディレクトリを作ってつなぐ。compose の run の直前で呼び、間に時間のかかる処理を
-# 足さない。種類も、検査したときと同じかを見る（EXTRA_MOUNT は guard_extra_mount() が残した種類）。inode は比べない（git config --global などが同じ場所にファイルを作り直しても、止めない）。GITCONFIG_FILE が
-# 未設定のときの同梱の空ファイルは見ない（c3c を // 始まりのパスで起動すると RUN_DIR に // が残り、realpath と文字が違う）。
+# 足さない。種類も、検査したときと同じかを見る（EXTRA_MOUNT は guard_extra_mount() が残した種類）。inode は比べない
+# （git config --global などが同じ場所にファイルを作り直しても、止めない）。GITCONFIG_FILE が未設定の
+# ときの同梱の空ファイルは見ない（c3c を // 始まりのパスで起動すると RUN_DIR に // が残り、realpath と文字が違う）。
 recheck_mount_sources() {
   local item key kind source real
   for item in "GITCONFIG_FILE|C3C_GITCONFIG_SOURCE|file" "SECRETS_DIR|SECRETS_DIR|dir" \
@@ -2131,15 +2137,16 @@ guard_plugins_alias() {
 
 # 追加マウント（EXTRA_MOUNT、/data）の参照。任意設定のため未設定時は何もしない。値の決まりは
 # resolve_mount_source()。綴りを読む所は無いので、実体で上書きし、種類を EXTRA_MOUNT_KIND に残す
-# （recheck_mount_sources() が、起動の直前に同じ種類かを見る。シェル環境から受け継がず、export しない）。値を読む guard_agents_dir()・
-# guard_home_mounts()・prepare_claude_config_ro() より前に、起動と --check の両方で呼ぶ。
+# （recheck_mount_sources() が、起動の直前に同じ種類かを見る。シェル環境から受け継がず、export しない）。
+# 値を読む guard_agents_dir()・guard_home_mounts()・prepare_claude_config_ro() より前に、起動と --check の両方で呼ぶ。
 guard_extra_mount() {
   unset EXTRA_MOUNT_KIND
   if [[ -n "${EXTRA_MOUNT:-}" ]]; then
     local _ms_spelled _ms_real
     resolve_mount_source EXTRA_MOUNT any || return 1
     export EXTRA_MOUNT="$_ms_real"
-    for EXTRA_MOUNT_KIND in file dir other; do
+    # どれにも当たらない（この間に消えた）ときは最後の unknown が残り、起動の直前に止まる。
+    for EXTRA_MOUNT_KIND in file dir char block fifo socket unknown; do
       if mount_source_has_kind "$EXTRA_MOUNT_KIND" "$EXTRA_MOUNT"; then break; fi
     done
   fi

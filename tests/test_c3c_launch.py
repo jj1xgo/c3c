@@ -1911,15 +1911,30 @@ class MountSourceRuleTests(LaunchCase):
         self.assertEqual(len(lines[0]), 1)
         self.assertEqual(lines[0], lines[1])
         # ASCII の外の制御文字（U+0085 は改行、U+009B は端末の制御の始まり）と行の区切りも、ロケールによらず ? にする。
+        # POSIXLY_CORRECT があると、GNU sed は […] の中の \x80 を文字どおりに読む。
         self.write_env()
         for mark in '\x7f\x85\x9b\u2028\u2029':
-            for locale in ('C', 'C.UTF-8'):
-                with self.subTest(mark=f'U+{ord(mark):04X}', locale=locale):
-                    outputs = [self.outputs(str(self.proj), env_extra={'LC_ALL': locale, 'EXTRA_MOUNT': f'relは{m}名'})
+            for env in ({'LC_ALL': 'C'}, {'LC_ALL': 'C.UTF-8'}, {'LC_ALL': 'C.UTF-8', 'POSIXLY_CORRECT': '1'}):
+                with self.subTest(mark=f'U+{ord(mark):04X}', env=env):
+                    outputs = [self.outputs(str(self.proj), env_extra={**env, 'EXTRA_MOUNT': f'relは{m}名'})
                                for m in (mark, '?')]
                     self.assertEqual(*outputs)
                     self.assertEqual(outputs[0][0], 1)
                     self.assertIn('relは?名', outputs[0][2])
+
+    def test_warning_does_not_stop_with_readonly_locale(self):
+        # 表示を整えるために、c3c のシェルの LC_ALL へ代入しない（readonly だと、警告のはずの所で止まる）。
+        bash_env = self.root / 'bash-env'
+        bash_env.write_text('readonly LC_ALL\n')
+        secrets = self.root / 'sec'
+        secrets.mkdir(mode=0o700)
+        (secrets / 'f').write_text('')
+        (secrets / 'f').chmod(0o644)
+        self.write_env(SECRETS_DIR=secrets)
+        result = self.run_c3c(str(self.proj), env_extra={'BASH_ENV': str(bash_env)})
+        self.assert_single_run(result)
+        self.assertIn('WARNING: SECRETS_DIR 内の f のパーミッションが 644 です。chmod 600 を推奨します。',
+                      result.stderr.splitlines())
 
     def test_home_mount_ro_message_does_not_claim_a_swap(self):
         # 読み取り専用のマウントは、コンテナから差し替えられない（#363）。止める理由の文を分ける。

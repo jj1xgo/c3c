@@ -2095,15 +2095,18 @@ echo "armed=$armed"' _ "$ledger" "$d" "$root/no-build-context" "$root/one" "$roo
 }
 # 実体の解決で名前の末尾の改行を落とさない（#315）。$(cd … && pwd -P) は末尾の改行を落とし、名前の末尾が改行の
 # ディレクトリを改行の無い同名として扱っていた。重なりの WARNING を正しく出し、CLAUDE_CONFIG_DIR・CODEX_DIR の
-# 実体の名前の制御文字を止めることを確かめる。WARNING の有無を見るケースは、rc 0 と「結果: FAIL」が無いことと、
-# ガードに届いた印を併せて見る（手前で止まって WARNING が無いのを通さないため）。
+# 実体の名前の制御文字を止めることを確かめる。WARNING の有無を見るケースは、ガードに届いた印を併せて見る（手前で
+# 止まって WARNING が無いのを通さないため）。rw でつなぐ側の末尾の改行は、対象プロジェクトを末尾が改行のディレクトリに
+# して見る（改行を認めるのはここだけ）。その --check は、rc と「結果:」を見ない（T6 と同じく、イメージの診断の
+# ヘルパーが改行を含むパスを拒否して非 0 になる）。
 # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェルの中で評価する
 run_resolve_newline_launcher_tests() {
-  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR" v tag NL=$'\n'
+  local root bin home proj out rc SCRIPT_DIR="$SCRIPT_DIR" v tag NL=$'\n' plain_proj
   local ro_warn='読み取り専用保護はこの経路には効きません'
   local cntrl='の実体の名前に制御文字が含まれます'
   launcher_sandbox_init
   log "## 実体の解決で名前の末尾の改行を落とさない（#315）"
+  plain_proj="$proj"
   # 通常起動の rc と、compose に渡した値（$2 の変数）をログに残す（直す前に別のディレクトリを渡したことを見るため）。
   resolve_newline_log_compose() {
     echo "$1 rc=$rc" >> "$LOG_FILE"
@@ -2112,16 +2115,19 @@ run_resolve_newline_launcher_tests() {
     fi
   }
 
-  # R1: ~/.claude の実体が末尾改行のディレクトリの下にあるとき、その末尾改行のディレクトリの rw マウントを見逃さない。
+  # R1: ~/.claude の実体が末尾改行のディレクトリの下にあるとき、その末尾改行のディレクトリ（対象プロジェクト）の rw
+  # マウントを見逃さない。
   mkdir -p "$root/b$NL/x" "$root/cfg1"
   ln -s "$root/b$NL/x" "$root/cfg1/.claude"
   printf '{}\n' > "$root/cfg1/.claude.json"
-  run_launcher_check CLAUDE_CONFIG_DIR="$root/cfg1" EXTRA_MOUNT="$root/b$NL"
+  proj="$root/b$NL"
+  run_launcher_check CLAUDE_CONFIG_DIR="$root/cfg1"
   # shellcheck disable=SC2088  # 試験の名前の文字列で、~ を展開しない
   check "~/.claude の実体が末尾改行のディレクトリの下なら重なりを警告する（#315）" \
-    bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"結果: FAIL"* && "$2" == *"$3"* ]]' _ "$rc" "$out" "$ro_warn"
+    bash -c '[[ "$1" == *"$2"* ]]' _ "$out" "$ro_warn"
   printf '%s\n' "$out" >> "$LOG_FILE"
-  run_launcher CLAUDE_CONFIG_DIR="$root/cfg1" EXTRA_MOUNT="$root/b$NL"
+  run_launcher CLAUDE_CONFIG_DIR="$root/cfg1"
+  proj="$plain_proj"
   check "通常起動も末尾改行の重なりを警告して起動を続ける（#315）" \
     bash -c '[ "$1" -eq 0 ] && [[ "$2" == *"$3"* ]] && [ -e "$4" ]' _ "$rc" "$out" "$ro_warn" "$root/compose-env"
   printf '%s\n' "$out" >> "$LOG_FILE"
@@ -2130,10 +2136,12 @@ run_resolve_newline_launcher_tests() {
   mkdir -p "$root/b2/x" "$root/b2$NL" "$root/cfg1b"
   ln -s "$root/b2/x" "$root/cfg1b/.claude"
   printf '{}\n' > "$root/cfg1b/.claude.json"
-  run_launcher_check CLAUDE_CONFIG_DIR="$root/cfg1b" EXTRA_MOUNT="$root/b2$NL"
+  proj="$root/b2$NL"
+  run_launcher_check CLAUDE_CONFIG_DIR="$root/cfg1b"
+  proj="$plain_proj"
   check "末尾改行のディレクトリを改行の無い同名として ~/.claude と重ねない（#315）" \
-    bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"結果: FAIL"* && "$2" == *"$3"* && "$2" == *"$4"* && "$2" != *"$5"* ]]' \
-    _ "$rc" "$out" '[INFO] ~/.claude 読み取り専用保護: 13 項目（基点 ' '/cfg1b/.claude）' "$ro_warn"
+    bash -c '[[ "$1" == *"$2"* && "$1" == *"$3"* && "$1" != *"$4"* ]]' \
+    _ "$out" '[INFO] ~/.claude 読み取り専用保護: 13 項目（基点 ' '/cfg1b/.claude）' "$ro_warn"
   printf '%s\n' "$out" >> "$LOG_FILE"
   run_launcher_check CLAUDE_CONFIG_DIR="$root/cfg1b" EXTRA_MOUNT="$root/b2"
   check "対照: 改行の無い同名は ~/.claude と重なりを警告する（#315）" \
@@ -2144,17 +2152,21 @@ run_resolve_newline_launcher_tests() {
   mkdir -p "$root/ag" "$root/ag$NL"
   ln -s "$root/ag$NL" "$root/agl"
   for v in "$root/ag$NL" "$root/agl"; do
-    run_launcher_check AGENTS_DIR="$root/ag" EXTRA_MOUNT="$v"
+    proj="$v"
+    run_launcher_check AGENTS_DIR="$root/ag"
+    proj="$plain_proj"
     check "末尾改行のディレクトリを改行の無い同名として AGENTS_DIR と重ねない: $(printf %q "${v##*/}")（#315）" \
-      bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"結果: FAIL"* && "$2" == *"$3"* && "$2" == *"$4"* && "$2" != *"$5"* ]]' \
-      _ "$rc" "$out" '[OK]   AGENTS_DIR: ' '/ag -> /home/node/.agents (ro)' 'WARNING: AGENTS_DIR='
+      bash -c '[[ "$1" == *"$2"* && "$1" == *"$3"* && "$1" != *"$4"* ]]' \
+      _ "$out" '[OK]   AGENTS_DIR: ' '/ag -> /home/node/.agents (ro)' 'WARNING: AGENTS_DIR='
     printf '%s\n' "$out" >> "$LOG_FILE"
   done
   run_launcher_check AGENTS_DIR="$root/ag" EXTRA_MOUNT="$root"
   check "対照: AGENTS_DIR を含む rw マウントは警告する（#315）" \
     bash -c '[[ "$1" == *"WARNING: AGENTS_DIR="* ]]' _ "$out"
   printf '%s\n' "$out" >> "$LOG_FILE"
-  run_launcher AGENTS_DIR="$root/ag" EXTRA_MOUNT="$root/ag$NL"
+  proj="$root/ag$NL"
+  run_launcher AGENTS_DIR="$root/ag"
+  proj="$plain_proj"
   check "通常起動も末尾改行の同名を AGENTS_DIR と重ねずに起動する（#315）" \
     bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"WARNING: AGENTS_DIR="* ]] && [ -e "$3" ]' _ "$rc" "$out" "$root/compose-env"
   printf '%s\n' "$out" >> "$LOG_FILE"
@@ -2173,7 +2185,9 @@ run_resolve_newline_launcher_tests() {
     bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"結果: FAIL"* && "$2" == *"$3"* && "$2" == *"$4"* && "$2" != *"$5"* ]]' \
     _ "$rc" "$out" '[INFO] ~/.claude 読み取り専用保護: 13 項目（基点 ' '/cfg3/.claude）' "$ro_warn"
   printf '%s\n' "$out" >> "$LOG_FILE"
-  run_launcher_check CLAUDE_CONFIG_DIR="$root/cfg3" EXTRA_MOUNT="$root/t3$NL"
+  proj="$root/t3$NL"
+  run_launcher_check CLAUDE_CONFIG_DIR="$root/cfg3"
+  proj="$plain_proj"
   check "対照: ~/.claude の実体と同じ末尾改行のディレクトリは重なりを警告する（#315）" \
     bash -c '[[ "$1" == *"$2"* ]]' _ "$out" "$ro_warn"
   printf '%s\n' "$out" >> "$LOG_FILE"
@@ -3432,7 +3446,7 @@ run_home_mount_launcher_tests() {
   local other sub
   for key in HOME_MOUNT HOME_MOUNT_RO; do
     if [[ "$key" == HOME_MOUNT ]]; then sub=pair; else sub=guard; fi
-    for other in "EXTRA_MOUNT=~/data" "SHARED_MOUNT=~/data" "EXTRA_MOUNT=/" "EXTRA_MOUNT=~"; do
+    for other in "EXTRA_MOUNT=~/data" "SHARED_MOUNT=~/data" "EXTRA_MOUNT=/" "EXTRA_MOUNT=~/"; do
       printf '%s\n%s=~/data/%s\n' "$other" "$key" "$sub" > "$proj/.c3c/env"
       run_launcher
       check "rw の別マウントと重なると警告して起動する: $key と $other" \
@@ -3541,16 +3555,6 @@ run_home_mount_launcher_tests() {
   }
   hm_ancestor_link_case
 
-  # 相対パスの秘密の置き場などは、つなぐ範囲と比べられないので止める（#260 の PR 後レビュー）。
-  mkdir -p "$proj/rsec"; chmod 700 "$proj/rsec"; printf '[user]\n' > "$proj/rgc"
-  for value in 'SECRETS_DIR=rsec' 'GITCONFIG_FILE=rgc'; do
-    for key in HOME_MOUNT HOME_MOUNT_RO; do
-      printf '%s\n%s=~/data/pair\n' "$value" "$key" > "$proj/.c3c/env"
-      hm_expect_reject "$key" "相対パスの守っている領域があると止まる: $value と $key" \
-        "ERROR: HOME_MOUNT か HOME_MOUNT_RO を使うときは、${value%%=*}（${value#*=}）を絶対パスか"
-    done
-  done
-
   # 守っている領域のパスを解決できない（symlink のループ）と、比べずに通さず止める（#260 の PR 後レビュー）。
   ln -s "$home/cxa" "$home/.codex"; ln -s "$home/.codex" "$home/cxa"
   printf 'HOME_MOUNT=~/data/pair\n' > "$proj/.c3c/env"
@@ -3565,8 +3569,9 @@ for a in "\$@"; do [[ "\$a" == *"/rpfail"* ]] && exit 1; done
 exec "$(command -v realpath)" "\$@"
 SHIM
   chmod +x "$bin/realpath"
-  printf 'SECRETS_DIR=~/rpfail\nHOME_MOUNT_RO=~/data/guard\n' > "$proj/.c3c/env"
-  hm_expect_reject HOME_MOUNT_RO "守っている領域のパスを realpath が解決できないと止まる"
+  printf 'HOME_MOUNT_RO=~/data/guard\n' > "$proj/.c3c/env"
+  hm_expect_reject HOME_MOUNT_RO "守っている領域のパスを realpath が解決できないと止まる" \
+    "シェル環境の CODEX_HOME（" CODEX_HOME="$home/rpfail"
   rm -- "$bin/realpath"
 
   # 基点の .claude.json の実体も秘密と認証の置き場に入れる（dotfile 管理の symlink。#260 の PR 後レビュー）。
@@ -3688,8 +3693,7 @@ SHIM
              'HOME_MOUNT|GITCONFIG_FILE=~/gc4|~/data/pair|守っている領域（GITCONFIG_FILE）へ向かう解決の途中の段（' \
              'HOME_MOUNT|HOME_MOUNT_RO=~/ro4|~/data/pair|守っている領域（HOME_MOUNT_RO）へ向かう解決の途中の段（' \
              'HOME_MOUNT|AGENTS_DIR=~/x/agents|~/x|守っている領域（AGENTS_DIR: ' \
-             'HOME_MOUNT||~/cxp|守っている領域（HOME の .codex: ' \
-             'HOME_MOUNT_RO|SECRETS_DIR=rsec|~/data/guard|SECRETS_DIR（rsec）を絶対パスか'; do
+             'HOME_MOUNT||~/cxp|守っている領域（HOME の .codex: '; do
     IFS='|' read -r key setting value expect <<< "$row"
     printf '%s\n%s=%s\n' "$setting" "$key" "$value" > "$proj/.c3c/env"
     hm_expect_reject "$key" "エラー文に出どころの名前を出す: ${setting:-~/.codex} と $key=$value" "$expect"

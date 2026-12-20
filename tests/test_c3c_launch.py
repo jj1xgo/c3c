@@ -1902,25 +1902,106 @@ class MountSourceRuleTests(LaunchCase):
         self.assertEqual(rc, 0, stdout + stderr)
         self.assertIn('PASS: 1   WARN: 0   FAIL: 0', stdout)
 
-    def test_messages_are_not_broken_in_c_locale(self):
-        self.write_env(EXTRA_MOUNT='rel')
-        lines = []
-        for locale in ('C', 'C.UTF-8'):
-            stderr = self.run_c3c(str(self.proj), env_extra={'LC_ALL': locale}).stderr
-            lines.append(self.key_lines(stderr, 'ERROR:', 'EXTRA_MOUNT'))
-        self.assertEqual(len(lines[0]), 1)
-        self.assertEqual(lines[0], lines[1])
+    # 1 行で出すために ? へ替える文字の全部（NUL は値に入らない）。
+    LINE_MARKS = ''.join(map(chr, [*range(1, 0x20), *range(0x7f, 0xa0), 0x2028, 0x2029]))
+
+    def assert_marks_become_question(self, env):
+        """値の中の LINE_MARKS が全部 ? になり、日本語は変わらない（? を書いた値の出力と、全部が同じになる）。"""
+        outputs = [self.outputs(str(self.proj), env_extra={**env, 'EXTRA_MOUNT': f'relは{marks}名'})
+                   for marks in (self.LINE_MARKS, '?' * len(self.LINE_MARKS))]
+        self.assertEqual(*outputs)
+        self.assertEqual(outputs[0][0], 1)
+        (line,) = self.key_lines(outputs[0][2], 'ERROR:', 'EXTRA_MOUNT')
+        self.assertIn('relは' + '?' * len(self.LINE_MARKS) + '名', line)
+        self.assertTrue(line.endswith('起動を中止します。'), line)
+        return line
+
+    def test_messages_do_not_depend_on_the_locale(self):
         # ASCII の外の制御文字（U+0085 は改行、U+009B は端末の制御の始まり）と行の区切りも、ロケールによらず ? にする。
         # POSIXLY_CORRECT があると、GNU sed は […] の中の \x80 を文字どおりに読む。
         self.write_env()
-        for mark in '\x7f\x85\x9b\u2028\u2029':
-            for env in ({'LC_ALL': 'C'}, {'LC_ALL': 'C.UTF-8'}, {'LC_ALL': 'C.UTF-8', 'POSIXLY_CORRECT': '1'}):
-                with self.subTest(mark=f'U+{ord(mark):04X}', env=env):
-                    outputs = [self.outputs(str(self.proj), env_extra={**env, 'EXTRA_MOUNT': f'relは{m}名'})
-                               for m in (mark, '?')]
-                    self.assertEqual(*outputs)
-                    self.assertEqual(outputs[0][0], 1)
-                    self.assertIn('relは?名', outputs[0][2])
+        lines = set()
+        for env in ({'LC_ALL': 'C'}, {'LC_ALL': 'C.UTF-8'}, {'LC_ALL': 'C.UTF-8', 'POSIXLY_CORRECT': '1'}):
+            with self.subTest(env=env):
+                lines.add(self.assert_marks_become_question(env))
+        self.assertEqual(len(lines), 1, lines)
+
+    def test_messages_do_not_depend_on_a_multibyte_locale(self):
+        # 整形を親のロケールで走らせると、GBK では UTF-8 の文字のバイトが隣とくっつき、? にならない文字が残る。
+        # 入っていない環境が多いので、その場で作る。
+        env = {'LOCPATH': str(self.root / 'locales'), 'LC_ALL': 'xx_gbk'}
+        (self.root / 'locales').mkdir()
+        try:
+            subprocess.run(['localedef', '--no-archive', '-c', '-i', 'zh_CN', '-f', 'GBK',
+                            str(self.root / 'locales' / 'xx_gbk')], capture_output=True)
+            charmap = subprocess.run(['locale', 'charmap'], capture_output=True, text=True,
+                                     env={**self.env, **env}).stdout.strip()
+        except FileNotFoundError:
+            charmap = ''
+        if charmap != 'GBK':
+            self.skipTest('GBK のロケールを作れない')
+        self.write_env()
+        self.assert_marks_become_question(env)
+
+    def replace_display_sed(self, body):
+        """PATH の sed を、表示の整形だけ body を走らせるものに替える。
+
+        ほかの使い方（プロジェクト名、タイムゾーン、-e で呼ぶ validate-build-input.sh）は本物に渡す。整形の式や
+        オプションで見分けないのは、書き方を変えても試験が空振りしないようにするため。
+        """
+        fake = self.bin / 'sed'
+        fake.write_text('#!/bin/sh\ncase "$*" in *"[^a-z0-9_-]"*|*zoneinfo*|"-e "*) exec ' + shlex.quote(shutil.which('sed'))
+                        + ' "$@" ;; esac\n' + body + '\n')
+        fake.chmod(0o755)
+
+    def warning_and_error_outputs(self):
+        """警告だけの設定と止まる設定の、起動と --check の（終了コード、出力）を返す。"""
+        secrets = self.root / 'sec'
+        secrets.mkdir(mode=0o700, exist_ok=True)
+        (secrets / 'a\nb').write_text('')
+        (secrets / 'a\nb').chmod(0o644)
+        # 初回だけ出る INFO（保護の 13 項目を作った知らせ）を、先に済ませる。
+        self.write_env()
+        self.assert_single_run(self.run_c3c(str(self.proj)))
+        found = {}
+        for kind, settings, env in (('WARNING', {'SECRETS_DIR': secrets}, {}),
+                                    ('ERROR', {}, {'EXTRA_MOUNT': 'rel\nは名'})):
+            self.write_env(**settings)
+            for mode, args in (('launch', []), ('check', ['--check'])):
+                rc, stdout, stderr = self.outputs(*args, str(self.proj), env_extra=env)
+                found[kind, mode] = rc, stderr if mode == 'launch' else stdout
+        return found
+
+    def assert_messages_and_results(self, found):
+        want = 'WARNING: SECRETS_DIR 内の a?b のパーミッションが 644 です。chmod 600 を推奨します。'
+        for (kind, mode), (rc, text) in found.items():
+            with self.subTest(kind=kind, mode=mode):
+                self.assertEqual(rc, 0 if kind == 'WARNING' else 1, text)
+                if kind == 'WARNING':
+                    self.assertIn(want, text.splitlines())
+                else:
+                    (line,) = self.key_lines(text, 'ERROR:', 'EXTRA_MOUNT')
+                    self.assertIn('rel?は名', line)
+                    self.assertTrue(line.endswith('起動を中止します。'), line)
+                if mode == 'check':
+                    self.assertIn('→ 結果: ' + ('WARN' if kind == 'WARNING' else 'FAIL'), text)
+
+    def test_messages_do_not_need_gnu_sed(self):
+        # BusyBox などの sed には -z が無い。警告だけの所で止まらず、止まる所では理由が出る。表示も GNU sed と同じ。
+        real = self.warning_and_error_outputs()
+        self.assert_messages_and_results(real)
+        self.replace_display_sed('case "$1" in -*z*) echo "sed: invalid option -- z" >&2; exit 1 ;; esac\n'
+                                 'exec ' + shlex.quote(shutil.which('sed')) + ' "$@"')
+        self.assertEqual(self.warning_and_error_outputs(), real)
+
+    def test_messages_appear_when_the_formatting_fails(self):
+        # 整形のコマンドが必ず失敗しても、警告は文を出して続き、エラーは文を出して止まる。--check の集計にも入る。
+        self.replace_display_sed('echo "sed: broken" >&2; exit 4')
+        found = self.warning_and_error_outputs()
+        self.assert_messages_and_results(found)
+        for _, text in found.values():
+            self.assertNotIn('sed: broken', text)
+            self.assertNotIn('内容診断ができませんでした', text)  # 対照: 検証の sed は本物のまま
 
     def test_warning_does_not_stop_with_readonly_locale(self):
         # 表示を整えるために、c3c のシェルの LC_ALL へ代入しない（readonly だと、警告のはずの所で止まる）。

@@ -126,12 +126,12 @@ PATH 上の入口を checkout の `c3c` に向け、alias・wrapper・Makefile�
 
 ### v24 からの移行（HOME と `~/`）
 
-c3c を起動するシェルの `HOME` の形を初めに確かめ、`~/` で始まる値の読み方を 1 つにそろえた（[#371](https://github.com/jj1xgo/c3c/issues/371)・[#370](https://github.com/jj1xgo/c3c/issues/370)）。`HOME` がふつうの絶対パスで、名前に `&` が無ければ、何も変わらない。
+c3c を起動するシェルの `HOME` の形を初めに確かめ、`~/` で始まる値の読み方を 1 つにそろえた（[#371](https://github.com/jj1xgo/c3c/issues/371)・[#370](https://github.com/jj1xgo/c3c/issues/370)）。`HOME` がふつうの絶対パスで、名前に `&` も、2 つ以上続く `\` も無ければ、何も変わらない。
 
 | v24 まで | この変更の後 | 見つけ方と直し方 |
 | --- | --- | --- |
 | `HOME` が相対パスか、途中に `..` の段がある: c3c が検査した `~/.claude` と違う場所の `~/.claude` をつなぐことがあった。空か未設定: `/` の下を見るか、bash の `unbound variable` だけで止まっていた | 起動・`-b`・`--check`・`--clean` のどれも、何も書かず何も消さずに `ERROR: HOME` で止まる（終了コード 1。`--help` と引数の誤りは今までどおり） | `c3c --check` が `ERROR: HOME` で止まる。`HOME` を、途中に `..` の段が無い絶対パスに直す（`HOME` を書き換えて c3c を呼ぶ wrapper・cron・systemd の設定を見る） |
-| `HOME` の名前に `&` があるときの、`CODEX_DIR`・`CLAUDE_CONFIG_DIR`・`AGENTS_DIR`・`HOME_MOUNT`・`HOME_MOUNT_RO`・シェル環境の `CODEX_HOME` の `~/`（bash 5.2 以降）: 別の場所と読み、つなぐ場所が違うか、重なりの検査が外れていた | 正しい場所と読む。今まで外れていた重なりの検査も効く | 正しい場所に何も無いか、止める重なりがあれば、`c3c --check <dir>` が `ERROR:`。別の場所に物が在ったときは分からないので、`&` を `~/` に替えた場所（`HOME` が `/home/a&b` なら `/home/a~/b`）に使っていたものが無いかを見る |
+| `HOME` の名前に `&` か、2 つ以上続く `\` があるときの、`CODEX_DIR`・`CLAUDE_CONFIG_DIR`・`AGENTS_DIR`・`HOME_MOUNT`・`HOME_MOUNT_RO`・シェル環境の `CODEX_HOME` の `~/`（bash 5.2 以降）: 別の場所と読み、つなぐ場所が違うか、重なりの検査が外れていた | 正しい場所と読む。今まで外れていた重なりの検査も効く | つなぐ設定の正しい場所に何も無いか、止める重なりがあれば、`c3c --check <dir>` が `ERROR:`（`CODEX_HOME` は重なりを比べるだけなので、その場所が無いことでは止まらない）。別の場所に物が在ったときは分からないので、`&` を `~/` に替えた場所（`HOME` が `/home/a&b` なら `/home/a~/b`）に使っていたものが無いかを見る。名前に `\` もあるときは、`\&` は `&` に、`\\` は `\` に替わった場所を見る（`/home/a\\b` なら `/home/a\b`） |
 
 ### v23 からの移行（つなぐ場所の設定）
 

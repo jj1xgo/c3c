@@ -124,6 +124,15 @@ PATH 上の入口を checkout の `c3c` に向け、alias・wrapper・Makefile�
 切替後は `c3c --check` と起動を確認する。問題があれば、旧入口を残した v11 系（v11.1.0 以降）の checkout に戻す。v11 系に戻したときは、v21 までの書き方（`c3c claude <dir>` など）で起動する。設定・認証・承認記録の削除や再作成は不要（コマンド削除だけを戻す場合の話。v16 の移行を済ませた後に v15.0 以前へ戻したときの挙動は、後述の移行節の「v15.1 系へ戻したとき」を参照）。旧設定 `.claude-container.d/` や内部の保存先（env キー、state directory、イメージ label）はこのコマンド削除とは別の話で、旧名の識別子の改名は後述「[旧名 claude-container からの移行（v16）](#旧名-claude-container-からの移行v16)」で扱う。
 
 
+### v24 からの移行（HOME と `~/`）
+
+c3c を起動するシェルの `HOME` の形を初めに確かめ、`~/` で始まる値の読み方を 1 つにそろえた（[#371](https://github.com/jj1xgo/c3c/issues/371)・[#370](https://github.com/jj1xgo/c3c/issues/370)）。`HOME` がふつうの絶対パスで、名前に `&` が無ければ、何も変わらない。
+
+| v24 まで | この変更の後 | 見つけ方と直し方 |
+| --- | --- | --- |
+| `HOME` が相対パスか、途中に `..` の段がある: c3c が検査した `~/.claude` と違う場所の `~/.claude` をつなぐことがあった。空か未設定: `/` の下を見るか、bash の `unbound variable` だけで止まっていた | 起動・`-b`・`--check`・`--clean` のどれも、何も書かず何も消さずに `ERROR: HOME` で止まる（終了コード 1。`--help` と引数の誤りは今までどおり） | `c3c --check` が `ERROR: HOME` で止まる。`HOME` を、途中に `..` の段が無い絶対パスに直す（`HOME` を書き換えて c3c を呼ぶ wrapper・cron・systemd の設定を見る） |
+| `HOME` の名前に `&` があるときの、`CODEX_DIR`・`CLAUDE_CONFIG_DIR`・`AGENTS_DIR`・`HOME_MOUNT`・`HOME_MOUNT_RO`・シェル環境の `CODEX_HOME` の `~/`（bash 5.2 以降）: 別の場所と読み、つなぐ場所が違うか、重なりの検査が外れていた | 正しい場所と読む。今まで外れていた重なりの検査も効く | 正しい場所に何も無いか、止める重なりがあれば、`c3c --check <dir>` が `ERROR:`。別の場所に物が在ったときは分からないので、`&` を `~/` に替えた場所（`HOME` が `/home/a&b` なら `/home/a~/b`）に使っていたものが無いかを見る |
+
 ### v23 からの移行（つなぐ場所の設定）
 
 つなぐ場所を書く 4 つの設定（`EXTRA_MOUNT`・`SHARED_MOUNT`・`SECRETS_DIR`・`GITCONFIG_FILE`）の決まりを 1 つにそろえた（[#358](https://github.com/jj1xgo/c3c/issues/358)・[#367](https://github.com/jj1xgo/c3c/issues/367)・[#368](https://github.com/jj1xgo/c3c/issues/368)）。v23 までは、c3c が検査する場所と、podman-compose がつなぐ場所の読み方が違い、別の場所や空のディレクトリが黙ってつながることがあった。この変更の後は、c3c が検査した実体をそのままつなぐ。
@@ -203,7 +212,7 @@ v22 で、CLI の選択（`claude` / `codex` のサブコマンド、`--agent`�
 - **検査項目**: 設定ディレクトリの選択（`.c3c/` の有無・型と、旧名 `.claude-container.d/` の残存。前述「利用側プロジェクトの設定」節）・旧名の env キー（`CLAUDE_CONTAINER_*`）・旧 state の残存・legacy トークン変数（`GH_TOKEN_FILE` 等）・`EXTRA_MOUNT`/`SHARED_MOUNT`/`SHARED_MOUNT_HOME_ALIAS`/`AGENTS_DIR`/`HOME_MOUNT`/`HOME_MOUNT_RO`/`GITCONFIG_FILE`/`SECRETS_DIR`/`CODEX_DIR` の存在とレイアウト（`noexport/` 残存等）・パーミッション・基点の `.claude.json` の有無と型（前述「前提」）・`packages.txt`/`requirements.txt`/`allowed-domains.txt` の有無・イメージの既ビルド有無と配置 label（`io.c3c.image-layout`。今の c3c とコンテナ内の配置が違うイメージ〈v15 以前のものと、記録の置き場を分ける [#241](https://github.com/jj1xgo/c3c/issues/241) より前のもの〉は `ERROR` 行で `-b` を案内し、結果を `FAIL` にする。`podman` 利用可能な場合のみ）・MCP 監査ゲートの承認状態・`packages.txt`/`requirements.txt` の内容診断。**起動時ガードと内容診断は別モードで動く**: 上記の有無チェック等は通常起動時の fail-closed ガードと同一の関数を共有し診断結果と実際の起動挙動が乖離しないが、内容診断（`packages.txt`/`requirements.txt` の allowlist 検証）は `--check` 専用の助言診断で、通常起動時の強制点（`Dockerfile.claude` の `RUN`）とは別に呼ばれる。ただし両者は同じ `validate-build-input.sh` を呼ぶため、判定ロジック自体が乖離することはない。
 - **非対話・対象リポジトリは不変**: `--check` は TTY 確認を一切行わない（MCP stdio 型サーバーが未承認の場合は「初回起動時に確認プロンプトが出ます」と報告するのみ）。台帳に記録があるが実体が見つからないプロジェクトも FAIL として報告するだけで、台帳を黙って書き換えない。**保証の範囲は「対象リポジトリと `.build-context/` を変更しない」こと**（内容診断は `mktemp` 経由で `/tmp` 配下に作業ファイルを必ず作るため、無限定の「書き込みゼロ」ではない）。
 - **Claude project 設定ゲート**（#163、Claude 経路だけ）: `.claude` も `.mcp.json` も無ければ `[OK]` 対象なし。あれば、イメージの `io.c3c.claude-project-audit-protocol` を照合し（未対応は `[FAIL]` と `-b` の案内、未ビルドは `[INFO]`、podman が無ければ `[SKIP]`）、ホストの python3 で `claude-project-audit.py` を参考実行する。承認済みは `[OK]`、未承認・変更ありは `[INFO]`（起動時に確認が出る）、起動時に止まる設定（plugin の有効化・判定できない状態等）とホストに python3 が無い場合は `[FAIL]`。判定はホスト上での参考で、コンテナ内の見え方（symlink 等）と違う場合は起動時の判定が優先される。検査用コンテナは起動せず、確認も記録の書き込みも行わない。後述「リポジトリの Claude 設定の確認」節も参照。
-- **終了コード**: 診断対象のいずれかが FAIL の場合は非0、それ以外は0で終了する。`-b` は `--check` と併用しても無視される。診断の前に `PWD` の属性で止まったとき（[`#316`](https://github.com/jj1xgo/c3c/issues/316)）は、診断を出さずに `ERROR:` と終了コード 1 で終わる。
+- **終了コード**: 診断対象のいずれかが FAIL の場合は非0、それ以外は0で終了する。`-b` は `--check` と併用しても無視される。診断の前に `PWD` の属性（[`#316`](https://github.com/jj1xgo/c3c/issues/316)）か `HOME` の形（[`#371`](https://github.com/jj1xgo/c3c/issues/371)）で止まったときは、診断を出さずに `ERROR:` と終了コード 1 で終わる。
 
 ## 環境変数
 
@@ -630,6 +639,7 @@ CLI が表示する公式 HTTPS URL をホストのブラウザで開き、一�
 - **終了コード**: 引数の誤りは 2、ガードによる中止は 1、それ以外は本起動の終了コード。
 - **c3c の置き場**: symlink を辿った実ファイルの親の実体。その名前に制御文字（末尾の改行を含む）があれば、引数の検査の後、どのモードでも明示のエラーで止まる（終了コード 1。[#315](https://github.com/jj1xgo/c3c/issues/315)。`--help` と引数の誤りは、この検査より前に終わる）。c3c の checkout は制御文字の無い名前のディレクトリに置く。
 - **PWD の属性**: 起動の前（`BASH_ENV` など）に変数 `PWD` に export・trace 以外の属性があれば、引数の検査の後、どのモードでも最初の `cd` より前に止まる（終了コード 1。[#316](https://github.com/jj1xgo/c3c/issues/316)）。
+- **HOME の形**: 変数 `HOME` が、途中に `..` の段が無い絶対パスでなければ（相対パス・空・未設定を含む）、引数の検査の後、どのモードでも、何も書かず何も消さずに止まる（終了コード 1。[#371](https://github.com/jj1xgo/c3c/issues/371)）。相対パスや `..` は、c3c と podman-compose で読み方が違い、検査した `~/.claude` と違う場所がつながるため。symlink、末尾の `/`、`//` 始まり、`a..b` のような名前は使える。
 
 実 Podman・実認証での対話受入は 2026-09-21 に Claude Code v2.1.278 で実施し、Claude の `/exit`・Ctrl-D ×2（短い間隔で 2 回）で compose と launcher の終了コードが対で 0 になることを確認した（同じ受入で確かめた Codex の起動と CLI の選択の記憶は v22 で外した）。日常利用・認証 refresh・`/resume` はこの確認に含まない。
 

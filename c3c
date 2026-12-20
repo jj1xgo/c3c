@@ -375,6 +375,20 @@ if [[ $pwd_attrs == *[!xt]* ]]; then
   exit 1
 fi
 
+# HOME が途中に .. の段の無い絶対パスでなければ、HOME を使う最初の処理（resolve_state_dir()）より前に止める（#371）。
+# podman-compose は compose.yml の ~ を、相対パスなら compose.yml の置き場を基準に、.. を文字の上で畳んで読む。c3c の
+# 検査は今の作業ディレクトリが基準で、symlink をたどってから .. を上がるので、検査した ~/.claude と違う場所がつながる。
+# 未設定と空も止める。symlink と // 始まりは、どちらの読み方でも同じ場所なので止めない。guard_fail にしないのは、PWD の
+# 検査と同じく、--check の集計より前の、モード共通の前段処理のため。--help と引数の誤りは、この前に終わる。
+if [[ "${HOME-}" != /* || "$HOME/" == */../* ]]; then
+  {
+    if [[ -v HOME ]]; then printf 'ERROR: HOME（%q）' "$HOME"; else printf 'ERROR: HOME（未設定）'; fi
+    echo "は、途中に .. の段が無い絶対パスである必要があります。相対パスや .. の段があると、c3c が検査する ~/.claude と、コンテナにつなぐ ~/.claude が別の場所になることがあります。"
+    echo "HOME を直してから起動してください。"
+  } >&2
+  exit 1
+fi
+
 # 自身の実体の親ディレクトリ（アセットの基点）。symlink インストール（絶対・相対・多段、PATH 経由、
 # `bash ./c3c`）のどれでも実ファイルまで辿ってから親を取る（かつては 1 段の readlink を cwd 基準で
 # cd していたため、相対リンクを別の cwd から呼ぶと別ディレクトリを基点にしていた）。
@@ -1009,6 +1023,16 @@ guard_removed_codex_host_plugins() {
   return 0
 }
 
+# 変数 $1（名前で渡す）の値が ~/ で始まれば、その場で $HOME/ と残りに書き換える。ほかの値は変えない。いつも rc 0。
+# ~/ の展開はここだけで行う。${v/#\~\//$HOME/} の形は使わない（bash 5.2 以降は、置き換える側の HOME の中の & を
+# ~/ と読む。#370）。呼ぶ側の変数と名前がぶつからず、値の末尾の改行も落ちないよう、変数もコマンド置換も使わない。
+expand_home_prefix() {
+  # shellcheck disable=SC2088  # 展開前の綴りとの比較が意図
+  if [[ "${!1}" == "~/"* ]]; then
+    printf -v "$1" '%s' "$HOME/${!1:2}"
+  fi
+}
+
 # つなぐ場所の 4 つの設定（GITCONFIG_FILE・SECRETS_DIR・EXTRA_MOUNT・SHARED_MOUNT）の共通の決まり（#358・#367・#368）。
 # podman-compose は、渡された値を compose.yml の置き場を基準に、.. を文字の上で畳んでつなぎ、無ければ空の
 # ディレクトリを作る。c3c の検査（対象プロジェクトが基準で、symlink をたどる）と読み方が違うと、検査した場所と
@@ -1020,9 +1044,7 @@ guard_removed_codex_host_plugins() {
 resolve_mount_source() {
   local key="$1" kind="$2" value old
   value="${!key}"
-  # ${value/#\~\//$HOME/} の形は使わない（bash 5.2 以降は、置き換える側の HOME の中の & を ~/ と読む）。
-  # shellcheck disable=SC2088  # 展開前の綴りとの比較が意図
-  [[ "$value" == "~/"* ]] && value="$HOME/${value:2}"
+  expand_home_prefix value
   if [[ "$value" != /* ]]; then
     guard_fail "ERROR: $key=${!key} は絶対パスか ~/ 始まりで指定してください（相対パス、~ だけ、~user は使えません）。起動を中止します。" || return 1
   fi
@@ -1201,7 +1223,7 @@ guard_codex_dir() {
   # 実体へ上書きする前の綴り（~ 展開済み）を guard_home_mounts() が比べる（symlink の差し替えの経路。#259）。
   unset CODEX_DIR_SPELLED
   if [[ -n "${CODEX_DIR:-}" ]]; then
-    CODEX_DIR="${CODEX_DIR/#\~\//$HOME/}"
+    expand_home_prefix CODEX_DIR
     CODEX_DIR="${CODEX_DIR%/}"
     CODEX_DIR_SPELLED="$CODEX_DIR"
     export CODEX_DIR
@@ -1224,7 +1246,7 @@ guard_codex_dir() {
     # 変わり、同じ実体かを比べられないので止める（c3c の作業ディレクトリを基準に比べると、別の場所から起動する
     # ホストの Codex の設定ディレクトリを見逃す）。
     local host_codex_home="${CODEX_HOME:-}"
-    host_codex_home="${host_codex_home/#\~\//$HOME/}"
+    expand_home_prefix host_codex_home
     if [[ -n "$host_codex_home" && "$host_codex_home" != /* ]]; then
       guard_fail "ERROR: CODEX_DIR を使うときは、シェル環境の CODEX_HOME=$CODEX_HOME を絶対パスか ~/ 始まりで指定してください（相対パスでは、ホストの Codex を起動する場所で指す先が変わり、CODEX_DIR と重なるかを比べられません）。起動を中止します。" || return 1
     fi
@@ -1880,7 +1902,7 @@ resolve_claude_config_base() {
   fi
   base="${CLAUDE_CONFIG_DIR}"
   [[ "$base" == "~" ]] && base="$HOME"
-  base="${base/#\~\//$HOME/}"
+  expand_home_prefix base
   CLAUDE_CONFIG_BASE_HOST="$base"
   # 相対パスは拒否する。compose は相対 bind source を compose.yml のディレクトリ基準で
   # 解決し、ランチャーの解釈と食い違って親マウントと 13 項目が別実体を指しうるため。
@@ -1997,7 +2019,7 @@ prepare_claude_config_ro() {
   cfg_real="${cfg_real%$'\n.'}"
   for other in "${WORKING_DIR:-}" "${EXTRA_MOUNT:-}" "${SHARED_MOUNT:-}"; do
     [[ -n "$other" ]] || continue
-    other="${other/#\~\//$HOME/}"
+    expand_home_prefix other
     [[ -d "$other" ]] || continue
     other_real="$(cd "$other" 2>/dev/null && pwd -P && printf .)" || continue
     other_real="${other_real%$'\n.'}"   # 末尾の改行を落とさない（#315）
@@ -2237,7 +2259,8 @@ guard_agents_dir() {
   unset AGENTS_DIR_SPELLED
   [[ -n "${AGENTS_DIR:-}" ]] || return 0
   local agents_path other other_real
-  agents_path="${AGENTS_DIR/#\~\//$HOME/}"
+  agents_path="$AGENTS_DIR"
+  expand_home_prefix agents_path
   AGENTS_DIR_SPELLED="$agents_path"
   # 解決は cd -P（物理）にし、-d（カーネル）と同じ実体にする。論理 cd は symlink の後の .. を
   # 綴りの上で畳むので、別のディレクトリを export しうる（#112）。末尾の改行を落とさないよう、
@@ -2256,7 +2279,7 @@ guard_agents_dir() {
   # 指定した source と別の rw source の包含を調べる。リンク先は正規化するが、
   # ディレクトリ内部の symlink・別マウントまでは探索しない。
   for other in "${WORKING_DIR:-}" "${EXTRA_MOUNT:-}" "${SHARED_MOUNT:-}" "${CODEX_DIR:-}" "${CLAUDE_CONFIG_DIR:-$HOME}/.claude"; do
-    other="${other/#\~\//$HOME/}"
+    expand_home_prefix other
     [[ -d "$other" ]] || continue
     other_real=$(cd "$other" 2>/dev/null && pwd -P && printf .) || continue
     other_real="${other_real%$'\n.'}"   # 末尾の改行を落とさない（#315）
@@ -2289,7 +2312,7 @@ home_mount_resolve() {
   if [[ "$value" == "~" || "$value" == "~/" ]]; then
     guard_fail "ERROR: $key=$value は HOME 自体です。$usage" || return 1
   fi
-  value="${value/#\~\//$HOME/}"
+  expand_home_prefix value
   if ! spelled=$(normalize_instruction_path "$value") ||
      ! host_home=$(normalize_instruction_path "$HOME") ||
      [[ "$spelled" != "$host_home"/* ]]; then
@@ -2342,7 +2365,7 @@ home_mount_forms() {
   local path="$1" spelled real resolved="" rest part link target hops=0
   [[ -n "$path" ]] || return 0
   [[ "$path" == "~" ]] && path="$HOME"
-  path="${path/#\~\//$HOME/}"
+  expand_home_prefix path
   [[ "$path" == /* ]] || return 2
   # 末尾の改行を落とさないよう番兵を付ける（#112）。realpath は 1 行を出して改行で終える。
   spelled=$(realpath -ms -- "$path" && printf .) || return 3

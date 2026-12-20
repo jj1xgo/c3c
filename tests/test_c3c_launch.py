@@ -1466,16 +1466,114 @@ class MountSourceRuleTests(LaunchCase):
             with self.subTest(key=key):
                 self.assert_stops(key, value, '解決できません')
 
+    # --- HOME の形と ~/ の展開（#370・#371） ---------------------------------
+
+    def make_home(self, path):
+        path = Path(path)
+        (path / '.claude').mkdir(parents=True)
+        (path / '.claude.json').write_text('{}')
+        return path
+
     def test_home_with_ampersand(self):
-        # bash 5.2 以降の ${v/#\~\//$HOME/} は、HOME の中の & を ~/ に置き換える。
-        home = self.root / 'h&me'
-        (home / '.claude').mkdir(parents=True)
-        (home / '.claude.json').write_text('{}')
-        for key in MOUNT_RULE_KEYS:
+        # bash 5.2 以降の ${v/#\~\//$HOME/} は、HOME の中の & を ~/ に置き換える（#370）。
+        home = self.make_home(self.root / 'h&me')
+        for name, key in MOUNT_SETTINGS.items():
             with self.subTest(key=key):
                 target = self.make(home / f'x-{key}', key)
                 self.write_env(**{key: f'~/x-{key}'})
-                self.assertEqual(self.mounted(key, env_extra={'HOME': str(home)}), str(target))
+                result = self.run_c3c(str(self.proj), env_extra={'HOME': str(home)})
+                self.assertEqual(self.assert_single_run(result)['env'][name], str(target))
+                result = self.run_c3c('--check', str(self.proj), env_extra={'HOME': str(home)})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_codex_home_with_ampersand_is_compared(self):
+        home = self.make_home(self.root / 'h&me')
+        (home / 'cx').mkdir(mode=0o700)
+        (home / 'data' / 'cx').mkdir(parents=True, mode=0o700)
+        cases = (('CODEX_DIR', {'CODEX_DIR': home / 'cx'}, '~/cx', '（シェル環境の CODEX_HOME=~/cx）を指しています'),
+                 ('HOME_MOUNT', {'HOME_MOUNT': home / 'data'}, '~/data/cx', '秘密か認証の置き場（シェル環境の CODEX_HOME'))
+        for key, settings, codex_home, expect in cases:
+            with self.subTest(key=key):
+                self.write_env(**settings)
+                env = {'HOME': str(home), 'CODEX_HOME': codex_home}
+                result = self.run_c3c(str(self.proj), env_extra=env)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assert_no_containers()
+                self.assert_error_line(result.stderr, key, expect)
+                result = self.run_c3c('--check', str(self.proj), env_extra=env)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assert_error_line(result.stdout, key, expect)
+
+    def test_no_home_replacement_is_left(self):
+        # ~/ の展開は expand_home_prefix() だけで行う。前の書き方が残ると、HOME の中の & を ~/ と読む。
+        left = [line for line in (REPO / 'c3c').read_text().splitlines()
+                if not line.lstrip().startswith('#') and re.search(r'\$\{[^}]*/#\\?~', line)]
+        self.assertEqual(left, [])
+
+    def home_stop_modes(self):
+        proj = str(self.proj)
+        return ([proj], ['-b', proj], ['--check', proj], ['--check'], ['--clean', proj], ['--clean'])
+
+    def snapshot_root(self):
+        """仮の場所の全部（偽の podman の記録を除く）。HOME の指す先がまだ無ければ、無いままかも分かる。"""
+        fixture = (str(self.root / 'calls'), str(self.state_path))
+        return [entry for entry in self.snapshot(self.root) if entry[0] not in fixture]
+
+    def assert_home_stops(self, args, **kwargs):
+        before = self.snapshot_root()
+        result = self.run_c3c(*args, **kwargs)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue(result.stderr.startswith('ERROR: HOME'), result.stderr)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.snapshot_root(), before)
+
+    def make_cleanable(self):
+        """--clean が消すもの（ビルドの文脈）を置く。止まったときに残っていることを見るため。"""
+        context = self.runner / '.build-context' / self.project_name()
+        context.mkdir(parents=True)
+        (context / 'stale.txt').write_text('stale\n')
+
+    def test_bad_home_stops_every_mode(self):
+        self.make_cleanable()
+        (self.root / 'phys' / 'in').mkdir(parents=True)
+        (self.root / 'link').symlink_to(self.root / 'phys' / 'in')
+        self.make_home(self.root / 'phys' / 'h')  # symlink をたどった先
+        (self.make_home(self.root / 'h') / 'a').mkdir()  # 文字で畳んだ先
+        # bash が HOME を passwd から埋めるなら、次の形は本物の HOME を触るので走らせない。
+        unset = ('env', '-u', 'HOME', 'bash')
+        subprocess.run([*unset, '-c', '[[ ! -v HOME ]]'], check=True)
+        cases = [('unset', {'command_prefix': unset})]
+        cases += [(home, {'env_extra': {'HOME': home}})
+                  for home in ('relh', './relh', f'{self.root}/link/../h', f'{self.root}/h/a/..')]
+        for label, kwargs in cases:
+            for args in self.home_stop_modes():
+                with self.subTest(home=label.replace(str(self.root), ''), args=[a.replace(str(self.root), '') for a in args]):
+                    self.assert_home_stops(args, **kwargs)
+
+    def test_empty_home_stops_every_mode(self):
+        # subTest を使わない。直す前の版は初めの relh で落ちて終わり、空の HOME（/ の下を見に行く）までは進まない。
+        self.make_cleanable()
+        for home in ('relh', ''):
+            for args in self.home_stop_modes():
+                self.assert_home_stops(args, env_extra={'HOME': home})
+
+    def test_bad_home_leaves_help_and_usage_errors(self):
+        for args, rc in ((['--help'], 0), (['--no-such-option'], 2)):
+            with self.subTest(args=args):
+                result = self.run_c3c(*args, env_extra={'HOME': ''})
+                self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+                self.assertNotIn('ERROR: HOME', result.stderr)
+
+    def test_usual_homes_start(self):
+        # 止めるのは .. だけの段。symlink、末尾の /、// 始まり、名前の一部の .. は今までどおり使える。
+        real = self.make_home(self.root / 'real-home')
+        (self.root / 'home-link').symlink_to(real)
+        homes = (str(self.root / 'home-link'), f'{real}/', f'/{real}',
+                 str(self.make_home(self.root / 'a..b')), str(self.make_home(self.root / '..x')))
+        self.write_env()
+        for home in homes:
+            with self.subTest(home=home.replace(str(self.root), '')):
+                self.assert_single_run(self.run_c3c(str(self.proj), env_extra={'HOME': home}))
 
     def test_empty_and_unset_are_unchanged(self):
         for key in MOUNT_RULE_KEYS:

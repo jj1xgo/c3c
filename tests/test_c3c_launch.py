@@ -1504,6 +1504,17 @@ class MountSourceRuleTests(LaunchCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assert_error_line(result.stdout, key, expect)
 
+    def test_agents_dir_overlap_with_ampersand_warns(self):
+        # CLAUDE_CONFIG_DIR は、AGENTS_DIR の検査の時点ではまだ ~/ の綴り。
+        home = self.make_home(self.root / 'h&me')
+        (home / 'cfg' / '.claude' / 'skills').mkdir(parents=True)
+        (home / 'cfg' / '.claude.json').write_text('{}')
+        self.write_env(CLAUDE_CONFIG_DIR='~/cfg', AGENTS_DIR='~/cfg/.claude/skills')
+        result = self.run_c3c(str(self.proj), env_extra={'HOME': str(home)})
+        self.assert_single_run(result)
+        (line,) = self.key_lines(result.stderr, 'WARNING:', 'AGENTS_DIR')
+        self.assertIn(f'{home}/cfg/.claude の範囲が重なる', line)
+
     def test_no_home_replacement_is_left(self):
         # ~/ の展開は expand_home_prefix() だけで行う。前の書き方が残ると、HOME の中の & を ~/ と読む。
         left = [line for line in (REPO / 'c3c').read_text().splitlines()
@@ -1541,7 +1552,7 @@ class MountSourceRuleTests(LaunchCase):
         (self.make_home(self.root / 'h') / 'a').mkdir()  # 文字で畳んだ先
         # bash が HOME を passwd から埋めるなら、次の形は本物の HOME を触るので走らせない。
         unset = ('env', '-u', 'HOME', 'bash')
-        subprocess.run([*unset, '-c', '[[ ! -v HOME ]]'], check=True)
+        subprocess.run([*unset, '-c', '[[ ! -v HOME ]]'], env=self.env, cwd=self.root, check=True)
         cases = [('unset', {'command_prefix': unset})]
         cases += [(home, {'env_extra': {'HOME': home}})
                   for home in ('relh', './relh', f'{self.root}/link/../h', f'{self.root}/h/a/..')]
@@ -1551,11 +1562,23 @@ class MountSourceRuleTests(LaunchCase):
                     self.assert_home_stops(args, **kwargs)
 
     def test_empty_home_stops_every_mode(self):
-        # subTest を使わない。直す前の版は初めの relh で落ちて終わり、空の HOME（/ の下を見に行く）までは進まない。
+        # 検査が空の HOME を通すと、c3c は / の下を書き、消しに行く。検査のすぐ後の dirname を失敗させ、その前に終わらせる。
         self.make_cleanable()
-        for home in ('relh', ''):
-            for args in self.home_stop_modes():
-                self.assert_home_stops(args, env_extra={'HOME': home})
+        shim = self.bin / 'dirname'
+        shim.write_text('#!/bin/sh\nexit 1\n')
+        shim.chmod(0o755)
+        # 対照: 検査を通る HOME でも、何も書かず何も消さずに終わる（守りが効いている）。効かなければ、ここで落ちて先へ進まない。
+        home = self.make_home(self.root / 'h')
+        for args in self.home_stop_modes():
+            before = self.snapshot_root()
+            result = self.run_c3c(*args, env_extra={'HOME': str(home)})
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertTrue(result.stderr.startswith('ERROR: 起動スクリプトの実体を解決できません'), result.stderr)
+            self.assertEqual(self.calls, [])
+            self.assertEqual(self.snapshot_root(), before)
+        for args in self.home_stop_modes():
+            with self.subTest(args=[a.replace(str(self.root), '') for a in args]):
+                self.assert_home_stops(args, env_extra={'HOME': ''})
 
     def test_bad_home_leaves_help_and_usage_errors(self):
         for args, rc in ((['--help'], 0), (['--no-such-option'], 2)):
@@ -1846,6 +1869,15 @@ class MountSourceRuleTests(LaunchCase):
         self.assert_single_run(self.run_c3c(str(self.proj)))
         secrets = self.root / 'sec'
         secrets.mkdir(mode=0o700)
+        (secrets / 'export').mkdir(mode=0o700)
+        # 末尾の改行は、$(basename …) で受けると ? になる前に落ちる。
+        for place, label in ((secrets, 'SECRETS_DIR'), (secrets / 'export', 'SECRETS_DIR/export')):
+            (place / 'tail\n').write_text('')
+            (place / 'tail\n').chmod(0o644)
+            self.write_env(SECRETS_DIR=secrets)
+            self.assertIn(f'WARNING: {label} 内の tail? のパーミッションが 644 です。chmod 600 を推奨します。',
+                          self.outputs(str(self.proj))[2].splitlines())
+            (place / 'tail\n').unlink()
         broken, shown = secrets / 'a\nb', secrets / 'a?b'
         broken.write_text('')
         broken.chmod(0o644)
@@ -1878,6 +1910,16 @@ class MountSourceRuleTests(LaunchCase):
             lines.append(self.key_lines(stderr, 'ERROR:', 'EXTRA_MOUNT'))
         self.assertEqual(len(lines[0]), 1)
         self.assertEqual(lines[0], lines[1])
+        # ASCII の外の制御文字（U+0085 は改行、U+009B は端末の制御の始まり）と行の区切りも、ロケールによらず ? にする。
+        self.write_env()
+        for mark in '\x7f\x85\x9b\u2028\u2029':
+            for locale in ('C', 'C.UTF-8'):
+                with self.subTest(mark=f'U+{ord(mark):04X}', locale=locale):
+                    outputs = [self.outputs(str(self.proj), env_extra={'LC_ALL': locale, 'EXTRA_MOUNT': f'relは{m}名'})
+                               for m in (mark, '?')]
+                    self.assertEqual(*outputs)
+                    self.assertEqual(outputs[0][0], 1)
+                    self.assertIn('relは?名', outputs[0][2])
 
     def test_home_mount_ro_message_does_not_claim_a_swap(self):
         # 読み取り専用のマウントは、コンテナから差し替えられない（#363）。止める理由の文を分ける。

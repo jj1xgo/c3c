@@ -158,11 +158,18 @@ CHECK_HAS_WARN=0
 COMPOSE_OVERRIDE_ARGS=()
 
 # guard_fail と guard_warn は、引数 1 つを 1 行で出す。設定の値の中の改行などで行が割れて別の行に見えないよう、引数の中の
-# 制御文字を ? に替える（#376）。複数の行は、1 行ずつ別の引数で渡す。
+# 制御文字と行の区切りを ? に替える（#376）。複数の行は、1 行ずつ別の引数で渡す。
+# [[:cntrl:]] に当たる文字はロケールで変わる（C では U+0085 などが残り、ISO-8859-1 では日本語の途中のバイトが当たる）ので、
+# C に固定して ASCII の制御文字を替え、U+0080〜U+009F と U+2028・U+2029 は、sed で UTF-8 のバイトの並びを見て替える。
+# subshell なので、外のロケールは変わらない。
+print_guard_lines() (
+  export LC_ALL=C
+  printf '%s\n' "${@//[[:cntrl:]]/?}" | sed -E 's/\xc2([\x80-\x9f])|\xe2\x80([\xa8\xa9])/?/g'
+)
 # fail-closed 終端の共通化。通常起動: 従来と同一（stderr へ全行出力し exit 1）。
 # --check: 出力して記録し return 1（呼び出し元はそこで打ち切り、ドライバは次のガードへ進む）。
 guard_fail() {
-  printf '%s\n' "${@//[[:cntrl:]]/?}" >&2
+  print_guard_lines "$@" >&2
   if [[ $CHECK_MODE -eq 1 ]]; then
     CHECK_HAS_ERROR=1
     return 1
@@ -172,7 +179,7 @@ guard_fail() {
 
 # WARNING の共通化。通常起動: 従来どおり stderr 出力のみ。--check: 集計に反映。
 guard_warn() {
-  printf '%s\n' "${@//[[:cntrl:]]/?}" >&2
+  print_guard_lines "$@" >&2
   [[ $CHECK_MODE -eq 1 ]] && CHECK_HAS_WARN=1
   return 0
 }
@@ -1184,12 +1191,12 @@ guard_secrets_dir() {
       [[ -f "$secret_file" ]] || continue
       secret_file_perm=$(stat -c '%a' "$secret_file" 2>/dev/null || stat -f '%Lp' "$secret_file" 2>/dev/null || echo "")
       if [[ -n "$secret_file_perm" && "$secret_file_perm" != "600" ]]; then
-        guard_warn "WARNING: SECRETS_DIR 内の $(basename "$secret_file") のパーミッションが $secret_file_perm です。chmod 600 を推奨します。"
+        guard_warn "WARNING: SECRETS_DIR 内の ${secret_file##*/} のパーミッションが $secret_file_perm です。chmod 600 を推奨します。"
       fi
       # 直下は export されない（新レイアウト）。MCP 向けのファイル名が直下に
       # 置かれている場合は、環境変数を必要とする消費者の有無を確認するよう案内する
       # （ブロックはしない — 直下＝非exportは有効な選択でもあるため）。
-      if [[ "$(basename "$secret_file")" == "GITHUB_MCP_PAT" ]]; then
+      if [[ "${secret_file##*/}" == "GITHUB_MCP_PAT" ]]; then
         guard_warn "WARNING: SECRETS_DIR/GITHUB_MCP_PAT は直下に置かれているため export されません（v4〜）。MCP・hook 等が環境変数を必要とする場合は export/GITHUB_MCP_PAT へ移動してください。gh CLI でファイルを明示読みする場合は直下のまま利用できます（gh 専用なら GITHUB_ISSUES_PAT 等へ改名すると本警告は出ません）。"
       fi
     done
@@ -1206,7 +1213,7 @@ guard_secrets_dir() {
         [[ -f "$secret_file" ]] || continue
         secret_file_perm=$(stat -c '%a' "$secret_file" 2>/dev/null || stat -f '%Lp' "$secret_file" 2>/dev/null || echo "")
         if [[ -n "$secret_file_perm" && "$secret_file_perm" != "600" ]]; then
-          guard_warn "WARNING: SECRETS_DIR/export 内の $(basename "$secret_file") のパーミッションが $secret_file_perm です。chmod 600 を推奨します。"
+          guard_warn "WARNING: SECRETS_DIR/export 内の ${secret_file##*/} のパーミッションが $secret_file_perm です。chmod 600 を推奨します。"
         fi
       done
     fi

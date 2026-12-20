@@ -45,7 +45,7 @@ export -n \
   CLAUDE_PROJECT_APPROVAL_RECORD CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL CLAUDE_PROJECT_AUDIT_PROTOCOL_VERSION \
   CLAUDE_PROJECT_COUNT CLAUDE_PROJECT_DISPLAY CLAUDE_PROJECT_GATE CLAUDE_PROJECT_HASH \
   CLAUDE_PROJECT_PREFLIGHT_TMP CLEAN CLEAN_MISSING CODEX_DIR_SPELLED COMPOSE_OVERRIDE_ARGS ENV_FILE \
-  ENV_FILE_ALLOWED_KEYS IMAGE_LAYOUT_LABEL IMAGE_LAYOUT_VERSION IMAGE_MAX_AGE_DAYS IMAGE_NAME IMAGE_PRESENT \
+  ENV_FILE_ALLOWED_KEYS EXTRA_MOUNT_KIND IMAGE_LAYOUT_LABEL IMAGE_LAYOUT_VERSION IMAGE_MAX_AGE_DAYS IMAGE_NAME IMAGE_PRESENT \
   LAUNCH_IDENTITY_CREATING LAUNCH_IDENTITY_DIR MAIN_RUN_CONTAINER_NAME MCP_APPROVAL_RECORD MCP_APPROVAL_STORE \
   MCP_CURRENT_HASH MCP_STATE MCP_STDIO_JSON POSITIONAL_ARGS PROJECT_CONFIG_SNAPSHOT_AT_LOAD PROJECT_CONF_DIR \
   PROJECT_CONF_LEGACY_NAME PROJECT_CONF_NEW_NAME PROJECT_NAME REMOVED_CODEX_HOST_PLUGINS_MESSAGE RUN_DIR \
@@ -1051,17 +1051,20 @@ resolve_mount_source() {
   if old=$(realpath -mL -- "$value" 2>/dev/null && printf .); then
     old="${old%$'\n.'}"
     if [[ "$old" != "$_ms_real" ]]; then
+      # 前の先の名前は検査していないので、改行などがあっても 1 行に収める。
+      if [[ "$old" =~ [[:cntrl:]] ]]; then printf -v old '%q' "$old"; fi
       guard_warn "WARNING: $key=$value の symlink の後の .. は、symlink をたどってから上がる実体（$_ms_real）につなぎます。前の版は $old につないでいました（無ければ空のディレクトリを作っていました）。意図した先かを確かめ、.. を使わない値に書き直してください。"
     fi
   fi
   return 0
 }
 
-# $2 が種類 $1（file・dir・any）のものとして在るか。
+# $2 が種類 $1 のものとして在るか。any は種類を問わず、other は通常ファイルでもディレクトリでもないもの（/dev/null など）。
 mount_source_has_kind() {
   case "$1" in
     file) [[ -f "$2" ]] ;;
     dir) [[ -d "$2" ]] ;;
+    other) [[ -e "$2" && ! -f "$2" && ! -d "$2" ]] ;;
     *) [[ -e "$2" ]] ;;
   esac
 }
@@ -1069,18 +1072,18 @@ mount_source_has_kind() {
 # コンテナを起動する直前に、4 つの設定の compose に渡す実体が、まだ検査したときと同じ場所に在るかを確かめ直す。
 # 検査との間には、ビルドの準備（前の版のファイルを消す）、イメージのビルド、承認の確認の画面がはさまる。消えた場所を
 # そのまま渡すと、podman-compose が空のディレクトリを作ってつなぐ。compose の run の直前で呼び、間に時間のかかる処理を
-# 足さない。inode は比べない（git config --global などが同じ場所にファイルを作り直しても、止めない）。GITCONFIG_FILE が
+# 足さない。種類も、検査したときと同じかを見る（EXTRA_MOUNT は guard_extra_mount() が残した種類）。inode は比べない（git config --global などが同じ場所にファイルを作り直しても、止めない）。GITCONFIG_FILE が
 # 未設定のときの同梱の空ファイルは見ない（c3c を // 始まりのパスで起動すると RUN_DIR に // が残り、realpath と文字が違う）。
 recheck_mount_sources() {
   local item key kind source real
   for item in "GITCONFIG_FILE|C3C_GITCONFIG_SOURCE|file" "SECRETS_DIR|SECRETS_DIR|dir" \
-              "SHARED_MOUNT|SHARED_MOUNT|dir" "EXTRA_MOUNT|EXTRA_MOUNT|any"; do
+              "SHARED_MOUNT|SHARED_MOUNT|dir" "EXTRA_MOUNT|EXTRA_MOUNT|${EXTRA_MOUNT_KIND:-}"; do
     key="${item%%|*}"; kind="${item##*|}"
     [[ -n "${!key:-}" ]] || continue
     source="${item#*|}"; source="${source%|*}"; source="${!source}"
     real=$(realpath -e -- "$source" 2>/dev/null && printf .) || real=""
     if [[ "${real%$'\n.'}" != "$source" ]] || ! mount_source_has_kind "$kind" "$source"; then
-      guard_fail "ERROR: $key のつなぐ場所（$source）が、検査の後に消えたか、別の場所に変わりました。指定した場所を確かめて、もう一度起動してください。起動を中止します。"
+      guard_fail "ERROR: $key のつなぐ場所（$source）が、検査の後に消えたか、別の場所か別の種類のものに変わりました。指定した場所を確かめて、もう一度起動してください。起動を中止します。"
     fi
   done
 }
@@ -2127,13 +2130,18 @@ guard_plugins_alias() {
 }
 
 # 追加マウント（EXTRA_MOUNT、/data）の参照。任意設定のため未設定時は何もしない。値の決まりは
-# resolve_mount_source()。綴りを読む所は無いので、実体で上書きするだけ。値を読む guard_agents_dir()・
+# resolve_mount_source()。綴りを読む所は無いので、実体で上書きし、種類を EXTRA_MOUNT_KIND に残す
+# （recheck_mount_sources() が、起動の直前に同じ種類かを見る。シェル環境から受け継がず、export しない）。値を読む guard_agents_dir()・
 # guard_home_mounts()・prepare_claude_config_ro() より前に、起動と --check の両方で呼ぶ。
 guard_extra_mount() {
+  unset EXTRA_MOUNT_KIND
   if [[ -n "${EXTRA_MOUNT:-}" ]]; then
     local _ms_spelled _ms_real
     resolve_mount_source EXTRA_MOUNT any || return 1
     export EXTRA_MOUNT="$_ms_real"
+    for EXTRA_MOUNT_KIND in file dir other; do
+      if mount_source_has_kind "$EXTRA_MOUNT_KIND" "$EXTRA_MOUNT"; then break; fi
+    done
   fi
 }
 
@@ -2474,7 +2482,9 @@ guard_home_mounts() {
   # HOME_MOUNT（rw）だけが止まる、:ro で守っているものとホストで実行・参照されるもの。既存の rw マウントは
   # 警告に留めている（README「ホストの Claude Code 設定の読み取り専用保護」の限界 (1)）が、新しいキーは最初から塞ぐ。
   # 相対パスの値は比べられないので止める（起動では前の検査で止まり、ここに届くのは --check で失敗した後の値だけ）。
-  for item in "GITCONFIG_FILE|${GITCONFIG_FILE:-}" "AGENTS_DIR|${AGENTS_DIR:-}" "AGENTS_DIR|${AGENTS_DIR_SPELLED:-}" \
+  # GITCONFIG_FILE は、綴りと、compose に渡す実体（検査の後に元の symlink が張り替わると、綴りの先と違う）の両方。
+  for item in "GITCONFIG_FILE|${GITCONFIG_FILE:-}" "GITCONFIG_FILE|${GITCONFIG_FILE:+$C3C_GITCONFIG_SOURCE}" \
+              "AGENTS_DIR|${AGENTS_DIR:-}" "AGENTS_DIR|${AGENTS_DIR_SPELLED:-}" \
               "c3c の checkout|$RUN_DIR" "c3c の state directory|$CC_STATE_DIR" \
               "HOME_MOUNT_RO|$ro_source" "HOME_MOUNT_RO|$ro_spelled"; do
     home_mount_collect "${item%%|*}" "${item#*|}" || return 1

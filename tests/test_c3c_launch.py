@@ -107,6 +107,9 @@ def change_source(when):
     if not spec or spec['when'] != when:
         return
     if 'replacement' in spec:
+        # 種類が違うと os.replace は失敗するので、先に元をどける。
+        if os.path.isdir(spec['path']) or os.path.isdir(spec['replacement']):
+            os.rename(spec['path'], spec['path'] + '.moved')
         os.replace(spec['replacement'], spec['path'])
     else:
         os.rename(spec['path'], spec['path'] + '.moved')
@@ -1556,13 +1559,16 @@ class MountSourceRuleTests(LaunchCase):
         self.assertLessEqual(OTHER_COMPOSE_NAMES & allowed, NOT_A_PATH)
 
     def test_every_mount_setting_stops_on_relative_and_missing(self):
-        (self.proj / 'rel').mkdir(mode=0o700)
+        # 相対パスは、種類の違いでなく形を理由に止まったことまで見る（どの設定の文にも「絶対パス」が入る）。ファイルの設定を
+        # 足して make() の種類を合わせ忘れると、種類の違いの文で止まって落ちる。
         missing = self.home / 'missing'
         for key in sorted(set(MOUNT_SETTINGS.values())):
-            for value in ('rel', missing):
-                with self.subTest(key=key, value=str(value).replace(str(self.root), '')):
-                    self.assert_stops(key, value, '')
-                    self.assertFalse(os.path.lexists(missing))
+            self.make(self.proj / f'rel-{key}', key)
+            with self.subTest(key=key, value='rel'):
+                self.assert_stops(key, f'rel-{key}', '絶対パス')
+            with self.subTest(key=key, value='missing'):
+                self.assert_stops(key, missing, '')
+                self.assertFalse(os.path.lexists(missing))
 
     # --- 検査の後、コンテナの起動までに場所が変わる ---------------------------
 
@@ -1614,6 +1620,53 @@ class MountSourceRuleTests(LaunchCase):
                 result = self.run_c3c(str(self.proj))
                 self.assertEqual(len(self.preflight_calls()), 1, result.stderr)
                 self.assert_changed_after_check(result, key)
+
+    def test_kind_changed_at_the_same_place_stops(self):
+        for key in MOUNT_RULE_KEYS:
+            for was_file in ((False, True) if key == 'EXTRA_MOUNT' else (key == 'GITCONFIG_FILE',)):
+                with self.subTest(key=key, was_file=was_file):
+                    base = self.root / f'kind-{key}-{was_file}'
+                    base.mkdir()
+                    target, replacement = base / 'target', base / 'replacement'
+                    file, directory = (target, replacement) if was_file else (replacement, target)
+                    file.write_text('')
+                    directory.mkdir(mode=0o700)
+                    self.state['change_source'] = {'when': 'build', 'path': str(target), 'replacement': str(replacement)}
+                    self.write_env(**{key: target})
+                    result = self.run_c3c('-b', str(self.proj))
+                    self.assertFalse(replacement.exists())
+                    self.assert_changed_after_check(result, key)
+                    self.assertEqual(self.compose_calls('run'), [])
+
+    def test_gitconfig_link_moved_before_the_overlap_check_stops(self):
+        # 検査した実体が HOME_MOUNT の中に在れば、重なりを比べる前に元の symlink が外へ向いても止まる。
+        data = self.home / 'data'
+        inside = self.make(data / 'gitconfig', 'GITCONFIG_FILE')
+        outside = self.make(self.home / 'outside.gitconfig', 'GITCONFIG_FILE')
+        link = self.home / 'link.gitconfig'
+        link.symlink_to(inside)
+        # GITCONFIG_FILE の後に検査する SECRETS_DIR の解決のときに、symlink を張り替える。
+        (self.home / 'sec').mkdir(mode=0o700)
+        shim = self.bin / 'realpath'
+        shim.write_text('#!/bin/sh\nfor a in "$@"; do last=$a; done\n'
+                        f'case "$last" in */sec) ln -sfn {shlex.quote(str(outside))} {shlex.quote(str(link))} ;; esac\n'
+                        f'exec {shlex.quote(shutil.which("realpath"))} "$@"\n')
+        shim.chmod(0o755)
+        self.write_env(GITCONFIG_FILE=link, SECRETS_DIR='~/sec', HOME_MOUNT='~/data')
+        result = self.run_c3c(str(self.proj))
+        self.assertEqual(os.readlink(link), str(outside))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_no_containers()
+        self.assert_error_line(result.stderr, 'GITCONFIG_FILE', 'HOME_MOUNT')
+
+    def test_previous_target_with_newline_stays_on_one_line(self):
+        base = self.root / 'oldnl'
+        value, _, folded = self.make_dotdot(base, 'EXTRA_MOUNT')
+        folded.symlink_to(self.make(base / 'a\nb', 'EXTRA_MOUNT'))
+        self.write_env(EXTRA_MOUNT=value)
+        for text in (self.run_c3c(str(self.proj)).stderr, self.assert_passes_check().stdout):
+            (line,) = self.key_lines(text, 'WARNING:', 'EXTRA_MOUNT')
+            self.assertIn('書き直してください', line)
 
     def test_rewritten_source_at_the_same_place_is_accepted(self):
         # git config --global などは、同じ場所へ新しいファイルを mv で置き直す。場所は同じなので止めない。

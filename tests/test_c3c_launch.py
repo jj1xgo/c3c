@@ -1813,6 +1813,87 @@ class MountSourceRuleTests(LaunchCase):
         (line,) = self.key_lines(result.stderr, 'WARNING:', 'EXTRA_MOUNT')
         self.assertIn('書き直してください', line)
 
+    def outputs(self, *args, **kwargs):
+        result = self.run_c3c(*args, **kwargs)
+        return result.returncode, result.stdout, result.stderr
+
+    def test_error_with_newline_stays_on_one_line(self):
+        # .c3c/env には改行を書けないので、シェル環境から渡す。? を書いた値の出力と、全部が同じになる。
+        def compare(key, value, expect, tail):
+            for args in ([str(self.proj)], ['--check', str(self.proj)]):
+                with self.subTest(key=key, value=value.replace(str(self.root), ''), args=args[:-1]):
+                    broken = self.outputs(*args, env_extra={key: value})
+                    shown = value.replace('\n', '?')
+                    self.assertEqual(broken, self.outputs(*args, env_extra={key: shown}))
+                    self.assertNotEqual(broken[0], 0)
+                    lines = self.key_lines(broken[1 if args[0] == '--check' else 2], 'ERROR:', key)
+                    self.assertTrue(any(shown in line and expect in line and line.endswith(tail) for line in lines),
+                                    broken[1] + broken[2])
+
+        env_file = self.conf / 'env'
+        for key in (*MOUNT_SETTINGS.values(), 'CODEX_HOME'):
+            env_file.write_text(f'CODEX_DIR={self.codex_dir}\n' if key == 'CODEX_HOME' else '')
+            compare(key, 'rel\nname', '', '指定してください。' if key == 'AGENTS_DIR' else '起動を中止します。')
+        env_file.write_text('')
+        for key in MOUNT_RULE_KEYS:
+            compare(key, f'{self.root}/missing\nname', '見つかりません', '起動を中止します。')
+
+    def test_warning_with_newline_stays_on_one_line(self):
+        for name in ('packages.txt', 'requirements.txt', 'allowed-domains.txt'):
+            (self.conf / name).write_text('')  # 無いと、それだけで WARN になる
+        # 初回だけ出る INFO（保護の 13 項目を作った知らせ）を、先に済ませる。
+        self.write_env()
+        self.assert_single_run(self.run_c3c(str(self.proj)))
+        secrets = self.root / 'sec'
+        secrets.mkdir(mode=0o700)
+        broken, shown = secrets / 'a\nb', secrets / 'a?b'
+        broken.write_text('')
+        broken.chmod(0o644)
+        self.write_env(SECRETS_DIR=secrets)
+        want = 'WARNING: SECRETS_DIR 内の a?b のパーミッションが 644 です。chmod 600 を推奨します。'
+        launched = [self.outputs(str(self.proj))]
+        broken.rename(shown)
+        launched.append(self.outputs(str(self.proj)))
+        # 既定の偽の podman は、ハッシュのラベルに空を返して別の WARNING を出す。イメージが無ければ見に行かない。
+        self.state['image_exists'] = False
+        checked = [self.outputs('--check', str(self.proj))]
+        shown.rename(broken)
+        checked.append(self.outputs('--check', str(self.proj)))
+        for (rc, stdout, stderr), other, out in ((*launched, launched[0][2]), (*checked, checked[0][1])):
+            self.assertEqual((rc, stdout, stderr), other)
+            self.assertEqual(rc, 0, stdout + stderr)
+            self.assertIn(want, out.splitlines())
+        self.assertIn('PASS: 0   WARN: 1   FAIL: 0', checked[0][1])
+        # 対照: 警告が無ければ PASS に数える（警告が --check の集計に入っている）。
+        broken.chmod(0o600)
+        rc, stdout, stderr = self.outputs('--check', str(self.proj))
+        self.assertEqual(rc, 0, stdout + stderr)
+        self.assertIn('PASS: 1   WARN: 0   FAIL: 0', stdout)
+
+    def test_messages_are_not_broken_in_c_locale(self):
+        self.write_env(EXTRA_MOUNT='rel')
+        lines = []
+        for locale in ('C', 'C.UTF-8'):
+            stderr = self.run_c3c(str(self.proj), env_extra={'LC_ALL': locale}).stderr
+            lines.append(self.key_lines(stderr, 'ERROR:', 'EXTRA_MOUNT'))
+        self.assertEqual(len(lines[0]), 1)
+        self.assertEqual(lines[0], lines[1])
+
+    def test_home_mount_ro_message_does_not_claim_a_swap(self):
+        # 読み取り専用のマウントは、コンテナから差し替えられない（#363）。止める理由の文を分ける。
+        (self.home / 'sec-real').mkdir(mode=0o700)
+        (self.home / 'data' / 'pair').mkdir(parents=True)
+        (self.home / 'data' / 'pair' / 'smid').symlink_to(self.home / 'sec-real')
+        (self.home / 'sec4').symlink_to(self.home / 'data' / 'pair' / 'smid')
+        for key, swap in (('HOME_MOUNT_RO', False), ('HOME_MOUNT', True)):
+            with self.subTest(key=key):
+                self.write_env(SECRETS_DIR='~/sec4', **{key: '~/data/pair'})
+                result = self.run_c3c(str(self.proj))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                (line,) = self.key_lines(result.stderr, 'ERROR:', key)
+                self.assertIn('途中の段', line)
+                (self.assertIn if swap else self.assertNotIn)('差し替えられる', line)
+
     def test_rewritten_source_at_the_same_place_is_accepted(self):
         # git config --global などは、同じ場所へ新しいファイルを mv で置き直す。場所は同じなので止めない。
         gitconfig = self.make(self.root / 'host.gitconfig', 'GITCONFIG_FILE')

@@ -157,10 +157,12 @@ CHECK_HAS_WARN=0
 # この配列に入れない（build にも渡ってしまうため）。RUN_IMAGE_PIN_ARGS で Claude の検査用コンテナと本起動の run にだけ渡す。
 COMPOSE_OVERRIDE_ARGS=()
 
+# guard_fail と guard_warn は、引数 1 つを 1 行で出す。設定の値の中の改行などで行が割れて別の行に見えないよう、引数の中の
+# 制御文字を ? に替える（#376）。複数の行は、1 行ずつ別の引数で渡す。
 # fail-closed 終端の共通化。通常起動: 従来と同一（stderr へ全行出力し exit 1）。
 # --check: 出力して記録し return 1（呼び出し元はそこで打ち切り、ドライバは次のガードへ進む）。
 guard_fail() {
-  printf '%s\n' "$@" >&2
+  printf '%s\n' "${@//[[:cntrl:]]/?}" >&2
   if [[ $CHECK_MODE -eq 1 ]]; then
     CHECK_HAS_ERROR=1
     return 1
@@ -170,7 +172,7 @@ guard_fail() {
 
 # WARNING の共通化。通常起動: 従来どおり stderr 出力のみ。--check: 集計に反映。
 guard_warn() {
-  printf '%s\n' "$@" >&2
+  printf '%s\n' "${@//[[:cntrl:]]/?}" >&2
   [[ $CHECK_MODE -eq 1 ]] && CHECK_HAS_WARN=1
   return 0
 }
@@ -2545,7 +2547,12 @@ guard_home_mounts() {
       label="${item%%|*}"; path="${item#*|}"
       for mine in "${own[@]}"; do
         if home_mount_contains "$mine" "$path"; then
-          guard_fail "ERROR: $key=$source の中に、秘密か認証の置き場（$label）へ向かう解決の途中の段（$path。symlink か .. で出るディレクトリ）があります。コンテナから差し替えられるため、重ならないディレクトリを指定してください。起動を中止します。" || return 1
+          # :ro の側はコンテナから差し替えられないので、止める理由の文を分ける（#363）。
+          if [[ "$key" == HOME_MOUNT_RO ]]; then
+            guard_fail "ERROR: $key=$source の中に、秘密か認証の置き場（$label）へ向かう解決の途中の段（$path。symlink か .. で出るディレクトリ）があります。読み取り専用でも、秘密か認証の置き場へ向かう道筋を含むディレクトリはつながないため、重ならないディレクトリを指定してください。起動を中止します。" || return 1
+          else
+            guard_fail "ERROR: $key=$source の中に、秘密か認証の置き場（$label）へ向かう解決の途中の段（$path。symlink か .. で出るディレクトリ）があります。コンテナから差し替えられるため、重ならないディレクトリを指定してください。起動を中止します。" || return 1
+          fi
         fi
       done
     done

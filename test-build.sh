@@ -2160,6 +2160,13 @@ run_resolve_newline_launcher_tests() {
       _ "$out" '[OK]   AGENTS_DIR: ' '/ag -> /home/node/.agents (ro)' 'WARNING: AGENTS_DIR='
     printf '%s\n' "$out" >> "$LOG_FILE"
   done
+  # 対象プロジェクトとの比較だけで警告が出る組（EXTRA_MOUNT などの、ほかの比べる相手は無い）。
+  proj="$root/ag"
+  run_launcher_check AGENTS_DIR="$root/ag"
+  proj="$plain_proj"
+  check "対照: 対象プロジェクトと同じディレクトリの AGENTS_DIR は警告する（#376）" \
+    bash -c '[[ "$1" == *"WARNING: AGENTS_DIR="* ]]' _ "$out"
+  printf '%s\n' "$out" >> "$LOG_FILE"
   run_launcher_check AGENTS_DIR="$root/ag" EXTRA_MOUNT="$root"
   check "対照: AGENTS_DIR を含む rw マウントは警告する（#315）" \
     bash -c '[[ "$1" == *"WARNING: AGENTS_DIR="* ]]' _ "$out"

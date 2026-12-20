@@ -1261,6 +1261,23 @@ class GitconfigSourceTests(LaunchCase):
 # つなぐ場所を書く 4 つの設定 → compose が読む変数（#358・#367・#368）。
 MOUNT_RULE_KEYS = {'EXTRA_MOUNT': 'EXTRA_MOUNT', 'SHARED_MOUNT': 'SHARED_MOUNT', 'SECRETS_DIR': 'SECRETS_DIR',
                    'GITCONFIG_FILE': 'C3C_GITCONFIG_SOURCE'}
+# compose のファイルに出る変数の分類（#358）。変数を足したら、利用者がつなぐ場所を指定するものは MOUNT_SETTINGS に
+# （compose の変数 → 利用者が書く設定。相対と無いパスの試験が自動で走る）、ほかは OTHER_COMPOSE_NAMES に入れる。
+MOUNT_SETTINGS = {'EXTRA_MOUNT': 'EXTRA_MOUNT', 'SHARED_MOUNT': 'SHARED_MOUNT', 'SECRETS_DIR': 'SECRETS_DIR',
+                  'CODEX_DIR': 'CODEX_DIR', 'AGENTS_DIR': 'AGENTS_DIR', 'CLAUDE_CONFIG_DIR': 'CLAUDE_CONFIG_DIR',
+                  'C3C_GITCONFIG_SOURCE': 'GITCONFIG_FILE', 'C3C_HOME_MOUNT_SOURCE': 'HOME_MOUNT',
+                  'C3C_HOME_MOUNT_RO_SOURCE': 'HOME_MOUNT_RO'}
+OTHER_COMPOSE_NAMES = {
+    'ASSET_HASH', 'BASE_IMAGE', 'BUILD_CONTEXT_DIR', 'C3C_CLAUDE_PROJECT_DIR_NAME', 'C3C_DIR',
+    'C3C_HOME_MOUNT_RO_TARGET', 'C3C_HOME_MOUNT_TARGET', 'C3C_IMAGE_REF', 'C3C_LAUNCH_IDENTITY_FILE',
+    'C3C_NO_FIREWALL', 'CACHEBUST', 'CC_CLAUDE_PERMISSION_MODE', 'CC_CLAUDE_START_MODE', 'CC_PROJECT_METADATA',
+    'CC_PROJECT_NAME', 'CC_PROJECT_PATH', 'CLAUDE_CODE_VERSION', 'CLAUDE_PLUGINS_HOST_PATH',
+    'CLAUDE_PROJECT_APPROVAL_FILE', 'CLAUDE_SHARED_HOME_PATH', 'CLAUDE_SHARED_HOST_PATH', 'CODEX_CACHEBUST',
+    'CONTEXT', 'MCP_APPROVAL_FILE', 'TZ',
+    'HOME', 'VAR',  # コメントにだけ出る
+}
+# .c3c/env に書けるキーのうち、パスでないもの。
+NOT_A_PATH = {'TZ', 'C3C_NO_FIREWALL', 'C3C_IPV6', 'SHARED_MOUNT_HOME_ALIAS'}
 
 
 class MountSourceRuleTests(LaunchCase):
@@ -1282,7 +1299,8 @@ class MountSourceRuleTests(LaunchCase):
         return path
 
     def write_env(self, **settings):
-        lines = [f'CODEX_DIR={self.codex_dir}'] + [f'{key}={value}' for key, value in settings.items()]
+        settings = {'CODEX_DIR': self.codex_dir, **settings}
+        lines = [f'{key}={value}' for key, value in settings.items()]
         (self.conf / 'env').write_text('\n'.join(lines) + '\n')
 
     def key_lines(self, text, kind, key):
@@ -1305,6 +1323,8 @@ class MountSourceRuleTests(LaunchCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_no_containers()
         self.assert_error_line(result.stderr, key, expect)
+        # 起動の検査を呼び忘れても、起動の直前の確かめ直しが代わりに止める。それを検査で止まったと数えない。
+        self.assertNotIn('検査の後に', result.stderr)
         result = self.run_c3c('--check', str(self.proj), **kwargs)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('→ 結果: FAIL', result.stdout)
@@ -1511,6 +1531,38 @@ class MountSourceRuleTests(LaunchCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_no_containers()
         self.assert_error_line(result.stderr, 'SHARED_MOUNT_HOME_ALIAS', '存在する SHARED_MOUNT')
+
+    # --- 設定を足したときに、分類と試験を忘れない -----------------------------
+
+    def test_every_compose_variable_is_classified(self):
+        # YAML は読み解かず、ファイルの文字（コメントを含む）から変数の名前を全部拾う。見ないもの: 分類済みの変数を
+        # 別のマウントに使い回す変更と、変数の無い固定の場所の :ro のマウント。
+        found = set()
+        for path in sorted(REPO.glob('compose*.yml')):
+            with self.subTest(file=path.name):
+                text = path.read_text()
+                names = re.findall(r'\$\{?([A-Za-z_]\w*)', text)
+                found |= set(names)
+                self.assertEqual(text.count('$'), len(names), '拾えない書き方の $ がある')
+                # 文字に無い $ や名前が YAML の読み込みで現れるのは、エスケープとタグだけ。
+                self.assertNotIn('\\', text)
+                self.assertNotIn('!', text)
+        self.assertEqual(set(MOUNT_SETTINGS) & OTHER_COMPOSE_NAMES, set())
+        self.assertEqual(found, set(MOUNT_SETTINGS) | OTHER_COMPOSE_NAMES)
+        match = re.search(r'^ENV_FILE_ALLOWED_KEYS=\(\n(.*?)^\)', (REPO / 'c3c').read_text(), re.M | re.S)
+        self.assertIsNotNone(match, 'c3c に ENV_FILE_ALLOWED_KEYS がありません')
+        allowed = set(match.group(1).split())
+        self.assertEqual(allowed, set(MOUNT_SETTINGS.values()) | NOT_A_PATH)
+        self.assertLessEqual(OTHER_COMPOSE_NAMES & allowed, NOT_A_PATH)
+
+    def test_every_mount_setting_stops_on_relative_and_missing(self):
+        (self.proj / 'rel').mkdir(mode=0o700)
+        missing = self.home / 'missing'
+        for key in sorted(set(MOUNT_SETTINGS.values())):
+            for value in ('rel', missing):
+                with self.subTest(key=key, value=str(value).replace(str(self.root), '')):
+                    self.assert_stops(key, value, '')
+                    self.assertFalse(os.path.lexists(missing))
 
     # --- 検査の後、コンテナの起動までに場所が変わる ---------------------------
 

@@ -1466,16 +1466,137 @@ class MountSourceRuleTests(LaunchCase):
             with self.subTest(key=key):
                 self.assert_stops(key, value, '解決できません')
 
+    # --- HOME の形と ~/ の展開（#370・#371） ---------------------------------
+
+    def make_home(self, path):
+        path = Path(path)
+        (path / '.claude').mkdir(parents=True)
+        (path / '.claude.json').write_text('{}')
+        return path
+
     def test_home_with_ampersand(self):
-        # bash 5.2 以降の ${v/#\~\//$HOME/} は、HOME の中の & を ~/ に置き換える。
-        home = self.root / 'h&me'
-        (home / '.claude').mkdir(parents=True)
-        (home / '.claude.json').write_text('{}')
-        for key in MOUNT_RULE_KEYS:
+        # bash 5.2 以降の ${v/#\~\//$HOME/} は、HOME の中の & を ~/ に置き換える（#370）。
+        home = self.make_home(self.root / 'h&me')
+        for name, key in MOUNT_SETTINGS.items():
             with self.subTest(key=key):
                 target = self.make(home / f'x-{key}', key)
                 self.write_env(**{key: f'~/x-{key}'})
-                self.assertEqual(self.mounted(key, env_extra={'HOME': str(home)}), str(target))
+                result = self.run_c3c(str(self.proj), env_extra={'HOME': str(home)})
+                self.assertEqual(self.assert_single_run(result)['env'][name], str(target))
+                result = self.run_c3c('--check', str(self.proj), env_extra={'HOME': str(home)})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_codex_home_with_ampersand_is_compared(self):
+        home = self.make_home(self.root / 'h&me')
+        (home / 'cx').mkdir(mode=0o700)
+        (home / 'data' / 'cx').mkdir(parents=True, mode=0o700)
+        cases = (('CODEX_DIR', {'CODEX_DIR': home / 'cx'}, '~/cx', '（シェル環境の CODEX_HOME=~/cx）を指しています'),
+                 ('HOME_MOUNT', {'HOME_MOUNT': home / 'data'}, '~/data/cx', '秘密か認証の置き場（シェル環境の CODEX_HOME'))
+        for key, settings, codex_home, expect in cases:
+            with self.subTest(key=key):
+                self.write_env(**settings)
+                env = {'HOME': str(home), 'CODEX_HOME': codex_home}
+                result = self.run_c3c(str(self.proj), env_extra=env)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assert_no_containers()
+                self.assert_error_line(result.stderr, key, expect)
+                result = self.run_c3c('--check', str(self.proj), env_extra=env)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assert_error_line(result.stdout, key, expect)
+
+    def test_agents_dir_overlap_with_ampersand_warns(self):
+        # CLAUDE_CONFIG_DIR は、AGENTS_DIR の検査の時点ではまだ ~/ の綴り。
+        home = self.make_home(self.root / 'h&me')
+        (home / 'cfg' / '.claude' / 'skills').mkdir(parents=True)
+        (home / 'cfg' / '.claude.json').write_text('{}')
+        self.write_env(CLAUDE_CONFIG_DIR='~/cfg', AGENTS_DIR='~/cfg/.claude/skills')
+        result = self.run_c3c(str(self.proj), env_extra={'HOME': str(home)})
+        self.assert_single_run(result)
+        (line,) = self.key_lines(result.stderr, 'WARNING:', 'AGENTS_DIR')
+        self.assertIn(f'{home}/cfg/.claude の範囲が重なる', line)
+
+    def test_no_home_replacement_is_left(self):
+        # ~/ の展開は expand_home_prefix() だけで行う。前の書き方が残ると、HOME の中の & を ~/ と読む。
+        left = [line for line in (REPO / 'c3c').read_text().splitlines()
+                if not line.lstrip().startswith('#') and re.search(r'\$\{[^}]*/#\\?~', line)]
+        self.assertEqual(left, [])
+
+    def home_stop_modes(self):
+        proj = str(self.proj)
+        return ([proj], ['-b', proj], ['--check', proj], ['--check'], ['--clean', proj], ['--clean'])
+
+    def snapshot_root(self):
+        """仮の場所の全部（偽の podman の記録を除く）。HOME の指す先がまだ無ければ、無いままかも分かる。"""
+        fixture = (str(self.root / 'calls'), str(self.state_path))
+        return [entry for entry in self.snapshot(self.root) if entry[0] not in fixture]
+
+    def assert_home_stops(self, args, **kwargs):
+        before = self.snapshot_root()
+        result = self.run_c3c(*args, **kwargs)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue(result.stderr.startswith('ERROR: HOME'), result.stderr)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.snapshot_root(), before)
+
+    def make_cleanable(self):
+        """--clean が消すもの（ビルドの文脈）を置く。止まったときに残っていることを見るため。"""
+        context = self.runner / '.build-context' / self.project_name()
+        context.mkdir(parents=True)
+        (context / 'stale.txt').write_text('stale\n')
+
+    def test_bad_home_stops_every_mode(self):
+        self.make_cleanable()
+        (self.root / 'phys' / 'in').mkdir(parents=True)
+        (self.root / 'link').symlink_to(self.root / 'phys' / 'in')
+        self.make_home(self.root / 'phys' / 'h')  # symlink をたどった先
+        (self.make_home(self.root / 'h') / 'a').mkdir()  # 文字で畳んだ先
+        # bash が HOME を passwd から埋めるなら、次の形は本物の HOME を触るので走らせない。
+        unset = ('env', '-u', 'HOME', 'bash')
+        subprocess.run([*unset, '-c', '[[ ! -v HOME ]]'], env=self.env, cwd=self.root, check=True)
+        cases = [('unset', {'command_prefix': unset})]
+        cases += [(home, {'env_extra': {'HOME': home}})
+                  for home in ('relh', './relh', f'{self.root}/link/../h', f'{self.root}/h/a/..')]
+        for label, kwargs in cases:
+            for args in self.home_stop_modes():
+                with self.subTest(home=label.replace(str(self.root), ''), args=[a.replace(str(self.root), '') for a in args]):
+                    self.assert_home_stops(args, **kwargs)
+
+    def test_empty_home_stops_every_mode(self):
+        # 検査が空の HOME を通すと、c3c は / の下を書き、消しに行く。検査のすぐ後の dirname を失敗させ、その前に終わらせる。
+        self.make_cleanable()
+        shim = self.bin / 'dirname'
+        shim.write_text('#!/bin/sh\nexit 1\n')
+        shim.chmod(0o755)
+        # 対照: 検査を通る HOME でも、何も書かず何も消さずに終わる（守りが効いている）。効かなければ、ここで落ちて先へ進まない。
+        home = self.make_home(self.root / 'h')
+        for args in self.home_stop_modes():
+            before = self.snapshot_root()
+            result = self.run_c3c(*args, env_extra={'HOME': str(home)})
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertTrue(result.stderr.startswith('ERROR: 起動スクリプトの実体を解決できません'), result.stderr)
+            self.assertEqual(self.calls, [])
+            self.assertEqual(self.snapshot_root(), before)
+        for args in self.home_stop_modes():
+            with self.subTest(args=[a.replace(str(self.root), '') for a in args]):
+                self.assert_home_stops(args, env_extra={'HOME': ''})
+
+    def test_bad_home_leaves_help_and_usage_errors(self):
+        for args, rc in ((['--help'], 0), (['--no-such-option'], 2)):
+            with self.subTest(args=args):
+                result = self.run_c3c(*args, env_extra={'HOME': ''})
+                self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+                self.assertNotIn('ERROR: HOME', result.stderr)
+
+    def test_usual_homes_start(self):
+        # 止めるのは .. だけの段。symlink、末尾の /、// 始まり、名前の一部の .. は今までどおり使える。
+        real = self.make_home(self.root / 'real-home')
+        (self.root / 'home-link').symlink_to(real)
+        homes = (str(self.root / 'home-link'), f'{real}/', f'/{real}',
+                 str(self.make_home(self.root / 'a..b')), str(self.make_home(self.root / '..x')))
+        self.write_env()
+        for home in homes:
+            with self.subTest(home=home.replace(str(self.root), '')):
+                self.assert_single_run(self.run_c3c(str(self.proj), env_extra={'HOME': home}))
 
     def test_empty_and_unset_are_unchanged(self):
         for key in MOUNT_RULE_KEYS:
@@ -1714,6 +1835,202 @@ class MountSourceRuleTests(LaunchCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         (line,) = self.key_lines(result.stderr, 'WARNING:', 'EXTRA_MOUNT')
         self.assertIn('書き直してください', line)
+
+    def outputs(self, *args, **kwargs):
+        result = self.run_c3c(*args, **kwargs)
+        return result.returncode, result.stdout, result.stderr
+
+    def test_error_with_newline_stays_on_one_line(self):
+        # .c3c/env には改行を書けないので、シェル環境から渡す。? を書いた値の出力と、全部が同じになる。
+        def compare(key, value, expect, tail):
+            for args in ([str(self.proj)], ['--check', str(self.proj)]):
+                with self.subTest(key=key, value=value.replace(str(self.root), ''), args=args[:-1]):
+                    broken = self.outputs(*args, env_extra={key: value})
+                    shown = value.replace('\n', '?')
+                    self.assertEqual(broken, self.outputs(*args, env_extra={key: shown}))
+                    self.assertNotEqual(broken[0], 0)
+                    lines = self.key_lines(broken[1 if args[0] == '--check' else 2], 'ERROR:', key)
+                    self.assertTrue(any(shown in line and expect in line and line.endswith(tail) for line in lines),
+                                    broken[1] + broken[2])
+
+        env_file = self.conf / 'env'
+        for key in (*MOUNT_SETTINGS.values(), 'CODEX_HOME'):
+            env_file.write_text(f'CODEX_DIR={self.codex_dir}\n' if key == 'CODEX_HOME' else '')
+            compare(key, 'rel\nname', '', '指定してください。' if key == 'AGENTS_DIR' else '起動を中止します。')
+        env_file.write_text('')
+        for key in MOUNT_RULE_KEYS:
+            compare(key, f'{self.root}/missing\nname', '見つかりません', '起動を中止します。')
+
+    def test_warning_with_newline_stays_on_one_line(self):
+        for name in ('packages.txt', 'requirements.txt', 'allowed-domains.txt'):
+            (self.conf / name).write_text('')  # 無いと、それだけで WARN になる
+        # 初回だけ出る INFO（保護の 13 項目を作った知らせ）を、先に済ませる。
+        self.write_env()
+        self.assert_single_run(self.run_c3c(str(self.proj)))
+        secrets = self.root / 'sec'
+        secrets.mkdir(mode=0o700)
+        (secrets / 'export').mkdir(mode=0o700)
+        # 末尾の改行は、$(basename …) で受けると ? になる前に落ちる。
+        for place, label in ((secrets, 'SECRETS_DIR'), (secrets / 'export', 'SECRETS_DIR/export')):
+            (place / 'tail\n').write_text('')
+            (place / 'tail\n').chmod(0o644)
+            self.write_env(SECRETS_DIR=secrets)
+            self.assertIn(f'WARNING: {label} 内の tail? のパーミッションが 644 です。chmod 600 を推奨します。',
+                          self.outputs(str(self.proj))[2].splitlines())
+            (place / 'tail\n').unlink()
+        broken, shown = secrets / 'a\nb', secrets / 'a?b'
+        broken.write_text('')
+        broken.chmod(0o644)
+        self.write_env(SECRETS_DIR=secrets)
+        want = 'WARNING: SECRETS_DIR 内の a?b のパーミッションが 644 です。chmod 600 を推奨します。'
+        launched = [self.outputs(str(self.proj))]
+        broken.rename(shown)
+        launched.append(self.outputs(str(self.proj)))
+        # 既定の偽の podman は、ハッシュのラベルに空を返して別の WARNING を出す。イメージが無ければ見に行かない。
+        self.state['image_exists'] = False
+        checked = [self.outputs('--check', str(self.proj))]
+        shown.rename(broken)
+        checked.append(self.outputs('--check', str(self.proj)))
+        for (rc, stdout, stderr), other, out in ((*launched, launched[0][2]), (*checked, checked[0][1])):
+            self.assertEqual((rc, stdout, stderr), other)
+            self.assertEqual(rc, 0, stdout + stderr)
+            self.assertIn(want, out.splitlines())
+        self.assertIn('PASS: 0   WARN: 1   FAIL: 0', checked[0][1])
+        # 対照: 警告が無ければ PASS に数える（警告が --check の集計に入っている）。
+        broken.chmod(0o600)
+        rc, stdout, stderr = self.outputs('--check', str(self.proj))
+        self.assertEqual(rc, 0, stdout + stderr)
+        self.assertIn('PASS: 1   WARN: 0   FAIL: 0', stdout)
+
+    # 1 行で出すために ? へ替える文字の全部（NUL は値に入らない）。
+    LINE_MARKS = ''.join(map(chr, [*range(1, 0x20), *range(0x7f, 0xa0), 0x2028, 0x2029]))
+
+    def assert_marks_become_question(self, env):
+        """値の中の LINE_MARKS が全部 ? になり、日本語は変わらない（? を書いた値の出力と、全部が同じになる）。"""
+        outputs = [self.outputs(str(self.proj), env_extra={**env, 'EXTRA_MOUNT': f'relは{marks}名'})
+                   for marks in (self.LINE_MARKS, '?' * len(self.LINE_MARKS))]
+        self.assertEqual(*outputs)
+        self.assertEqual(outputs[0][0], 1)
+        (line,) = self.key_lines(outputs[0][2], 'ERROR:', 'EXTRA_MOUNT')
+        self.assertIn('relは' + '?' * len(self.LINE_MARKS) + '名', line)
+        self.assertTrue(line.endswith('起動を中止します。'), line)
+        return line
+
+    def test_messages_do_not_depend_on_the_locale(self):
+        # ASCII の外の制御文字（U+0085 は改行、U+009B は端末の制御の始まり）と行の区切りも、ロケールによらず ? にする。
+        # POSIXLY_CORRECT があると、GNU sed は […] の中の \x80 を文字どおりに読む。
+        self.write_env()
+        lines = set()
+        for env in ({'LC_ALL': 'C'}, {'LC_ALL': 'C.UTF-8'}, {'LC_ALL': 'C.UTF-8', 'POSIXLY_CORRECT': '1'}):
+            with self.subTest(env=env):
+                lines.add(self.assert_marks_become_question(env))
+        self.assertEqual(len(lines), 1, lines)
+
+    def test_messages_do_not_depend_on_a_multibyte_locale(self):
+        # 整形を親のロケールで走らせると、GBK では UTF-8 の文字のバイトが隣とくっつき、? にならない文字が残る。
+        # 入っていない環境が多いので、その場で作る。
+        env = {'LOCPATH': str(self.root / 'locales'), 'LC_ALL': 'xx_gbk'}
+        (self.root / 'locales').mkdir()
+        try:
+            subprocess.run(['localedef', '--no-archive', '-c', '-i', 'zh_CN', '-f', 'GBK',
+                            str(self.root / 'locales' / 'xx_gbk')], capture_output=True)
+            charmap = subprocess.run(['locale', 'charmap'], capture_output=True, text=True,
+                                     env={**self.env, **env}).stdout.strip()
+        except FileNotFoundError:
+            charmap = ''
+        if charmap != 'GBK':
+            self.skipTest('GBK のロケールを作れない')
+        self.write_env()
+        self.assert_marks_become_question(env)
+
+    def replace_display_sed(self, body):
+        """PATH の sed を、表示の整形だけ body を走らせるものに替える。
+
+        ほかの使い方（プロジェクト名、タイムゾーン、-e で呼ぶ validate-build-input.sh）は本物に渡す。整形の式や
+        オプションで見分けないのは、書き方を変えても試験が空振りしないようにするため。
+        """
+        fake = self.bin / 'sed'
+        fake.write_text('#!/bin/sh\ncase "$*" in *"[^a-z0-9_-]"*|*zoneinfo*|"-e "*) exec ' + shlex.quote(shutil.which('sed'))
+                        + ' "$@" ;; esac\n' + body + '\n')
+        fake.chmod(0o755)
+
+    def warning_and_error_outputs(self):
+        """警告だけの設定と止まる設定の、起動と --check の（終了コード、出力）を返す。"""
+        secrets = self.root / 'sec'
+        secrets.mkdir(mode=0o700, exist_ok=True)
+        (secrets / 'a\nb').write_text('')
+        (secrets / 'a\nb').chmod(0o644)
+        # 初回だけ出る INFO（保護の 13 項目を作った知らせ）を、先に済ませる。
+        self.write_env()
+        self.assert_single_run(self.run_c3c(str(self.proj)))
+        found = {}
+        for kind, settings, env in (('WARNING', {'SECRETS_DIR': secrets}, {}),
+                                    ('ERROR', {}, {'EXTRA_MOUNT': 'rel\nは名'})):
+            self.write_env(**settings)
+            for mode, args in (('launch', []), ('check', ['--check'])):
+                rc, stdout, stderr = self.outputs(*args, str(self.proj), env_extra=env)
+                found[kind, mode] = rc, stderr if mode == 'launch' else stdout
+        return found
+
+    def assert_messages_and_results(self, found):
+        want = 'WARNING: SECRETS_DIR 内の a?b のパーミッションが 644 です。chmod 600 を推奨します。'
+        for (kind, mode), (rc, text) in found.items():
+            with self.subTest(kind=kind, mode=mode):
+                self.assertEqual(rc, 0 if kind == 'WARNING' else 1, text)
+                if kind == 'WARNING':
+                    self.assertIn(want, text.splitlines())
+                else:
+                    (line,) = self.key_lines(text, 'ERROR:', 'EXTRA_MOUNT')
+                    self.assertIn('rel?は名', line)
+                    self.assertTrue(line.endswith('起動を中止します。'), line)
+                if mode == 'check':
+                    self.assertIn('→ 結果: ' + ('WARN' if kind == 'WARNING' else 'FAIL'), text)
+
+    def test_messages_do_not_need_gnu_sed(self):
+        # BusyBox などの sed には -z が無い。警告だけの所で止まらず、止まる所では理由が出る。表示も GNU sed と同じ。
+        real = self.warning_and_error_outputs()
+        self.assert_messages_and_results(real)
+        self.replace_display_sed('case "$1" in -*z*) echo "sed: invalid option -- z" >&2; exit 1 ;; esac\n'
+                                 'exec ' + shlex.quote(shutil.which('sed')) + ' "$@"')
+        self.assertEqual(self.warning_and_error_outputs(), real)
+
+    def test_messages_appear_when_the_formatting_fails(self):
+        # 整形のコマンドが必ず失敗しても、警告は文を出して続き、エラーは文を出して止まる。--check の集計にも入る。
+        self.replace_display_sed('echo "sed: broken" >&2; exit 4')
+        found = self.warning_and_error_outputs()
+        self.assert_messages_and_results(found)
+        for _, text in found.values():
+            self.assertNotIn('sed: broken', text)
+            self.assertNotIn('内容診断ができませんでした', text)  # 対照: 検証の sed は本物のまま
+
+    def test_warning_does_not_stop_with_readonly_locale(self):
+        # 表示を整えるために、c3c のシェルの LC_ALL へ代入しない（readonly だと、警告のはずの所で止まる）。
+        bash_env = self.root / 'bash-env'
+        bash_env.write_text('readonly LC_ALL\n')
+        secrets = self.root / 'sec'
+        secrets.mkdir(mode=0o700)
+        (secrets / 'f').write_text('')
+        (secrets / 'f').chmod(0o644)
+        self.write_env(SECRETS_DIR=secrets)
+        result = self.run_c3c(str(self.proj), env_extra={'BASH_ENV': str(bash_env)})
+        self.assert_single_run(result)
+        self.assertIn('WARNING: SECRETS_DIR 内の f のパーミッションが 644 です。chmod 600 を推奨します。',
+                      result.stderr.splitlines())
+
+    def test_home_mount_ro_message_does_not_claim_a_swap(self):
+        # 読み取り専用のマウントは、コンテナから差し替えられない（#363）。止める理由の文を分ける。
+        (self.home / 'sec-real').mkdir(mode=0o700)
+        (self.home / 'data' / 'pair').mkdir(parents=True)
+        (self.home / 'data' / 'pair' / 'smid').symlink_to(self.home / 'sec-real')
+        (self.home / 'sec4').symlink_to(self.home / 'data' / 'pair' / 'smid')
+        for key, swap in (('HOME_MOUNT_RO', False), ('HOME_MOUNT', True)):
+            with self.subTest(key=key):
+                self.write_env(SECRETS_DIR='~/sec4', **{key: '~/data/pair'})
+                result = self.run_c3c(str(self.proj))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                (line,) = self.key_lines(result.stderr, 'ERROR:', key)
+                self.assertIn('途中の段', line)
+                (self.assertIn if swap else self.assertNotIn)('差し替えられる', line)
 
     def test_rewritten_source_at_the_same_place_is_accepted(self):
         # git config --global などは、同じ場所へ新しいファイルを mv で置き直す。場所は同じなので止めない。

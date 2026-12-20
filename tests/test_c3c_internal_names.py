@@ -1267,11 +1267,14 @@ class C3cInternalNamesTests(unittest.TestCase):
         self.assertEqual(sorted(listed - prefix_assignment_names(self.text)), [])
 
     def test_dynamic_targets_are_known(self):
-        # 代入先が $ で始まる形は、取り出しが名前を読めない。今あるのは次の 2 つだけ（本文に出てくる順）。
+        # 代入先が $ で始まる形は、取り出しが名前を読めない。今あるのは次の 3 つだけ（本文に出てくる順）。
         # - export "$_lef_line": .c3c/env の許可リストのキーを export する（子に渡す名前なので一覧に入れない）。
+        # - printf -v "$1": expand_home_prefix() に渡す名前。export する CODEX_DIR と、一覧にある host_codex_home・base・
+        #   other・agents_path・value・path だけなので、一覧に足す名前は無い。
         # - printf -v "$p": p は local の base・home（一覧に入る）。
         # 新しい動的な代入先を足したら、ここで落ちる。一覧に入れるかを人が決めて、ここを直す。
-        self.assertEqual(dynamic_targets(self.text), ['export "$_lef_line"', 'printf -v "$p" \'%s\' "$v"'])
+        self.assertEqual(dynamic_targets(self.text), [
+            'export "$_lef_line"', 'printf -v "$1" \'%s\' "$HOME/${!1:2}"', 'printf -v "$p" \'%s\' "$v"'])
 
     def test_no_unsupported_forms(self):
         # 挙げる形はファイル冒頭の説明を見る。

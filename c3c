@@ -49,9 +49,10 @@ export -n \
   LAUNCH_IDENTITY_CREATING LAUNCH_IDENTITY_DIR MAIN_RUN_CONTAINER_NAME MCP_APPROVAL_RECORD MCP_APPROVAL_STORE \
   MCP_CURRENT_HASH MCP_STATE MCP_STDIO_JSON POSITIONAL_ARGS PROJECT_CONFIG_SNAPSHOT_AT_LOAD PROJECT_CONF_DIR \
   PROJECT_CONF_LEGACY_NAME PROJECT_CONF_NEW_NAME PROJECT_NAME REMOVED_CODEX_HOST_PLUGINS_MESSAGE RUN_DIR \
-  RUN_IMAGE_PIN_ARGS RW_MOUNT_SOURCE_KEYS WORKING_DIR \
+  RUN_IMAGE_PIN_ARGS RW_MOUNT_SOURCE_KEYS SECRETS_DIR_SPELLED SHARED_MOUNT_SPELLED WORKING_DIR \
   _chp_line _hm_forms _hm_mids _hm_source _hm_spelled _hm_target _lef_file _lef_ignored _lef_key _lef_line \
-  _legacy_vars_found _lek_new _lek_old _lek_pair _lek_rc _li_reason _li_sources _lv a age agents_path alias \
+  _legacy_vars_found _lek_new _lek_old _lek_pair _lek_rc _li_reason _li_sources _lv \
+  _ms_real _ms_spelled a age agents_path alias \
   approval_store arg argc args auth_json_perm b bad base boundary_keys_found build_epoch c candidate candidates \
   cfg cfg_real chain check_paths codex_cachebust codex_dir_logical codex_dir_perm codex_dir_real codex_homes codex_real_msg \
   codex_value combined comp config_rc content_hash create created credentials credentials_mids cur current_hash \
@@ -829,6 +830,7 @@ choose_main_run_name() {
 run_main_compose() {
   local ref
   ref=$(base_image_pull_ref) || exit 1
+  recheck_mount_sources
   CONTEXT="$WORKING_DIR" C3C_DIR="$RUN_DIR" ASSET_HASH="$ASSET_HASH" BASE_IMAGE="$ref" \
     podman compose -f "$RUN_DIR/compose.yml" "${COMPOSE_OVERRIDE_ARGS[@]}" "${RUN_IMAGE_PIN_ARGS[@]}" -p "$PROJECT_NAME" --in-pod false --env-file /dev/null run --rm --name "$MAIN_RUN_CONTAINER_NAME" claude-auth-workspace
 }
@@ -1007,23 +1009,97 @@ guard_removed_codex_host_plugins() {
   return 0
 }
 
+# つなぐ場所の 4 つの設定（GITCONFIG_FILE・SECRETS_DIR・EXTRA_MOUNT・SHARED_MOUNT）の共通の決まり（#358・#367・#368）。
+# podman-compose は、渡された値を compose.yml の置き場を基準に、.. を文字の上で畳んでつなぎ、無ければ空の
+# ディレクトリを作る。c3c の検査（対象プロジェクトが基準で、symlink をたどる）と読み方が違うと、検査した場所と
+# 別の場所が黙ってつながる。そこで、絶対パスか ~/ 始まりだけを認め、検査した実体（symlink も .. も含まない
+# 絶対パス）をそのまま compose に渡す。
+# $1 = 設定の名前、$2 = 種類（file・dir・any）。成功したら、~/ を展開した綴りを _ms_spelled に、実体を _ms_real に
+# 置く（呼び出し側が local で宣言する）。失敗は guard_fail して rc 1。元の変数は変えない（--check の後の検査が
+# 書かれた値を見る）。
+resolve_mount_source() {
+  local key="$1" kind="$2" value old
+  value="${!key}"
+  # ${value/#\~\//$HOME/} の形は使わない（bash 5.2 以降は、置き換える側の HOME の中の & を ~/ と読む）。
+  # shellcheck disable=SC2088  # 展開前の綴りとの比較が意図
+  [[ "$value" == "~/"* ]] && value="$HOME/${value:2}"
+  if [[ "$value" != /* ]]; then
+    guard_fail "ERROR: $key=${!key} は絶対パスか ~/ 始まりで指定してください（相対パス、~ だけ、~user は使えません）。起動を中止します。" || return 1
+  fi
+  if ! mount_source_has_kind "$kind" "$value"; then
+    case "$kind" in
+      file) kind="存在しないか通常ファイルではありません" ;;
+      dir) kind="存在しないかディレクトリではありません" ;;
+      *) kind="存在しないか、たどれません" ;;
+    esac
+    guard_fail "ERROR: $key=$value が見つかりません（$kind）。起動を中止します。" || return 1
+  fi
+  _ms_spelled="$value"
+  # 末尾の改行を落とさないよう番兵を付ける（#315）。/proc/self のように、解決した realpath と一緒に消える実体を
+  # 渡さないよう、元の指定と同じもの（-ef）かも見る。
+  _ms_real=$(realpath -e -- "$value" 2>/dev/null && printf .) || _ms_real=""
+  _ms_real="${_ms_real%$'\n.'}"
+  if [[ ! "$_ms_real" -ef "$value" ]]; then
+    guard_fail "ERROR: $key=$value を解決できません。起動を中止します。" || return 1
+  fi
+  # コロンは compose の短い書式を壊し、制御文字（末尾の改行を含む）は別の場所へ流れうる。
+  if [[ "$_ms_real" == *:* || "$_ms_real" =~ [[:cntrl:]] ]]; then
+    guard_fail "ERROR: $key=$value の実体の名前にコロンか制御文字が含まれます。実体の名前を変えてください。起動を中止します。" || return 1
+  fi
+  # 前の版がつないでいた先（.. を文字で畳んでから symlink をたどる）が今と違えば知らせる。前の先が無いときも知らせる
+  # （podman-compose が空のディレクトリを作ってつないでいた）。前の先を出せなければ（symlink のループなど）知らせない。
+  if old=$(realpath -mL -- "$value" 2>/dev/null && printf .); then
+    old="${old%$'\n.'}"
+    if [[ "$old" != "$_ms_real" ]]; then
+      guard_warn "WARNING: $key=$value の symlink の後の .. は、symlink をたどってから上がる実体（$_ms_real）につなぎます。前の版は $old につないでいました（無ければ空のディレクトリを作っていました）。意図した先かを確かめ、.. を使わない値に書き直してください。"
+    fi
+  fi
+  return 0
+}
+
+# $2 が種類 $1（file・dir・any）のものとして在るか。
+mount_source_has_kind() {
+  case "$1" in
+    file) [[ -f "$2" ]] ;;
+    dir) [[ -d "$2" ]] ;;
+    *) [[ -e "$2" ]] ;;
+  esac
+}
+
+# コンテナを起動する直前に、4 つの設定の compose に渡す実体が、まだ検査したときと同じ場所に在るかを確かめ直す。
+# 検査との間には、ビルドの準備（前の版のファイルを消す）、イメージのビルド、承認の確認の画面がはさまる。消えた場所を
+# そのまま渡すと、podman-compose が空のディレクトリを作ってつなぐ。compose の run の直前で呼び、間に時間のかかる処理を
+# 足さない。inode は比べない（git config --global などが同じ場所にファイルを作り直しても、止めない）。GITCONFIG_FILE が
+# 未設定のときの同梱の空ファイルは見ない（c3c を // 始まりのパスで起動すると RUN_DIR に // が残り、realpath と文字が違う）。
+recheck_mount_sources() {
+  local item key kind source real
+  for item in "GITCONFIG_FILE|C3C_GITCONFIG_SOURCE|file" "SECRETS_DIR|SECRETS_DIR|dir" \
+              "SHARED_MOUNT|SHARED_MOUNT|dir" "EXTRA_MOUNT|EXTRA_MOUNT|any"; do
+    key="${item%%|*}"; kind="${item##*|}"
+    [[ -n "${!key:-}" ]] || continue
+    source="${item#*|}"; source="${source%|*}"; source="${!source}"
+    real=$(realpath -e -- "$source" 2>/dev/null && printf .) || real=""
+    if [[ "${real%$'\n.'}" != "$source" ]] || ! mount_source_has_kind "$kind" "$source"; then
+      guard_fail "ERROR: $key のつなぐ場所（$source）が、検査の後に消えたか、別の場所に変わりました。指定した場所を確かめて、もう一度起動してください。起動を中止します。"
+    fi
+  done
+}
+
 # ホスト側 git 設定ファイルの参照（GITCONFIG_FILE）と、~/.gitconfig の bind 元の決定（#149）。
-# 設定済みでファイルが無い場合は起動を中止する（不存在パスを bind mount すると podman が
-# ホスト側に空ディレクトリを誤作成し、コンテナ内 ~/.gitconfig もディレクトリになって
-# git が壊れるため）。未設定時は同梱の空ファイル $RUN_DIR/empty.gitconfig を bind 元にする
-# （/dev/null の bind はキャラクタデバイスになり、Codex の sandbox 内で git が rc 128 になる）。
+# 値の決まりは resolve_mount_source()。compose が読むのは実体を入れた C3C_GITCONFIG_SOURCE で、GITCONFIG_FILE には
+# ~/ を展開した綴りを残す（guard_home_mounts() が、綴りと、解決の途中の symlink も比べる。#259）。
+# 未設定時は同梱の空ファイル $RUN_DIR/empty.gitconfig を bind 元にする（/dev/null の bind は
+# キャラクタデバイスになり、Codex の sandbox 内で git が rc 128 になる）。
 # C3C_GITCONFIG_SOURCE は無条件に代入する（ホスト環境の同名変数を継承しない。.c3c/env の
 # 許可キーにも入れない）。compose.yml の既定値 /dev/null は launcher を通さない直接展開用。
 guard_gitconfig_file() {
   local fallback="$RUN_DIR/empty.gitconfig"
   C3C_GITCONFIG_SOURCE=""
   if [[ -n "${GITCONFIG_FILE:-}" ]]; then
-    GITCONFIG_FILE="${GITCONFIG_FILE/#\~\//$HOME/}"
-    export GITCONFIG_FILE
-    if [[ ! -f "$GITCONFIG_FILE" ]]; then
-      guard_fail "ERROR: GITCONFIG_FILE=$GITCONFIG_FILE が見つかりません(存在しないか通常ファイルではありません)。起動を中止します。" || return 1
-    fi
-    C3C_GITCONFIG_SOURCE="$GITCONFIG_FILE"
+    local _ms_spelled _ms_real
+    resolve_mount_source GITCONFIG_FILE file || return 1
+    export GITCONFIG_FILE="$_ms_spelled"
+    C3C_GITCONFIG_SOURCE="$_ms_real"
   else
     if [[ -L "$fallback" || ! -f "$fallback" || -s "$fallback" ]]; then
       guard_fail "ERROR: 同梱の $fallback が 0 バイトの通常ファイルではありません（欠落・内容あり・symlink）。c3c の checkout を git で復元してください。起動を中止します。" || return 1
@@ -1043,16 +1119,16 @@ guard_gitconfig_file() {
 # 設計原則（exposure 軸、#24）: 直下のファイルは export されない
 # （メインPATや、gh の明示読みだけで使う Issues 用PAT等）。export/ サブディレクトリのファイルのみ、コンテナ内で
 # 「ファイル名＝環境変数名」として export される（issues 限定PAT等、entrypoint.sh 参照）。
-# v3 以前とは直下/export の意味が逆転している。設定済みでディレクトリが無い場合は
-# 起動を中止する（GITCONFIG_FILE と同じ理由: 不存在パスを bind mount すると podman が
-# ホスト側に空ディレクトリを誤作成するため）。
+# v3 以前とは直下/export の意味が逆転している。値の決まりは resolve_mount_source()。SECRETS_DIR は compose が
+# 直接読むので実体で上書きし、~/ を展開した綴りは SECRETS_DIR_SPELLED に残す（guard_home_mounts() が、綴りと、解決の
+# 途中の symlink も比べる。#259）。この名前はシェル環境から受け継がず、export せず、.c3c/env の許可キーに入れない。
 guard_secrets_dir() {
+  unset SECRETS_DIR_SPELLED
   if [[ -n "${SECRETS_DIR:-}" ]]; then
-    SECRETS_DIR="${SECRETS_DIR/#\~\//$HOME/}"
-    export SECRETS_DIR
-    if [[ ! -d "$SECRETS_DIR" ]]; then
-      guard_fail "ERROR: SECRETS_DIR=$SECRETS_DIR が見つかりません（存在しないかディレクトリではありません）。起動を中止します。" || return 1
-    fi
+    local _ms_spelled _ms_real
+    resolve_mount_source SECRETS_DIR dir || return 1
+    SECRETS_DIR_SPELLED="$_ms_spelled"
+    export SECRETS_DIR="$_ms_real"
     # v3 以前のレイアウト（noexport/ サブディレクトリ）が残っていたら fail-closed で
     # 停止する。新レイアウトでは直下が非export（旧 noexport/ 相当）になったため、残存
     # させると設計意図が伝わらないまま、あるいは意図せず export 側に倒れるのを防ぐ。
@@ -1534,6 +1610,7 @@ run_claude_project_preflight() {
   # BASE_IMAGE は build と本起動と同じ完全名にそろえる（run_main_compose() と同じ。#248）。
   local ref
   ref=$(base_image_pull_ref) || exit 1
+  recheck_mount_sources
   CONTEXT="$WORKING_DIR" C3C_DIR="$RUN_DIR" ASSET_HASH="$ASSET_HASH" BASE_IMAGE="$ref" \
     podman compose -f "$RUN_DIR/compose.yml" "${COMPOSE_OVERRIDE_ARGS[@]}" "${RUN_IMAGE_PIN_ARGS[@]}" -f "$override" -p "$PROJECT_NAME" --in-pod false --env-file /dev/null \
     run --rm -T claude-auth-workspace </dev/null >"$CLAUDE_PROJECT_PREFLIGHT_TMP/protocol" || rc=$?
@@ -2049,20 +2126,31 @@ guard_plugins_alias() {
   return 0
 }
 
+# 追加マウント（EXTRA_MOUNT、/data）の参照。任意設定のため未設定時は何もしない。値の決まりは
+# resolve_mount_source()。綴りを読む所は無いので、実体で上書きするだけ。値を読む guard_agents_dir()・
+# guard_home_mounts()・prepare_claude_config_ro() より前に、起動と --check の両方で呼ぶ。
+guard_extra_mount() {
+  if [[ -n "${EXTRA_MOUNT:-}" ]]; then
+    local _ms_spelled _ms_real
+    resolve_mount_source EXTRA_MOUNT any || return 1
+    export EXTRA_MOUNT="$_ms_real"
+  fi
+}
+
 # 第2の追加マウント（SHARED_MOUNT）の参照。任意設定のため未設定時は何もしない。
 # 複数プロジェクトから同一ホストディレクトリ（共有ノート置き場等）を固定名 /shared で
 # 参照するための opt-in（#46）。EXTRA_MOUNT（/data）と独立したスロット。
 # 秘密情報を置く前提のディレクトリではないためパーミッション警告は行わない（EXTRA_MOUNT と
-# 同様）。設定済みでディレクトリが無い場合は起動を中止する（GITCONFIG_FILE/SECRETS_DIR/
-# CODEX_DIR と同じ理由: 不存在パスを bind mount すると podman がホスト側に空ディレクトリを
-# 誤作成するため）。
+# 同様）。値の決まりは resolve_mount_source()。SHARED_MOUNT は compose が直接読むので実体で上書きし、~/ を展開した
+# 綴りは SHARED_MOUNT_SPELLED に残す（guard_shared_home_alias() が、コンテナの中の別名を綴りから決める）。この名前は
+# シェル環境から受け継がず、export せず、.c3c/env の許可キーに入れない。
 guard_shared_mount() {
+  unset SHARED_MOUNT_SPELLED
   if [[ -n "${SHARED_MOUNT:-}" ]]; then
-    SHARED_MOUNT="${SHARED_MOUNT/#\~\//$HOME/}"
-    export SHARED_MOUNT
-    if [[ ! -d "$SHARED_MOUNT" ]]; then
-      guard_fail "ERROR: SHARED_MOUNT=$SHARED_MOUNT が見つかりません（存在しないかディレクトリではありません）。起動を中止します。" || return 1
-    fi
+    local _ms_spelled _ms_real
+    resolve_mount_source SHARED_MOUNT dir || return 1
+    SHARED_MOUNT_SPELLED="$_ms_spelled"
+    export SHARED_MOUNT="$_ms_real"
   fi
 }
 
@@ -2070,7 +2158,8 @@ guard_shared_mount() {
 # SHARED_MOUNT の実体をコンテナ内の ~（/home/node）配下の同じ相対位置と、ホストと同じ
 # 絶対パスにも :ro で重ねる固定 override を選ぶ。/shared は rw のままなので境界ではない。
 # HOME 直下の隠し項目（.claude・.codex 等）は設定・認証・実行環境のため別名にしない。
-# ホストで使う綴りは symlink 解決前に保存し、/shared の source は実体に解決する。
+# 別名は symlink を解決する前の綴り（SHARED_MOUNT_SPELLED）から決める。source の SHARED_MOUNT は、
+# guard_shared_mount() が検査した実体のまま使う。綴りが無ければ（未設定か、前の検査で止まった値）ERROR にする。
 normalize_instruction_path() {
   local value="$1"
   [[ "$value" == /* && "$value" != *:* && ! "$value" =~ [[:cntrl:]] ]] || return 1
@@ -2092,7 +2181,7 @@ guard_shared_home_alias() {
     *) guard_fail "ERROR: SHARED_MOUNT_HOME_ALIAS は 0 または 1 を指定してください。" || return 1 ;;
   esac
   local source_path host_home relative home_target fixed
-  if ! source_path=$(normalize_instruction_path "${SHARED_MOUNT:-}") ||
+  if ! source_path=$(normalize_instruction_path "${SHARED_MOUNT_SPELLED:-}") ||
      ! host_home=$(normalize_instruction_path "$HOME") ||
      [[ "$source_path" != "$host_home"/* || ! -d "$source_path" ]]; then
     guard_fail "ERROR: SHARED_MOUNT_HOME_ALIAS=1 は HOME 配下の存在する SHARED_MOUNT（HOME 自体を除く）が必要です。..・相対パス・コロン・制御文字は使えません。" || return 1
@@ -2115,17 +2204,7 @@ guard_shared_home_alias() {
       guard_fail "ERROR: SHARED_MOUNT の2つの別名が重なります。" || return 1
     fi
   fi
-  # 実体の末尾の改行を落とさないよう、コマンド置換の中で $PWD に番兵を付ける（#112）。
-  if ! SHARED_MOUNT=$(CDPATH='' cd -P -- "$source_path" 2>/dev/null && printf '%s.' "$PWD"); then
-    guard_fail "ERROR: SHARED_MOUNT=$source_path を解決できません。" || return 1
-  fi
-  SHARED_MOUNT="${SHARED_MOUNT%.}"
-  # 綴りの検査は実体に及ばない。実体名のコロンは compose の短い書式を壊し、制御文字（末尾の
-  # 改行を含む）は別のディレクトリへ流れうるので、解決後の値も検査する（#112）。
-  if [[ "$SHARED_MOUNT" == *:* || "$SHARED_MOUNT" =~ [[:cntrl:]] ]]; then
-    guard_fail "ERROR: SHARED_MOUNT=$source_path の実体の名前にコロンか制御文字が含まれます。実体の名前を変えてください。" || return 1
-  fi
-  export SHARED_MOUNT CLAUDE_SHARED_HOME_PATH="$home_target"
+  export CLAUDE_SHARED_HOME_PATH="$home_target"
   COMPOSE_OVERRIDE_ARGS+=(-f "$RUN_DIR/compose.shared-home.yml")
   if [[ "$source_path" != "$home_target" ]]; then
     export CLAUDE_SHARED_HOST_PATH="$source_path"
@@ -2369,7 +2448,8 @@ guard_home_mounts() {
       credentials_mids+=("${_hm_mids[@]}")
     done
   fi
-  for item in "SECRETS_DIR|${SECRETS_DIR:-}" "CODEX_DIR|${CODEX_DIR:-}" "CODEX_DIR|${CODEX_DIR_SPELLED:-}"; do
+  for item in "SECRETS_DIR|${SECRETS_DIR:-}" "SECRETS_DIR|${SECRETS_DIR_SPELLED:-}" \
+              "CODEX_DIR|${CODEX_DIR:-}" "CODEX_DIR|${CODEX_DIR_SPELLED:-}"; do
     home_mount_collect "${item%%|*}" "${item#*|}" || return 1
     credentials+=("${_hm_forms[@]}")
     credentials_mids+=("${_hm_mids[@]}")
@@ -2393,7 +2473,7 @@ guard_home_mounts() {
   done
   # HOME_MOUNT（rw）だけが止まる、:ro で守っているものとホストで実行・参照されるもの。既存の rw マウントは
   # 警告に留めている（README「ホストの Claude Code 設定の読み取り専用保護」の限界 (1)）が、新しいキーは最初から塞ぐ。
-  # 相対パスの GITCONFIG_FILE も、HOME_MOUNT_RO だけのときを含めて止める（比べられないため）。
+  # 相対パスの値は比べられないので止める（起動では前の検査で止まり、ここに届くのは --check で失敗した後の値だけ）。
   for item in "GITCONFIG_FILE|${GITCONFIG_FILE:-}" "AGENTS_DIR|${AGENTS_DIR:-}" "AGENTS_DIR|${AGENTS_DIR_SPELLED:-}" \
               "c3c の checkout|$RUN_DIR" "c3c の state directory|$CC_STATE_DIR" \
               "HOME_MOUNT_RO|$ro_source" "HOME_MOUNT_RO|$ro_spelled"; do
@@ -3424,6 +3504,7 @@ check_one_project() {
   guard_secrets_dir || true
   guard_codex_dir || true
   guard_build_input_defaults || true
+  guard_extra_mount || true
   guard_shared_mount || true
   guard_shared_home_alias || true
   guard_agents_dir || true
@@ -3835,6 +3916,7 @@ guard_gitconfig_file
 guard_secrets_dir
 guard_codex_dir
 guard_build_input_defaults
+guard_extra_mount
 guard_shared_mount
 guard_shared_home_alias
 guard_agents_dir

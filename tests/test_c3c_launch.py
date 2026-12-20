@@ -58,7 +58,9 @@ record = {'args': args, 'stdin': stdin,
                                                   'CONTEXT', 'C3C_DIR', 'ASSET_HASH', 'BASE_IMAGE', 'CODEX_CACHEBUST', 'COPILOT_CACHEBUST',
                                                   'C3C_GITCONFIG_SOURCE', 'GITCONFIG_FILE', 'C3C_LAUNCH_IDENTITY_FILE', 'MAIN_RUN_CONTAINER_NAME',
                                                   'name', 'SHELLOPTS', 'TZ', 'HISTSIZE', 'HISTFILESIZE', 'IGNOREEOF',
-                                                  'C3C_TEST_PARENT_EXPORT')},
+                                                  'C3C_TEST_PARENT_EXPORT', 'EXTRA_MOUNT', 'SHARED_MOUNT', 'SECRETS_DIR',
+                                                  'AGENTS_DIR', 'CLAUDE_CONFIG_DIR', 'C3C_HOME_MOUNT_SOURCE',
+                                                  'C3C_HOME_MOUNT_RO_SOURCE')},
           'env_keys': sorted(os.environ)}
 # #321: 呼ばれた時点でブロックしている信号（/proc/self/status の SigBlk）。
 # 読めない環境（procfs が無い・読めない）では記録を省く。0 として扱わない（信号の試験だけが「観測できなかった」として落ちる。#328）。
@@ -98,6 +100,17 @@ def rewrite_launcher():
         cut = data.index(b'\\n', data.index(b'\\n') + 1) + 1
         handle.seek(0)
         handle.write(data[:cut] + b'# rewritten while running\\n' * 20 + data[cut:])
+def change_source(when):
+    # #358: c3c の検査の後（ビルドか検査用コンテナの間）に、つなぐ場所を変える。replacement があれば同じ場所へ mv で
+    # 置き直し、other があれば元を別の名前に移して、その場所を other への symlink にする。
+    spec = state.get('change_source')
+    if not spec or spec['when'] != when:
+        return
+    if 'replacement' in spec:
+        os.replace(spec['replacement'], spec['path'])
+    else:
+        os.rename(spec['path'], spec['path'] + '.moved')
+        os.symlink(spec['other'], spec['path'])
 head = ' '.join(args[:2])
 if head == 'images --all':
     print('[]')
@@ -179,6 +192,7 @@ elif args[:1] == ['compose']:
     verb = next((a for a in args if a in ('build', 'run')), None)
     if verb == 'build':
         rewrite_launcher()
+        change_source('build')
         rc = state.get('build_rc', 0)
         if rc:
             sys.exit(rc)
@@ -190,6 +204,7 @@ elif args[:1] == ['compose']:
         state['permission_mode_support'] = state.get('build_permission_mode_support', '1')
         save()
     elif verb == 'run' and any(a.endswith('compose.preflight.yml') for a in args):
+        change_source('preflight')
         spec = state.get('claude_preflight', {})
         sys.stdout.write(spec.get('stdout', ''))
         sys.stdout.flush()
@@ -1216,7 +1231,7 @@ class GitconfigSourceTests(LaunchCase):
         self.append_env(f'GITCONFIG_FILE={gitconfig}')
         result = self.run_c3c(str(self.proj))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('~/.gitconfig の bind 元', result.stderr)
+        self.assertIn('コロンか制御文字', result.stderr)
         self.assert_no_containers()
 
     def test_colon_in_run_dir_stops(self):
@@ -1241,6 +1256,329 @@ class GitconfigSourceTests(LaunchCase):
         for call in self.compose_calls():
             self.assertEqual(call['env']['C3C_GITCONFIG_SOURCE'], str(self.empty()), call['args'])
 
+
+
+# つなぐ場所を書く 4 つの設定 → compose が読む変数（#358・#367・#368）。
+MOUNT_RULE_KEYS = {'EXTRA_MOUNT': 'EXTRA_MOUNT', 'SHARED_MOUNT': 'SHARED_MOUNT', 'SECRETS_DIR': 'SECRETS_DIR',
+                   'GITCONFIG_FILE': 'C3C_GITCONFIG_SOURCE'}
+
+
+class MountSourceRuleTests(LaunchCase):
+    """#358・#367・#368: つなぐ場所の 4 つの設定は、絶対パスか ~/ 始まりだけを認め、検査した実体をそのまま compose に渡す。
+
+    podman-compose は渡された値を compose.yml の置き場（runner）を基準に、.. を文字の上で畳んでつなぎ、無ければ空の
+    ディレクトリを作る。c3c の検査（対象プロジェクトが基準で、symlink をたどる）と読み方が違うと、検査した場所と
+    別の場所が黙ってつながる。
+    """
+
+    def make(self, path, key, mode=0o700):
+        """key の種類に合う対象（GITCONFIG_FILE は通常ファイル、ほかはディレクトリ）を作る。"""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if key == 'GITCONFIG_FILE':
+            path.write_text('[user]\n')
+        else:
+            path.mkdir(mode=mode)
+        return path
+
+    def write_env(self, **settings):
+        lines = [f'CODEX_DIR={self.codex_dir}'] + [f'{key}={value}' for key, value in settings.items()]
+        (self.conf / 'env').write_text('\n'.join(lines) + '\n')
+
+    def key_lines(self, text, kind, key):
+        """kind（ERROR: か WARNING:）で始まり、設定の名前が語として出る行。HOME_MOUNT と HOME_MOUNT_RO を分ける。"""
+        return [line for line in text.splitlines()
+                if line.startswith(kind) and re.search(rf'(?<![A-Z_]){key}(?![A-Z_])', line)]
+
+    def assert_error_line(self, text, key, expect):
+        lines = self.key_lines(text, 'ERROR:', key)
+        self.assertTrue(any(expect in line for line in lines), f'{key} と {expect!r} のある ERROR の行が無い:\n{text}')
+
+    def assert_stops(self, key, value, expect, shell=False, **kwargs):
+        """起動も --check も、同じ ERROR の行に設定の名前と expect を出して止まる。shell ならシェル環境だけに書く。"""
+        if shell:
+            self.write_env()
+            kwargs['env_extra'] = dict(kwargs.get('env_extra') or {}, **{key: str(value)})
+        else:
+            self.write_env(**{key: value})
+        result = self.run_c3c(str(self.proj), **kwargs)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_no_containers()
+        self.assert_error_line(result.stderr, key, expect)
+        result = self.run_c3c('--check', str(self.proj), **kwargs)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('→ 結果: FAIL', result.stdout)
+        self.assert_error_line(result.stdout, key, expect)
+
+    def assert_passes_check(self):
+        result = self.run_c3c('--check', str(self.proj))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('→ 結果: FAIL', result.stdout)
+        return result
+
+    def mounted(self, key, result=None, **kwargs):
+        """起動して、compose の本起動に渡った値を返す。"""
+        result = result or self.run_c3c(str(self.proj), **kwargs)
+        return self.assert_single_run(result)['env'][MOUNT_RULE_KEYS[key]]
+
+    def make_dotdot(self, base, key):
+        """symlink の後の .. で、たどった先（phys/target）と文字で畳んだ先（target）が分かれる値を作る。"""
+        (base / 'phys' / 'in').mkdir(parents=True)
+        (base / 'link').symlink_to(base / 'phys' / 'in')
+        real = self.make(base / 'phys' / 'target', key)
+        return f'{base}/link/../target', real, base / 'target'
+
+    def test_non_absolute_values_stop(self):
+        for key in MOUNT_RULE_KEYS:
+            base = self.root / f'rel-{key}'
+            for place in (self.proj, self.root, self.runner):
+                self.make(place / f'rel-{key}', key)
+            self.assertTrue(base.exists())
+            for value in (f'./rel-{key}', f'../rel-{key}', '.', '..', f'rel-{key}', '~', '~root/x'):
+                with self.subTest(key=key, value=value):
+                    self.assert_stops(key, value, '絶対パスか ~/ 始まり')
+
+    def test_missing_values_stop_and_create_nothing(self):
+        dangling = self.root / 'dangling'
+        dangling.symlink_to(self.root / 'nowhere')
+        plain = self.root / 'plain'
+        plain.write_text('')
+        for key in MOUNT_RULE_KEYS:
+            for value in (self.root / 'missing', dangling, plain / 'x'):
+                with self.subTest(key=key, value=value.name):
+                    self.assert_stops(key, value, '見つかりません')
+                    self.assertFalse((self.root / 'missing').exists())
+                    self.assertFalse((self.root / 'nowhere').exists())
+                    self.assertTrue(plain.is_file())
+
+    def test_wrong_kind_stops(self):
+        directory = self.root / 'a-dir'
+        directory.mkdir(mode=0o700)
+        plain = self.root / 'a-file'
+        plain.write_text('')
+        for key, value in (('GITCONFIG_FILE', directory), ('SECRETS_DIR', plain), ('SHARED_MOUNT', plain)):
+            with self.subTest(key=key):
+                self.assert_stops(key, value, '見つかりません')
+
+    def test_extra_mount_accepts_any_existing_kind(self):
+        directory = self.root / 'a-dir'
+        directory.mkdir()
+        plain = self.root / 'a-file'
+        plain.write_text('')
+        for value in (str(directory), str(plain), '/dev/null'):
+            with self.subTest(value=value):
+                self.write_env(EXTRA_MOUNT=value)
+                self.assertEqual(self.mounted('EXTRA_MOUNT'), value)
+                self.assert_passes_check()
+
+    def test_compose_gets_the_checked_path(self):
+        for key in MOUNT_RULE_KEYS:
+            base = self.root / f'cp-{key}'
+            target = self.make(base / 'x', key)
+            self.make(self.home / f'in-home-{key}', key)
+            (base / 'sym').symlink_to(target)
+            dotdot, _, _ = self.make_dotdot(base, key)
+            values = [str(target), f'~/in-home-{key}', str(base / 'sym'), f'{base}//x', dotdot]
+            if key != 'GITCONFIG_FILE':
+                values.append(f'~/in-home-{key}/')
+            for value in values:
+                with self.subTest(key=key, value=value.replace(str(self.root), '')):
+                    self.write_env(**{key: value})
+                    given = self.mounted(key)
+                    written = str(self.home) + value[1:] if value.startswith('~/') else value
+                    self.assertEqual(given, os.path.realpath(written))
+                    # podman-compose の読み方（runner を基準に、.. を文字で畳む）でも、同じ場所のまま。
+                    self.assertEqual(os.path.realpath(given), given)
+                    self.assertEqual(os.path.abspath(os.path.join(self.runner, os.path.expanduser(given))), given)
+                    self.assertNotRegex(given, r'[:\x00-\x1f\x7f]')
+
+    def test_warns_when_the_previous_target_differs(self):
+        for key in MOUNT_RULE_KEYS:
+            for case in ('exists', 'missing', 'same'):
+                base = self.root / f'warn-{key}-{case}'
+                value, real, folded = self.make_dotdot(base, key)
+                if case == 'exists':
+                    self.make(folded, key)
+                elif case == 'same':
+                    folded.symlink_to(real)
+                with self.subTest(key=key, case=case):
+                    self.write_env(**{key: value})
+                    launched = self.run_c3c(str(self.proj))
+                    self.assertEqual(self.mounted(key, launched), str(real))
+                    for text in (launched.stderr, self.assert_passes_check().stdout):
+                        lines = self.key_lines(text, 'WARNING:', key)
+                        if case == 'same':
+                            self.assertEqual(lines, [])
+                        else:
+                            self.assertEqual(len(lines), 1, text)
+                            self.assertIn(f'（{real}）', lines[0])
+                            self.assertIn(f' {folded} ', lines[0])
+                    if case == 'missing':
+                        self.assertFalse(os.path.lexists(folded))
+            with self.subTest(key=key, case='no dotdot'):
+                plain_link = self.root / f'plain-link-{key}'
+                plain_link.symlink_to(real)
+                self.write_env(**{key: plain_link})
+                launched = self.run_c3c(str(self.proj))
+                self.assertEqual(self.mounted(key, launched), str(real))
+                self.assertEqual(self.key_lines(launched.stderr, 'WARNING:', key), [])
+                self.assertEqual(self.key_lines(self.assert_passes_check().stdout, 'WARNING:', key), [])
+
+    def test_bad_real_name_stops(self):
+        for key in MOUNT_RULE_KEYS:
+            base = self.root / f'bad-{key}'
+            self.make(base / 'nl', key)  # 末尾の改行を落とすと、こちらにつながる
+            for label, name in (('colon', 'a:b'), ('trailing newline', 'nl\n'), ('tab', 'a\tb')):
+                with self.subTest(key=key, name=label):
+                    link = base / ('link-' + label.replace(' ', '-'))
+                    link.symlink_to(self.make(base / name, key))
+                    self.assert_stops(key, link, 'コロンか制御文字')
+
+    def test_source_that_vanishes_with_the_resolver_stops(self):
+        # /proc/self は見るプロセスごとに実体が違い、解決した realpath と一緒に消える。
+        for key, value in (('EXTRA_MOUNT', '/proc/self'), ('GITCONFIG_FILE', '/proc/self/status')):
+            with self.subTest(key=key):
+                self.assert_stops(key, value, '解決できません')
+
+    def test_home_with_ampersand(self):
+        # bash 5.2 以降の ${v/#\~\//$HOME/} は、HOME の中の & を ~/ に置き換える。
+        home = self.root / 'h&me'
+        (home / '.claude').mkdir(parents=True)
+        (home / '.claude.json').write_text('{}')
+        for key in MOUNT_RULE_KEYS:
+            with self.subTest(key=key):
+                target = self.make(home / f'x-{key}', key)
+                self.write_env(**{key: f'~/x-{key}'})
+                self.assertEqual(self.mounted(key, env_extra={'HOME': str(home)}), str(target))
+
+    def test_empty_and_unset_are_unchanged(self):
+        for key in MOUNT_RULE_KEYS:
+            for label, settings in (('empty', {key: ''}), ('unset', {})):
+                with self.subTest(key=key, case=label):
+                    self.write_env(**settings)
+                    given = self.mounted(key)
+                    if key == 'GITCONFIG_FILE':
+                        self.assertEqual(given, str(self.runner / 'empty.gitconfig'))
+                    else:
+                        self.assertIn(given, (None, ''))
+
+    def test_shell_environment_values_follow_the_same_rule(self):
+        for key in MOUNT_RULE_KEYS:
+            base = self.root / f'sh-{key}'
+            for place in (self.proj, self.root, self.runner):
+                self.make(place / f'rel-{key}', key)
+            dotdot, real, _ = self.make_dotdot(base, key)
+            with self.subTest(key=key, value='rel'):
+                self.assert_stops(key, f'rel-{key}', '絶対パスか ~/ 始まり', shell=True)
+            with self.subTest(key=key, value='dotdot'):
+                self.write_env()
+                self.assertEqual(self.mounted(key, env_extra={key: dotdot}), str(real))
+                result = self.run_c3c('--check', str(self.proj), env_extra={key: dotdot})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_realpath_failure_stops(self):
+        shim = self.bin / 'realpath'
+        shim.write_text('#!/bin/sh\nold=\nlast=\nfor a in "$@"; do [ "$a" = -e ] && old=1; last=$a; done\n'
+                        'case "$old$last" in 1*/rpfail-*) exit 1 ;; esac\n'
+                        f'exec {shlex.quote(shutil.which("realpath"))} "$@"\n')
+        shim.chmod(0o755)
+        for key in MOUNT_RULE_KEYS:
+            with self.subTest(key=key):
+                self.assert_stops(key, self.make(self.root / f'rpfail-{key}', key), '解決できません')
+
+    def test_check_reports_every_failing_setting(self):
+        self.write_env(**{key: 'rel' for key in MOUNT_RULE_KEYS})
+        result = self.run_c3c('--check', str(self.proj))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('→ 結果: FAIL', result.stdout)
+        for key in MOUNT_RULE_KEYS:
+            self.assert_error_line(result.stdout, key, '絶対パスか ~/ 始まり')
+        result = self.run_c3c(str(self.proj))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_no_containers()
+        (line,) = [line for line in result.stderr.splitlines() if line.startswith('ERROR:')]
+        self.assertIn('GITCONFIG_FILE=rel は絶対パスか ~/ 始まり', line)
+
+    def test_spelled_variables_are_not_inherited(self):
+        # 検査の前の綴りを残す内部の変数を、起動した人のシェル環境から受け継がない。
+        (self.home / 'data').mkdir()
+        (self.home / 'vault').mkdir()
+        self.write_env(HOME_MOUNT='~/data')
+        result = self.run_c3c(str(self.proj), env_extra={'SECRETS_DIR_SPELLED': '/'})
+        self.assert_single_run(result)
+        self.write_env(SHARED_MOUNT_HOME_ALIAS='1')
+        result = self.run_c3c(str(self.proj), env_extra={'SHARED_MOUNT_SPELLED': str(self.home / 'vault')})
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_no_containers()
+        self.assert_error_line(result.stderr, 'SHARED_MOUNT_HOME_ALIAS', '存在する SHARED_MOUNT')
+
+    # --- 検査の後、コンテナの起動までに場所が変わる ---------------------------
+
+    def assert_changed_after_check(self, result, key):
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_error_line(result.stderr, key, '検査の後に')
+        self.assertEqual(self.main_runs(), [])
+        # 本起動の直前で止まっても、起動の身元情報のファイルを残さない。
+        store = self.state_dir / 'launch-identity'
+        self.assertEqual([p for p in store.rglob('*') if not p.is_dir()], [])
+
+    def test_source_removed_after_the_check_stops(self):
+        # 前の版がビルドの文脈に残したファイルは、検査の後に c3c 自身が消す。
+        stale = self.runner / '.build-context' / self.project_name() / 'copilot-version.txt'
+        for key in ('EXTRA_MOUNT', 'GITCONFIG_FILE'):
+            with self.subTest(key=key):
+                stale.parent.mkdir(parents=True, exist_ok=True)
+                stale.write_text('stale\n')
+                self.write_env(**{key: stale})
+                result = self.run_c3c('-b', str(self.proj))
+                self.assert_changed_after_check(result, key)
+                self.assertEqual(self.compose_calls('run'), [])
+                self.assertFalse(stale.exists())
+
+    def change_during(self, key, when):
+        base = self.root / f'during-{key}-{when}-{time.monotonic_ns()}'
+        target = self.make(base / 'target', key)
+        other = self.make(base / 'other', key)
+        self.state['change_source'] = {'when': when, 'path': str(target), 'other': str(other)}
+        self.write_env(**{key: target})
+
+    def test_source_replaced_during_the_build_stops(self):
+        for gate in (False, True):
+            if gate:
+                self.use_claude_gate()
+            for key in MOUNT_RULE_KEYS:
+                with self.subTest(key=key, gate=gate):
+                    self.change_during(key, 'build')
+                    result = self.run_c3c('-b', str(self.proj))
+                    self.assertEqual(len(self.compose_calls('build')), 1)
+                    self.assert_changed_after_check(result, key)
+                    self.assertEqual(self.compose_calls('run'), [])
+
+    def test_source_replaced_during_the_gate_stops(self):
+        self.use_claude_gate()
+        for key in MOUNT_RULE_KEYS:
+            with self.subTest(key=key):
+                self.change_during(key, 'preflight')
+                result = self.run_c3c(str(self.proj))
+                self.assertEqual(len(self.preflight_calls()), 1, result.stderr)
+                self.assert_changed_after_check(result, key)
+
+    def test_rewritten_source_at_the_same_place_is_accepted(self):
+        # git config --global などは、同じ場所へ新しいファイルを mv で置き直す。場所は同じなので止めない。
+        gitconfig = self.make(self.root / 'host.gitconfig', 'GITCONFIG_FILE')
+        replacement = self.root / 'host.gitconfig.lock'
+        replacement.write_text('[user]\n\tname = y\n')
+        self.state['change_source'] = {'when': 'build', 'path': str(gitconfig), 'replacement': str(replacement)}
+        self.write_env(GITCONFIG_FILE=gitconfig)
+        result = self.run_c3c('-b', str(self.proj))
+        self.assertEqual(self.mounted('GITCONFIG_FILE', result), str(gitconfig))
+        self.assertFalse(replacement.exists())
+
+    def test_launcher_path_with_leading_double_slash(self):
+        # bash の pwd -P は先頭の // を残す。4 つとも未設定なら、同梱の空ファイルの綴りで起動を止めない。
+        self.write_env()
+        result = self.run_entry('/' + str(self.c3c), str(self.proj))
+        self.assert_single_run(result)
 
 
 class LegacyStateLaunchTests(LaunchCase):

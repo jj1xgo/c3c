@@ -1562,18 +1562,22 @@ class MountSourceRuleTests(LaunchCase):
         self.assertLessEqual(OTHER_COMPOSE_NAMES & allowed, NOT_A_PATH)
 
     def test_every_mount_setting_stops_on_relative_and_missing(self):
-        # 同じ実物を、絶対パスで書けば通り、相対パスで書けば止まる。止まる理由は形だけになる（設定を足して make() の
-        # 種類を合わせ忘れると、絶対パスのほうが落ちる）。
+        # 同じ実物を、絶対パスで書けば起動も --check も通り、.. の無い相対パスで書けば止まる。止まる理由は相対である
+        # ことだけになる（設定を足して make() の種類を合わせ忘れると、絶対パスのほうが落ちる）。HOME_MOUNT と
+        # HOME_MOUNT_RO は HOME の下しか認めないので、対象プロジェクトを HOME の下へ移し、その中に実物を置く。
+        self.proj = self.proj.rename(self.home / 'proj')
+        self.conf = self.proj / '.c3c'
         missing = self.home / 'missing'
         for key in sorted(set(MOUNT_SETTINGS.values())):
-            target = self.make(self.home / f'target-{key}', key)
-            relative = os.path.relpath(target, self.proj)
-            self.assertTrue((self.proj / relative).samefile(target))
+            target = self.make(self.proj / f'target-{key}', key)
             with self.subTest(key=key, value='absolute'):
                 self.write_env(**{key: target})
+                self.assert_single_run(self.run_c3c(str(self.proj)))
                 self.assert_passes_check()
             with self.subTest(key=key, value='relative'):
-                self.assert_stops(key, relative, '絶対パス')
+                self.assert_stops(key, target.name, '絶対パス')
+            with self.subTest(key=key, value='relative with ..'):
+                self.assert_stops(key, f'../proj/{target.name}', '絶対パス')
             with self.subTest(key=key, value='missing'):
                 self.assert_stops(key, missing, '')
                 self.assertFalse(os.path.lexists(missing))

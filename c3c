@@ -164,12 +164,13 @@ COMPOSE_OVERRIDE_ARGS=()
 # 替える。LC_ALL は env で sed にだけ渡し、c3c の変数には代入しない（readonly でも止まらない）。
 # sed は GNU に限らない（BusyBox でも同じ結果にする）。-z や、式の中の \x80 の読み方のような GNU だけの機能を使わず、
 # バイトそのものを printf で作って渡す（$'…[\x80-…]…' の形は、tests/test_c3c_internal_names.py が読めないので使わない）。
+# 引数でなく -f で渡すのは、bash 5.2 の xtrace が引数のバイトをそのまま書き、bash -x c3c の出力が UTF-8 でなくなるため。
 # sed が失敗したら、bash だけで替えて出す。整形の失敗で、警告だけの所が止まったり、止まる理由が消えたりしないように
 # するため。この控えで必ず替わるのは改行と ASCII の制御文字だけで、ほかは親のロケールで変わる（U+0085 などが残るか、
 # 日本語の一部が ? になる）。sed が途中まで出してから失敗すると、同じ行が 2 回出る。
 print_guard_lines() {
   printf '%s\n' "${@//$'\n'/?}" \
-    | env LC_ALL=C sed -E "$(printf 's/[[:cntrl:]]|\302[\200-\237]|\342\200[\250\251]/?/g')" 2>/dev/null \
+    | env LC_ALL=C sed -E -f <(printf 's/[[:cntrl:]]|\302[\200-\237]|\342\200[\250\251]/?/g\n') 2>/dev/null \
     || printf '%s\n' "${@//[[:cntrl:]]/?}"
 }
 # fail-closed 終端の共通化。通常起動: 従来と同一（stderr へ全行出力し exit 1）。

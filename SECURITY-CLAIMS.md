@@ -90,7 +90,7 @@ c3c が比べる `CODEX_HOME` は c3c を起動したシェル環境の値だけ
 設定ディレクトリの中のほかの項目（`skills` など）が `CODEX_DIR` の中への symlink のときの実体は比べない。
 重なりはパスで比べ、同一の実体（`-ef`）は Codex の設定ディレクトリと `~/.claude`（`CLAUDE_CONFIG_DIR` を設定したら、その下の `.claude` と元の `~/.claude`）そのものだけを比べるので、bind mount の別名を通した包含と、ほかの相手の別名は見えない。比べるのは 1 回の起動が検査のときに読んだ値どうしだけで、別の起動の設定との重なりは見ない。
 
-**根拠**: `c3c` の `guard_codex_dir()`、`compose.yml` のマウント。
+**根拠**: `c3c` の `guard_codex_dir()`・`guard_codex_dir_overlaps()`（重なり）・`guard_mount_source_mids()`（途中の段）、`compose.yml` のマウント。
 
 **再確認契機**: 認証・設定の全面分離、home の指定方法、CLI の認証保存方式、共有マウントの変更時。
 

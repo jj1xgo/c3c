@@ -2836,6 +2836,39 @@ class MountSourceStepTests(RwLaunchCase):
                 self.assert_stops(self.step_text('ERROR', '作業ディレクトリ', step, '基点の .claude', self.home / '.claude'),
                                   env_extra=env, target=target, cwd=self.home)
 
+    def test_clean_missing_checks_the_given_path(self):
+        # --clean-missing を足しても、渡されたパスのまま調べる（着いた先の絶対パスに替えると、通った道が分からなくなる）。
+        self.reset()
+        step = self.link(self.home / '.claude' / 'step', self.directory(self.outside / 'sub'))
+        self.link(self.home / 'link', step)
+        proj = self.outside / 'proj'
+        self.directory(proj / '.c3c')
+        for name in ('codex-version.txt', 'node-version.txt'):
+            shutil.copy(self.conf / name, proj / '.c3c')
+        through = f'{self.home}/link/../proj'
+        found = self.step_text('ERROR', '作業ディレクトリ', step, '基点の .claude', self.home / '.claude')
+        unknown = f'ERROR: 作業ディレクトリ（{proj}）へ向かう途中の symlink を調べられません（CDPATH を'
+        cdpath = {'CDPATH': f'{self.home}/../outside'}
+        missing = str(self.root / 'missing')
+        # 渡すパス、環境、出るべき ERROR の行の数（文ごと）、対象の数、FAIL の数
+        for case, args, env, lines, targets, fails in (
+                ('step', [through], None, {found: 1}, 1, 1),
+                ('CDPATH', ['proj'], cdpath, {unknown: 1}, 1, 1),
+                ('same place, two paths', [str(proj), through], None, {found: 1}, 2, 1),
+                ('same place, two paths, reversed', [through, str(proj)], None, {found: 1}, 2, 1),
+                ('with a missing path', [missing, through], None, {found: 1}, 1, 1),
+                ('no step', [str(proj)], None, {}, 1, 0)):
+            with self.subTest(case=case):
+                result = self.run_c3c('--check', '--clean-missing', *args, env_extra=env)
+                out = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1 if fails else 0, out)
+                self.assertIn(f'検査対象: {targets} プロジェクト', out)
+                self.assertIn(f'FAIL: {fails}\n', out)
+                self.assertEqual(len(self.error_lines(out)), sum(lines.values()), out)
+                for needle, count in lines.items():
+                    self.assertEqual(sum(needle in line for line in self.error_lines(out)), count, out)
+        self.assert_no_containers()
+
     def test_step_passed_twice_is_reported_once(self):
         self.directory(self.proj / 'd')
         self.directory(self.outside / 'data')

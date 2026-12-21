@@ -63,7 +63,7 @@ export -n \
   codex_value combined comp config_rc content_hash create created credentials credentials_mids cur current_hash \
   current_ref d dir dir_forms dir_ids dir_mids entry_rc exists_rc expected export_dir_perm extra f fail fail_names \
   fallback fetch_rc file files fixed form forms_rc found fp fp_desc fp_json from_ledger from_ledger_flags \
-  gh_meta grep_rc grep_status hash home home_target hops host_codex_home host_home i id \
+  gh_meta given_paths grep_rc grep_status hash home home_target hops host_codex_home host_home i id \
   identity_store image_args image_check_tmp image_desc image_exists_rc image_json image_rc img_desc info \
   info_prefix input item key kind label launcher_dir launcher_path layout ledger_fd ledger_tmp leftover \
   leftover_bytes legacy_path line link links mcp_config mcp_confirm mid mine n name new new_path next nf_key \
@@ -4081,12 +4081,15 @@ run_check_mode() (
     removed_setting_rc=1
   fi
 
-  local image_rc=0 image_check_tmp d normalized project_count=0
+  local image_rc=0 image_check_tmp d normalized project_count=0 i
+  local -a found=()
   local -a image_args=(--ledger "$CC_LEDGER_FILE")
   # cwd が削除済みで絶対パスに解決できない相対の対象（「.」「..」等。#122）。ヘルパーへ渡すと
   # 全体が拒否されて他の対象の診断まで消え、FAIL も二重になるので、ヘルパーからは外し、
   # check_one_project の 1 行に任せる（#126）。
   local -a unresolved=()
+  # ヘルパーへ渡したパス（"$@" と同じ並び。外した対象は空）。清掃の後に、渡された綴りへ戻すのに使う。
+  local -a given_paths=()
   if command -v python3 >/dev/null 2>&1 && [[ -f "$RUN_DIR/project-images.py" ]]; then
     image_check_tmp=$(mktemp -d /tmp/cc-project-images.XXXXXX) || return 1
     trap 'rm -rf -- "$image_check_tmp"' EXIT
@@ -4103,6 +4106,7 @@ run_check_mode() (
           normalized=${normalized%.}
           if [[ "$normalized" != /* ]]; then
             unresolved+=("$d")
+            given_paths+=("")
             continue
           fi
         elif [[ "$d" == /* ]]; then
@@ -4112,6 +4116,7 @@ run_check_mode() (
         fi
       fi
       image_args+=("--project=$normalized")
+      given_paths+=("$normalized")
       project_count=$((project_count + 1))
     done
     # 引数があって全部を外した場合はヘルパーを呼ばない（引数なしだと台帳全体の診断になるため）。
@@ -4135,8 +4140,25 @@ for row in data["paths"]:
     if state == "directory":
         sys.stdout.buffer.write(path.encode(sys.getfilesystemencoding(), "surrogateescape") + b"\0")
 ' "$image_check_tmp/result.json" > "$image_check_tmp/directories"; then
-          mapfile -d '' -t targets < "$image_check_tmp/directories"
+          mapfile -d '' -t found < "$image_check_tmp/directories"
+          targets=()
           from_ledger_flags=()
+          if [[ $# -eq 0 ]]; then
+            targets=("${found[@]}")
+          else
+            # 残った対象は、渡された綴りのまま診断する。着いた先の絶対パスに替えると、cd が通った道の検査
+            # （cd_route()）が起動のときと変わる。同じ場所を指す綴りが 2 つ以上あれば、どれも診断する。
+            i=0
+            for d in "$@"; do
+              for normalized in "${found[@]}"; do
+                if [[ "$normalized" == "${given_paths[i]}" ]]; then
+                  targets+=("$d")
+                  break
+                fi
+              done
+              i=$((i + 1))
+            done
+          fi
           for d in "${targets[@]}"; do from_ledger_flags+=(0); done
           # 置き換えで外した対象が消えないよう戻す（対象ごとの FAIL は check_one_project が出す）
           for d in "${unresolved[@]}"; do
@@ -4159,7 +4181,7 @@ for row in data["paths"]:
 
   local pass=0 warn=0 fail=0
   local -a fail_names=()
-  local i dir from_ledger rc
+  local dir from_ledger rc
   for i in "${!targets[@]}"; do
     dir="${targets[$i]}"
     from_ledger="${from_ledger_flags[$i]}"

@@ -32,9 +32,10 @@ export -n BASHOPTS
 set +o emacs +o errtrace +o functrace +o histexpand +o history +o keyword +o monitor +o noclobber +o noglob +o nolog +o notify +o physical +o privileged +o vi
 shopt -u array_expand_once assoc_expand_once autocd bash_source_fullpath cdable_vars cdspell checkhash checkjobs direxpand dirspell dotglob execfail expand_aliases extdebug extglob failglob globstar gnu_errfmt histappend histreedit histverify huponexit inherit_errexit lastpipe lithist localvar_inherit localvar_unset mailwarn no_empty_cmd_completion nocaseglob nocasematch noexpand_translation nullglob progcomp_alias shift_verbose varredir_close xpg_echo 2>/dev/null || true
 # 起動の前（BASH_ENV など）に同じ名前の配列や名前参照が在ると、下の declare -A GUARD_PASSED=() が型を変えられずに
-# 止まるか、参照先の変数を消す。名前参照なら参照先でなくそれ自身を消し、残った変数も消してから使う。
-unset -n GUARD_PASSED
-unset -v GUARD_PASSED
+# 止まるか、参照先の変数を消す。名前参照なら参照先でなくそれ自身を消し、残った変数も消してから使う。ほかの 4 つも、
+# 名前参照のままだと、下の export -n や検査の中の unset が、参照先（利用者の設定など）の export か値を落とす。
+unset -n GUARD_PASSED EXTRA_MOUNT_SPELLED WORKING_DIR_ROUTE rw_areas rw_warn_areas
+unset -v GUARD_PASSED EXTRA_MOUNT_SPELLED WORKING_DIR_ROUTE rw_areas rw_warn_areas
 # 親が c3c の内部の変数と同じ名前（例: name・BUILD）を export していると、bash はその export を残し、関数の
 # local も受け継ぐので、c3c が入れた値が子に出る（#292）。最初の代入より前に、内部の変数の名前の export を外す。
 # 一覧は「c3c が代入していて export していない名前」全部（上がグローバル〈大文字始まり〉、下がそれ以外。それぞれ
@@ -49,28 +50,28 @@ export -n \
   CLAUDE_PROJECT_APPROVAL_RECORD CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL CLAUDE_PROJECT_AUDIT_PROTOCOL_VERSION \
   CLAUDE_PROJECT_COUNT CLAUDE_PROJECT_DISPLAY CLAUDE_PROJECT_GATE CLAUDE_PROJECT_HASH \
   CLAUDE_PROJECT_PREFLIGHT_TMP CLEAN CLEAN_MISSING CODEX_DIR_SPELLED COMPOSE_OVERRIDE_ARGS ENV_FILE \
-  ENV_FILE_ALLOWED_KEYS EXTRA_MOUNT_KIND GUARD_PASSED IMAGE_LAYOUT_LABEL IMAGE_LAYOUT_VERSION IMAGE_MAX_AGE_DAYS IMAGE_NAME IMAGE_PRESENT \
+  ENV_FILE_ALLOWED_KEYS EXTRA_MOUNT_KIND EXTRA_MOUNT_SPELLED GUARD_PASSED IMAGE_LAYOUT_LABEL IMAGE_LAYOUT_VERSION IMAGE_MAX_AGE_DAYS IMAGE_NAME IMAGE_PRESENT \
   LAUNCH_IDENTITY_CREATING LAUNCH_IDENTITY_DIR MAIN_RUN_CONTAINER_NAME MCP_APPROVAL_RECORD MCP_APPROVAL_STORE \
   MCP_CURRENT_HASH MCP_STATE MCP_STDIO_JSON POSITIONAL_ARGS PROJECT_CONFIG_SNAPSHOT_AT_LOAD PROJECT_CONF_DIR \
   PROJECT_CONF_LEGACY_NAME PROJECT_CONF_NEW_NAME PROJECT_NAME REMOVED_CODEX_HOST_PLUGINS_MESSAGE RUN_DIR \
-  RUN_IMAGE_PIN_ARGS RW_MOUNT_SOURCE_KEYS SECRETS_DIR_SPELLED SHARED_MOUNT_SPELLED WORKING_DIR \
+  RUN_IMAGE_PIN_ARGS RW_MOUNT_SOURCE_KEYS SECRETS_DIR_SPELLED SHARED_MOUNT_SPELLED WORKING_DIR WORKING_DIR_ROUTE \
   _chp_line _hm_forms _hm_mids _hm_source _hm_spelled _hm_target _lef_file _lef_ignored _lef_key _lef_line \
   _legacy_vars_found _lek_new _lek_old _lek_pair _lek_rc _li_reason _li_sources _lv \
-  _ms_real _ms_spelled a age agents_path alias \
-  approval_store arg argc args auth_json_perm b bad base boundary_keys_found build_epoch c candidate candidates \
+  _ms_real _ms_spelled age agents_path alias \
+  approval_store arg argc args auth_json_perm bad base boundary_keys_found build_epoch c candidate candidates \
   cfg cfg_real chain check_paths codex_cachebust codex_dir_logical codex_dir_perm codex_dir_real codex_homes codex_real_msg \
   codex_value combined comp config_rc content_hash create created credentials credentials_mids cur current_hash \
   current_ref d dir dir_forms dir_ids dir_mids entry_rc exists_rc expected export_dir_perm extra f fail fail_names \
   fallback fetch_rc file files fixed form forms_rc found fp fp_desc fp_json from_ledger from_ledger_flags \
   gh_meta grep_rc grep_status hash home home_target hops host_codex_home host_home i id \
   identity_store image_args image_check_tmp image_desc image_exists_rc image_json image_rc img_desc info \
-  info_prefix inner input item key kind label launcher_dir launcher_path layout ledger_fd ledger_tmp leftover \
+  info_prefix input item key kind label launcher_dir launcher_path layout ledger_fd ledger_tmp leftover \
   leftover_bytes legacy_path line link links mcp_config mcp_confirm mid mine n name new new_path next nf_key \
-  node_value normalized now old origin_text other other_real out outer override own p pair part parts pass path phase \
+  node_value normalized now old origin_text other other_real out override own p pair part parts pass path phase \
   pin_file preference_store project project_confirm project_count project_err project_hash project_out project_rc \
   protected protected_mids pwd_attrs pwd_probe q_new q_old rand rc real real_home real_relative recorded recorded_base_image \
   recorded_hash recorded_ref ref relative removed_setting_rc repo resolve_rc resolved rest ro_source ro_spelled \
-  ro_target run_rc rw_source rw_spelled rw_target secret_file secret_file_perm secrets_dir_perm shown sibling snapshot \
+  ro_target run_rc rw_areas rw_source rw_spelled rw_target rw_warn_areas secret_file secret_file_perm secrets_dir_perm shown sibling snapshot \
   source source_path spelled stamp stdio_json summary_lines support tail target targets tmp unresolved usage v \
   v_layout v_managed v_mode value vbi_kind vbi_path vbi_rc vbi_target want warn warn_prefix wd what word y
 trap 'exit 1' INT
@@ -162,7 +163,8 @@ CHECK_HAS_WARN=0
 COMPOSE_OVERRIDE_ARGS=()
 
 # 値が設定されていて、その検査を最後まで通った設定の名前（添字。値は 1）。guard_gitconfig_file()・guard_secrets_dir()・
-# guard_codex_dir()・guard_agents_dir()・guard_claude_json() が、成功して返る直前に自分の名前を足す。--check は検査が
+# guard_codex_dir()・guard_extra_mount()・guard_shared_mount()・guard_agents_dir()・guard_claude_json() が、成功して返る直前に
+# 自分の名前を足す。--check は検査が
 # 失敗しても次へ進むので、後の重なりの検査が、失敗した設定の値を比べて同じ失敗を別の文で繰り返さないために見る。
 # --check は check_one_project() の冒頭でプロジェクトごとに空にする。
 declare -A GUARD_PASSED=()
@@ -641,6 +643,33 @@ clean_project() {
   podman image prune -f
 }
 
+# $1 への論理的な cd が実際に通る道を、絶対パスで出す（末尾に改行と番兵 . を付ける）。.. を綴りの上で畳んだ先に
+# 入れれば、その綴り（pwd -L）。入れなければ、書かれた綴りのまま（bash は POSIX モードでないとき綴りのまま入り直し、
+# そのときの pwd -L は、通った symlink の無い実体を返す。POSIX モードの cd は入り直さないので、それで分ける）。
+# cd が CDPATH を探す相対パスでは、どの候補をどちらの形で通ったかを後から決められない（入り直しは候補ごとに起き、
+# 別の候補が同じ場所に着くこともある）。入り直しが起きるのは .. があるときだけなので、CDPATH か行き先の綴りに .. があれば rc 1。
+# 書かれた綴りが、cd の入る場所と同じでないときも、道が分からないので rc 1。
+# CDPATH の候補の ~ と ~/… は HOME で見る。~- などのほかの形は、展開した先を決めつけずに rc 1。
+cd_route() {
+  # $2 は、cd が行き先として読む綴り。cd - は OLDPWD へ同じ決まりで入る（cd には - のまま渡す。空の OLDPWD は cd "" と違う）。
+  if [[ "$1" == - ]]; then set -- - "${OLDPWD:-}"; else set -- "$1" "$1"; fi
+  local path="$2" real
+  if [[ -n "${CDPATH:-}" && "$2" != /* && "$2" != . && "$2" != .. && "$2" != ./* && "$2" != ../* ]]; then
+    path="/${CDPATH//:/\/}/$2/"
+    if [[ "$CDPATH" == *'~'* ]]; then path+="$HOME/"; fi  # cd は候補の ~ を展開する
+    if [[ "$path" == */../* || ":$CDPATH" == *:'~'[!:/]* ]]; then return 1; fi
+    (set -o posix; cd -- "$1" >/dev/null 2>&1 && pwd -L && printf .) || return 1
+    return 0
+  fi
+  if (set -o posix; cd -- "$1" >/dev/null 2>&1 && pwd -L && printf .); then return 0; fi
+  if [[ "$path" != /* ]]; then
+    real=$(pwd -L && printf .) || return 1
+    path="${real%$'\n.'}/$path"
+  fi
+  (cd -- "$1" >/dev/null 2>&1 && [[ . -ef "$path" ]]) || return 1
+  printf '%s\n.' "$path"
+}
+
 # 通常は cd + pwd の論理パスで識別する（symlink の綴りを保持する）。削除済みの
 # --clean だけは台帳の完全一致を条件に同じ識別を復元する。実体パスへ変換すると
 # symlink 経由で起動したプロジェクトとは別のハッシュになるため、realpath -ms を使う。
@@ -655,6 +684,7 @@ clean_project() {
 # 末尾が改行のディレクトリを改行の無い同名のディレクトリと取り違えるので、pwd -L の出力の後に番兵を付け、
 # pwd -L が付ける改行 1 つと番兵だけを外す（home_mount_forms() と同じ形）。$PWD は使わない（起動の前
 # 〈BASH_ENV など〉に declare -l などの属性が付いていると、cd の後の値が実際の綴りと変わる）。
+# 途中の段の検査のために、cd が実際に通った道を WORKING_DIR_ROUTE に残す（cd_route()）。
 resolve_project_directory() {
   local input="$1" candidate
   if [[ -z "$input" ]]; then
@@ -666,6 +696,8 @@ resolve_project_directory() {
       guard_fail "ERROR: 現在のディレクトリを特定できないため、相対パスでは対象を解決できません: $input" \
         "対象のディレクトリを絶対パスで指定してください。"
     fi
+    WORKING_DIR_ROUTE=$(cd_route "$input") || WORKING_DIR_ROUTE=""
+    WORKING_DIR_ROUTE=${WORKING_DIR_ROUTE%$'\n.'}
     return 0
   fi
   if [[ $CLEAN -eq 1 && ! -e "$input" ]]; then
@@ -2188,19 +2220,22 @@ guard_plugins_alias() {
 }
 
 # 追加マウント（EXTRA_MOUNT、/data）の参照。任意設定のため未設定時は何もしない。値の決まりは
-# resolve_mount_source()。綴りを読む所は無いので、実体で上書きし、種類を EXTRA_MOUNT_KIND に残す
-# （recheck_mount_sources() が、起動の直前に同じ種類かを見る。シェル環境から受け継がず、export しない）。
+# resolve_mount_source()。実体で上書きし、~/ を展開した綴りを EXTRA_MOUNT_SPELLED に（guard_mount_source_mids() が、
+# 解決の途中の段を見る）、種類を EXTRA_MOUNT_KIND に残す（recheck_mount_sources() が、起動の直前に同じ種類かを見る）。
+# この 2 つはシェル環境から受け継がず、export せず、.c3c/env の許可キーに入れない。
 # 値を読む guard_agents_dir()・guard_home_mounts()・prepare_claude_config_ro() より前に、起動と --check の両方で呼ぶ。
 guard_extra_mount() {
-  unset EXTRA_MOUNT_KIND
+  unset EXTRA_MOUNT_KIND EXTRA_MOUNT_SPELLED
   if [[ -n "${EXTRA_MOUNT:-}" ]]; then
     local _ms_spelled _ms_real
     resolve_mount_source EXTRA_MOUNT any || return 1
+    EXTRA_MOUNT_SPELLED="$_ms_spelled"
     export EXTRA_MOUNT="$_ms_real"
     # どれにも当たらない（この間に消えた）ときは最後の unknown が残り、起動の直前に止まる。
     for EXTRA_MOUNT_KIND in file dir char block fifo socket unknown; do
       if mount_source_has_kind "$EXTRA_MOUNT_KIND" "$EXTRA_MOUNT"; then break; fi
     done
+    GUARD_PASSED[EXTRA_MOUNT]=1
   fi
 }
 
@@ -2218,6 +2253,7 @@ guard_shared_mount() {
     resolve_mount_source SHARED_MOUNT dir || return 1
     SHARED_MOUNT_SPELLED="$_ms_spelled"
     export SHARED_MOUNT="$_ms_real"
+    GUARD_PASSED[SHARED_MOUNT]=1
   fi
 }
 
@@ -2459,19 +2495,16 @@ home_mount_collect() {
   return 1
 }
 
-# 2 つの絶対パスが一致するか、片方がもう片方を含むか。/ はすべてと重なる。
+# 2 つの絶対パスが一致するか、片方がもう片方を含むか。/ はすべてと重なる。この関数と home_mount_contains() は、
+# 変数に受けずに引数を直接比べる（local が失敗すると、別の値を比べた結果が返り、呼び出し側では見分けられない）。
 home_mount_overlap() {
-  local a="$1" b="$2"
-  [[ "$a" == / || "$b" == / ]] && return 0
-  instruction_paths_overlap "${a%/}" "${b%/}"
+  [[ "$1" == / || "$2" == / ]] && return 0
+  instruction_paths_overlap "${1%/}" "${2%/}"
 }
 
 # $1 が $2 と一致するか、$2 を含むか（片方向）。/ はすべてを含む。途中の段の位置との比較に使う。
 home_mount_contains() {
-  local outer="$1" inner="$2"
-  [[ "$outer" == / ]] && return 0
-  outer="${outer%/}"; inner="${inner%/}"
-  [[ "$inner" == "$outer" || "$inner" == "$outer"/* ]]
+  [[ "$1" == / || "${2%/}" == "${1%/}" || "${2%/}" == "${1%/}"/* ]]
 }
 
 # つなぐ場所（HOME_MOUNT・HOME_MOUNT_RO・CODEX_DIR）と重なるかを比べる、守っている場所の一覧を作る。guard_home_mounts() と
@@ -2497,6 +2530,15 @@ collect_home_protected() {
                 "$CLAUDE_CONFIG_BASE_REAL/.claude.json" "${CLAUDE_CONFIG_BASE_HOST%/}/.claude.json"; do
       # .claude.json の検査が失敗したら（--check）、CODEX_DIR とは比べない（同じ失敗を別の文で繰り返さない）。
       [[ "$1" == CODEX_DIR && "$item" == */.claude.json && -z "${GUARD_PASSED[CLAUDE_JSON]:-}" ]] && continue
+      # c3c は基点までと .claude からを 2 回に分けて解決する。つなげて解決できなければ（合わせて symlink が 40 段を超える
+      # など）、基点の綴りと途中の段を先に足し、基点の実体から先を下で足す。
+      if [[ "$item" == "${CLAUDE_CONFIG_BASE_HOST%/}"/* ]] && ! (home_mount_forms "$item"); then
+        home_mount_collect "$label" "$CLAUDE_CONFIG_BASE_HOST" "$1" || return 1
+        credentials+=("${_hm_forms[0]%/}/${item##*/}")
+        credentials_mids+=("${_hm_mids[@]}")
+        path="${_hm_forms[-1]#*|}"
+        item="${path%/}/${item##*/}"
+      fi
       home_mount_collect "$label" "$item" "$1" || return 1
       credentials+=("${_hm_forms[@]}")
       credentials_mids+=("${_hm_mids[@]}")
@@ -2607,6 +2649,148 @@ guard_codex_dir_overlaps() {
   return 0
 }
 
+# コンテナの書ける場所の一覧を作る（#369）。呼び出し側が local -a で宣言した rw_areas（中に途中の段があれば止める場所）と
+# rw_warn_areas（警告する場所）に、<名前>|<実体> を置く。rw_areas の順は、2 つに当たる段でどちらの名前を出すかを決める。
+# 実体は、途中の段と同じ形で比べるよう、home_mount_forms() が出した形にそろえる。検査を通っていない設定は入れない。
+# 基点の .claude は、ディレクトリか、まだ無いときだけ入れる（ほかの形は、prepare_claude_config_ro() が自分の診断で止める）。
+# $1 = HOME_MOUNT の実体（無ければ空）。先に resolve_claude_config_base() を済ませておく。
+collect_rw_areas() {
+  local item base=""
+  local -a _hm_forms=() _hm_mids=()
+  rw_areas=()
+  rw_warn_areas=()
+  if [[ -n "$CLAUDE_CONFIG_BASE_REAL" ]] && dir_or_absent "$CLAUDE_CONFIG_BASE_REAL/.claude"; then
+    base="$CLAUDE_CONFIG_BASE_REAL/.claude"
+  fi
+  for item in "${GUARD_PASSED[CODEX_DIR]:+CODEX_DIR|$CODEX_DIR}" "${base:+基点の .claude|$base}" "${1:+HOME_MOUNT|$1}" \
+              "作業ディレクトリ|$WORKING_DIR" "${GUARD_PASSED[EXTRA_MOUNT]:+EXTRA_MOUNT|$EXTRA_MOUNT}" \
+              "${GUARD_PASSED[SHARED_MOUNT]:+SHARED_MOUNT|$SHARED_MOUNT}"; do
+    [[ -n "$item" ]] || continue
+    _hm_forms=()
+    if ! home_mount_forms "${item#*|}"; then
+      guard_fail "ERROR: ${item%%|*}（${item#*|}）へ向かう途中の symlink を調べられません（symlink のループなど）。起動を中止します。" || return 1
+    fi
+    case "${item%%|*}" in
+      作業ディレクトリ | EXTRA_MOUNT | SHARED_MOUNT) rw_warn_areas+=("${item%%|*}|${_hm_forms[-1]}") ;;
+      *) rw_areas+=("${item%%|*}|${_hm_forms[-1]}") ;;
+    esac
+  done
+}
+
+# $1 がディレクトリか、まだ無いか（先の無い symlink とファイルは偽）。
+dir_or_absent() {
+  [[ -d "$1" || ( ! -e "$1" && ! -L "$1" ) ]]
+}
+
+# つなぐ場所 1 つへ向かう途中の段（symlink か .. で出るディレクトリ）が、コンテナの書ける場所の中にあるかを見る（#369）。
+# コンテナが段を差し替えると、次の起動で別の場所をつなげるため。段を通る順に見て、つなぐ先そのもの、rw_areas の順に比べ、
+# 最初に当たったところで止める（ERROR は 1 行だけ。警告は出さない）。無ければ、rw_warn_areas に当たる段と場所の組ごとに
+# 警告する。「中」には一致を含める。
+# $1 = 表示名、$2 = つなぐ先の実体（書き込みでつなぐ場所だけ。ほかは空）、$3 = 空でなければ、基点の .claude の中の段を警告に
+# 下げる、$4 以降 = 段を調べるパス。先に collect_rw_areas() で rw_areas・rw_warn_areas を作っておく。
+guard_path_mids() {
+  # 値を受け取れなければ、比べずに進まない（呼び出しが || の左なので、set -e では止まらない）。
+  local label="$1" source="$2" warn="$3" path item mid ||
+    guard_fail "ERROR: $1 へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
+  local -a _hm_forms=() _hm_mids=() dir_mids=() own=() ||
+    guard_fail "ERROR: $1 へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
+  shift 3
+  for path in ${source:+"$source"} "$@"; do
+    _hm_forms=()
+    _hm_mids=()
+    if ! home_mount_forms "$path"; then
+      guard_fail "ERROR: $label（$path）へ向かう途中の symlink を調べられません（symlink のループなど）。起動を中止します。" || return 1
+    fi
+    # 1 つ目は、つなぐ先の実体そのもの（比べる相手の側。段は無い）。
+    if [[ -n "$source" ]]; then
+      own=("つなぐ先そのもの|${_hm_forms[-1]}")
+      source=""
+      continue
+    fi
+    for item in "${_hm_mids[@]}"; do
+      # 同じ段を 2 回通っても、出すのは 1 回。
+      for mid in "${dir_mids[@]}"; do [[ "$mid" != "$item" ]] || continue 2; done
+      dir_mids+=("$item")
+    done
+  done
+  for item in "${rw_areas[@]}"; do
+    [[ -n "$warn" && "${item%%|*}" == "基点の .claude" ]] || own+=("$item")
+  done
+  for mid in "${dir_mids[@]}"; do
+    for item in "${own[@]}"; do
+      if home_mount_contains "${item#*|}" "$mid"; then
+        guard_fail "ERROR: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、次の起動で別の場所をつなげます。起動を中止します。" || return 1
+      fi
+    done
+  done
+  own=("${rw_warn_areas[@]}")
+  for item in "${rw_areas[@]}"; do
+    [[ -n "$warn" && "${item%%|*}" == "基点の .claude" ]] && own+=("$item")
+  done
+  for mid in "${dir_mids[@]}"; do
+    for item in "${own[@]}"; do
+      if home_mount_contains "${item#*|}" "$mid"; then
+        guard_warn "WARNING: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、次の起動で別の場所をつなげます。途中の symlink をその外に置くか、設定に実体のパスを書いてください。"
+      fi
+    done
+  done
+  return 0
+}
+
+# HOME_MOUNT・HOME_MOUNT_RO のほかの、つなぐ場所へ向かう途中の段を見る（#369。2 つのキーは guard_home_mounts() が見る）。
+# つなぐ場所を足したら、ここに行を足す。両モードで guard_codex_dir_overlaps() の直後に呼ぶ: 基点と .claude.json の検査の
+# 後で（壊れていれば、その診断を先に出す）、CLAUDE_CONFIG_DIR を実体で上書きする prepare_claude_config_ro() の前
+# （後だと、基点へ向かう段が見えない）。止まる行があっても（--check）、残りの行を続けて見る。
+guard_mount_source_mids() {
+  local item key path source base="" rc=0
+  local -a rw_areas=() rw_warn_areas=() check_paths=()
+  collect_rw_areas "${C3C_HOME_MOUNT_SOURCE:-}" || return 1
+  # 設定名|段を調べる綴りの変数|書き込みでつなぐ場所なら、つなぐ先の実体の変数
+  for item in "CODEX_DIR|CODEX_DIR_SPELLED|CODEX_DIR" "SECRETS_DIR|SECRETS_DIR_SPELLED|" "AGENTS_DIR|AGENTS_DIR_SPELLED|" \
+              "GITCONFIG_FILE|GITCONFIG_FILE|" "EXTRA_MOUNT|EXTRA_MOUNT_SPELLED|EXTRA_MOUNT" \
+              "SHARED_MOUNT|SHARED_MOUNT_SPELLED|SHARED_MOUNT"; do
+    key="${item%%|*}"; source="${item##*|}"; path="${item#*|}"; path="${path%|*}"
+    [[ -n "${GUARD_PASSED[$key]:-}" ]] || continue
+    guard_path_mids "$key" "${source:+${!source}}" "" "${!path}" || rc=1
+  done
+  # WORKING_DIR は cd が入り直したときに実体になるので、cd が通った道のほうを調べる。
+  if [[ -n "$WORKING_DIR_ROUTE" ]]; then
+    guard_path_mids "作業ディレクトリ" "$WORKING_DIR" "" "$WORKING_DIR_ROUTE" || rc=1
+  else
+    guard_fail "ERROR: 作業ディレクトリ（$WORKING_DIR）へ向かう途中の symlink を調べられません（CDPATH を使う相対パスで、CDPATH かパスに .. か ~- などがあるときなど）。絶対パスで指定してください。起動を中止します。" || rc=1
+  fi
+  if [[ -n "$CLAUDE_CONFIG_BASE_REAL" ]] && dir_or_absent "$CLAUDE_CONFIG_BASE_REAL/.claude"; then
+    check_paths=("$CLAUDE_CONFIG_BASE_REAL/.claude")
+    if [[ -n "${CLAUDE_CONFIG_DIR:-}" ]]; then
+      # 基点へ向かう道は、resolve_claude_config_base() の論理的な cd が実際に通る道を調べる。基点までと .claude からを
+      # 分けるのは、c3c が 2 回に分けて解決するため（つなげると、合わせて 40 段を超える、使える設定が止まる）。
+      if base=$(cd_route "$CLAUDE_CONFIG_BASE_HOST"); then
+        base="${base%$'\n.'}"
+      else
+        guard_fail "ERROR: 基点の .claude（$CLAUDE_CONFIG_BASE_HOST）へ向かう途中の symlink を調べられません（symlink のループなど）。起動を中止します。" || rc=1
+        base=""
+      fi
+      check_paths=(${base:+"$base"} "${check_paths[@]}")
+    fi
+    guard_path_mids "基点の .claude" "" "" "${check_paths[@]}" || rc=1
+  fi
+  if [[ -n "${GUARD_PASSED[CLAUDE_JSON]:-}" ]]; then
+    guard_path_mids "基点の .claude.json" "" 1 "$CLAUDE_CONFIG_BASE_REAL/.claude.json" || rc=1
+  fi
+  if dir_or_absent "$CC_STATE_DIR"; then
+    guard_path_mids "c3c の state directory" "" "" "$CC_STATE_DIR" || rc=1
+  fi
+  # 承認の記録は、この起動で使わなくても、在れば見る。
+  check_paths=()
+  for path in "$MCP_APPROVAL_RECORD" "$CLAUDE_PROJECT_APPROVAL_RECORD"; do
+    if [[ -f "$path" ]]; then check_paths+=("$path"); fi
+  done
+  if [[ ${#check_paths[@]} -gt 0 ]]; then
+    guard_path_mids "承認の記録" "" "" "${check_paths[@]}" || rc=1
+  fi
+  return "$rc"
+}
+
 guard_home_mounts() {
   unset C3C_HOME_MOUNT_SOURCE C3C_HOME_MOUNT_TARGET C3C_HOME_MOUNT_RO_SOURCE C3C_HOME_MOUNT_RO_TARGET
   [[ -n "${HOME_MOUNT:-}" || -n "${HOME_MOUNT_RO:-}" ]] || return 0
@@ -2614,7 +2798,7 @@ guard_home_mounts() {
   local -a _hm_forms=() _hm_mids=()
   local rw_source rw_target rw_spelled ro_source ro_target ro_spelled key source spelled target alias
   local item label path mine other
-  local -a protected=() credentials=() own=() protected_mids=() credentials_mids=()
+  local -a protected=() credentials=() own=() protected_mids=() credentials_mids=() rw_areas=() rw_warn_areas=()
   home_mount_resolve HOME_MOUNT || return 1
   rw_source="$_hm_source"; rw_target="$_hm_target"; rw_spelled="$_hm_spelled"
   home_mount_resolve HOME_MOUNT_RO || return 1
@@ -2704,27 +2888,10 @@ guard_home_mounts() {
     done
   done
 
-  # つなぐ場所へ向かう途中の段（symlink か .. で出るディレクトリ）が、コンテナの書ける CODEX_DIR か基点の .claude の中に
-  # あれば止める。コンテナから差し替えると、次の起動で別の場所をつなげる。どちらのキーでも止める。
-  # own には、比べる相手（<名前>|<実体>）を置く。基点の .claude は実体（_hm_forms の最後）で比べる。
-  own=()
-  if [[ -n "${GUARD_PASSED[CODEX_DIR]:-}" ]]; then own+=("CODEX_DIR|$CODEX_DIR"); fi
-  if [[ -n "$CLAUDE_CONFIG_BASE_REAL" ]]; then
-    home_mount_collect "基点の .claude" "$CLAUDE_CONFIG_BASE_REAL/.claude" HOME_MOUNT || return 1
-    own+=("${_hm_forms[-1]}")
-  fi
-  for key in HOME_MOUNT HOME_MOUNT_RO; do
-    if [[ "$key" == HOME_MOUNT ]]; then spelled="$rw_spelled"; else spelled="$ro_spelled"; fi
-    home_mount_collect "$key" "$spelled" HOME_MOUNT || return 1
-    for item in "${_hm_mids[@]}"; do
-      path="${item#*|}"
-      for mine in "${own[@]}"; do
-        if home_mount_contains "${mine#*|}" "$path"; then
-          guard_fail "ERROR: $key へ向かう解決の途中の段（$path）が ${mine%%|*}（${mine#*|}）の中にあります。コンテナから書き換えると、次の起動で別の場所をつなげます。起動を中止します。" || return 1
-        fi
-      done
-    done
-  done
+  # つなぐ場所へ向かう途中の段が、コンテナの書ける場所の中にあるかを見る（ほかのつなぐ場所の分は guard_mount_source_mids()）。
+  collect_rw_areas "$rw_source" || return 1
+  if [[ -n "$rw_source" ]]; then guard_path_mids HOME_MOUNT "$rw_source" "" "$rw_spelled" || return 1; fi
+  if [[ -n "$ro_source" ]]; then guard_path_mids HOME_MOUNT_RO "" "" "$ro_spelled" || return 1; fi
 
   if [[ -n "$rw_source" ]]; then
     export C3C_HOME_MOUNT_SOURCE="$rw_source" C3C_HOME_MOUNT_TARGET="$rw_target"
@@ -3643,7 +3810,9 @@ check_one_project() {
     echo "  (対象のディレクトリを絶対パスで指定してください)"
     return 20
   fi
-  readonly WORKING_DIR
+  WORKING_DIR_ROUTE=$(cd_route "$dir") || WORKING_DIR_ROUTE=""
+  WORKING_DIR_ROUTE=${WORKING_DIR_ROUTE%$'\n.'}
+  readonly WORKING_DIR WORKING_DIR_ROUTE
   # 削除済み cwd では bash の cd が chdir 警告を出すので、通常起動と同じく stderr を捨てる。
   # 失敗は set -e の rc 1（ドライバでは unexpected exit）ではなく、他の FAIL と同じ形で返す（#166）。
   if ! cd -- "$WORKING_DIR" 2>/dev/null; then
@@ -3695,6 +3864,7 @@ check_one_project() {
   guard_ipv6 || true
   guard_claude_json || true
   guard_codex_dir_overlaps || true
+  guard_mount_source_mids || true
   prepare_claude_config_ro || true
   prepare_claude_json_mountpoint || true
   guard_plugins_alias || true
@@ -4048,7 +4218,7 @@ fi
 echo "RUN DIR: $RUN_DIR"
 
 resolve_project_directory "$1"
-readonly WORKING_DIR
+readonly WORKING_DIR WORKING_DIR_ROUTE
 
 compute_project_name
 echo "PROJECT: $PROJECT_NAME"
@@ -4108,6 +4278,7 @@ guard_base_image
 guard_ipv6
 guard_claude_json
 guard_codex_dir_overlaps
+guard_mount_source_mids
 guard_asset_drift
 guard_image_layout
 if [[ $BYPASS -eq 1 ]]; then

@@ -32,10 +32,10 @@ export -n BASHOPTS
 set +o emacs +o errtrace +o functrace +o histexpand +o history +o keyword +o monitor +o noclobber +o noglob +o nolog +o notify +o physical +o privileged +o vi
 shopt -u array_expand_once assoc_expand_once autocd bash_source_fullpath cdable_vars cdspell checkhash checkjobs direxpand dirspell dotglob execfail expand_aliases extdebug extglob failglob globstar gnu_errfmt histappend histreedit histverify huponexit inherit_errexit lastpipe lithist localvar_inherit localvar_unset mailwarn no_empty_cmd_completion nocaseglob nocasematch noexpand_translation nullglob progcomp_alias shift_verbose varredir_close xpg_echo 2>/dev/null || true
 # 起動の前（BASH_ENV など）に同じ名前の配列や名前参照が在ると、下の declare -A GUARD_PASSED=() が型を変えられずに
-# 止まるか、参照先の変数を消す。名前参照なら参照先でなくそれ自身を消し、残った変数も消してから使う。ほかの 4 つも、
+# 止まるか、参照先の変数を消す。名前参照なら参照先でなくそれ自身を消し、残った変数も消してから使う。ほかの 5 つも、
 # 名前参照のままだと、下の export -n や検査の中の unset が、参照先（利用者の設定など）の export か値を落とす。
-unset -n GUARD_PASSED EXTRA_MOUNT_SPELLED WORKING_DIR_ROUTE rw_areas rw_warn_areas
-unset -v GUARD_PASSED EXTRA_MOUNT_SPELLED WORKING_DIR_ROUTE rw_areas rw_warn_areas
+unset -n GUARD_PASSED EXTRA_MOUNT_SPELLED WORKING_DIR_ROUTE given_paths rw_areas rw_warn_areas
+unset -v GUARD_PASSED EXTRA_MOUNT_SPELLED WORKING_DIR_ROUTE given_paths rw_areas rw_warn_areas
 # 親が c3c の内部の変数と同じ名前（例: name・BUILD）を export していると、bash はその export を残し、関数の
 # local も受け継ぐので、c3c が入れた値が子に出る（#292）。最初の代入より前に、内部の変数の名前の export を外す。
 # 一覧は「c3c が代入していて export していない名前」全部（上がグローバル〈大文字始まり〉、下がそれ以外。それぞれ

@@ -3012,7 +3012,7 @@ class MountSourceStepTests(RwLaunchCase):
                 (run,) = self.main_runs()
                 self.assertEqual(run['env']['C3C_TEST_PARENT_EXPORT'], 'kept')
 
-        for name in ('EXTRA_MOUNT_SPELLED', 'rw_areas', 'rw_warn_areas'):
+        for name in ('EXTRA_MOUNT_SPELLED', 'WORKING_DIR_ROUTE', 'given_paths', 'rw_areas', 'rw_warn_areas'):
             startup.write_text(f'export C3C_TEST_PARENT_EXPORT=kept\ndeclare -n {name}=C3C_TEST_PARENT_EXPORT\n')
             with self.subTest(name=name):
                 self.each_mode({}, judge, env_extra={'BASH_ENV': str(startup)})

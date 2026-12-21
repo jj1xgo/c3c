@@ -31,6 +31,10 @@ export -n SHELLOPTS
 export -n BASHOPTS
 set +o emacs +o errtrace +o functrace +o histexpand +o history +o keyword +o monitor +o noclobber +o noglob +o nolog +o notify +o physical +o privileged +o vi
 shopt -u array_expand_once assoc_expand_once autocd bash_source_fullpath cdable_vars cdspell checkhash checkjobs direxpand dirspell dotglob execfail expand_aliases extdebug extglob failglob globstar gnu_errfmt histappend histreedit histverify huponexit inherit_errexit lastpipe lithist localvar_inherit localvar_unset mailwarn no_empty_cmd_completion nocaseglob nocasematch noexpand_translation nullglob progcomp_alias shift_verbose varredir_close xpg_echo 2>/dev/null || true
+# 起動の前（BASH_ENV など）に同じ名前の配列や名前参照が在ると、下の declare -A GUARD_PASSED=() が型を変えられずに
+# 止まるか、参照先の変数を消す。名前参照なら参照先でなくそれ自身を消し、残った変数も消してから使う。
+unset -n GUARD_PASSED
+unset -v GUARD_PASSED
 # 親が c3c の内部の変数と同じ名前（例: name・BUILD）を export していると、bash はその export を残し、関数の
 # local も受け継ぐので、c3c が入れた値が子に出る（#292）。最初の代入より前に、内部の変数の名前の export を外す。
 # 一覧は「c3c が代入していて export していない名前」全部（上がグローバル〈大文字始まり〉、下がそれ以外。それぞれ
@@ -45,7 +49,7 @@ export -n \
   CLAUDE_PROJECT_APPROVAL_RECORD CLAUDE_PROJECT_AUDIT_PROTOCOL_LABEL CLAUDE_PROJECT_AUDIT_PROTOCOL_VERSION \
   CLAUDE_PROJECT_COUNT CLAUDE_PROJECT_DISPLAY CLAUDE_PROJECT_GATE CLAUDE_PROJECT_HASH \
   CLAUDE_PROJECT_PREFLIGHT_TMP CLEAN CLEAN_MISSING CODEX_DIR_SPELLED COMPOSE_OVERRIDE_ARGS ENV_FILE \
-  ENV_FILE_ALLOWED_KEYS EXTRA_MOUNT_KIND IMAGE_LAYOUT_LABEL IMAGE_LAYOUT_VERSION IMAGE_MAX_AGE_DAYS IMAGE_NAME IMAGE_PRESENT \
+  ENV_FILE_ALLOWED_KEYS EXTRA_MOUNT_KIND GUARD_PASSED IMAGE_LAYOUT_LABEL IMAGE_LAYOUT_VERSION IMAGE_MAX_AGE_DAYS IMAGE_NAME IMAGE_PRESENT \
   LAUNCH_IDENTITY_CREATING LAUNCH_IDENTITY_DIR MAIN_RUN_CONTAINER_NAME MCP_APPROVAL_RECORD MCP_APPROVAL_STORE \
   MCP_CURRENT_HASH MCP_STATE MCP_STDIO_JSON POSITIONAL_ARGS PROJECT_CONFIG_SNAPSHOT_AT_LOAD PROJECT_CONF_DIR \
   PROJECT_CONF_LEGACY_NAME PROJECT_CONF_NEW_NAME PROJECT_NAME REMOVED_CODEX_HOST_PLUGINS_MESSAGE RUN_DIR \
@@ -156,6 +160,12 @@ CHECK_HAS_WARN=0
 # リセットする。任意の podman 引数は受け付けない。起動するイメージを ID に固定する compose.image-pin.yml（#278）は
 # この配列に入れない（build にも渡ってしまうため）。RUN_IMAGE_PIN_ARGS で Claude の検査用コンテナと本起動の run にだけ渡す。
 COMPOSE_OVERRIDE_ARGS=()
+
+# 値が設定されていて、その検査を最後まで通った設定の名前（添字。値は 1）。guard_gitconfig_file()・guard_secrets_dir()・
+# guard_codex_dir()・guard_agents_dir()・guard_claude_json() が、成功して返る直前に自分の名前を足す。--check は検査が
+# 失敗しても次へ進むので、後の重なりの検査が、失敗した設定の値を比べて同じ失敗を別の文で繰り返さないために見る。
+# --check は check_one_project() の冒頭でプロジェクトごとに空にする。
+declare -A GUARD_PASSED=()
 
 # guard_fail と guard_warn は、引数 1 つを 1 行で出す。設定の値の中の改行などで行が割れて別の行に見えないよう、引数の中の
 # 制御文字と行の区切りを ? に替える（#376）。複数の行は、1 行ずつ別の引数で渡す。
@@ -1157,6 +1167,7 @@ guard_gitconfig_file() {
     guard_fail "ERROR: ~/.gitconfig の bind 元 $C3C_GITCONFIG_SOURCE にコロンか制御文字が含まれます（compose の volume 指定を分割するため使えません）。起動を中止します。" || return 1
   fi
   export C3C_GITCONFIG_SOURCE
+  if [[ -n "${GITCONFIG_FILE:-}" ]]; then GUARD_PASSED[GITCONFIG_FILE]=1; fi
   if [[ ${CHECK_MODE:-0} -eq 1 && -z "${GITCONFIG_FILE:-}" ]]; then
     echo "[OK]   git 設定: GITCONFIG_FILE 未設定（空の $C3C_GITCONFIG_SOURCE を ~/.gitconfig へ :ro で bind）"
   fi
@@ -1224,6 +1235,7 @@ guard_secrets_dir() {
         fi
       done
     fi
+    GUARD_PASSED[SECRETS_DIR]=1
   fi
 }
 
@@ -1351,6 +1363,7 @@ guard_codex_dir() {
         guard_warn "WARNING: $CODEX_DIR/auth.json のパーミッションが $auth_json_perm です。chmod 600 を推奨します。"
       fi
     fi
+    GUARD_PASSED[CODEX_DIR]=1
   fi
 }
 
@@ -1896,6 +1909,7 @@ guard_claude_json() {
   elif [[ ! -f "$f" ]]; then
     guard_fail "ERROR: $f が通常ファイルではありません。Claude Code の設定ファイル（通常ファイル）に置き換えてください。起動を中止します。" || return 1
   fi
+  GUARD_PASSED[CLAUDE_JSON]=1
   return 0
 }
 
@@ -2305,6 +2319,7 @@ guard_agents_dir() {
       guard_warn "WARNING: AGENTS_DIR=$agents_path と $other の範囲が重なるため、別の rw マウント経由で書けます。"
     fi
   done
+  GUARD_PASSED[AGENTS_DIR]=1
   return 0
 }
 
@@ -2420,7 +2435,7 @@ home_mount_forms() {
 # 要素は <名前>|<パス>。名前は | を含まない固定の文字列にし、値を入れない（使う側は最初の | で分ける。#287）。
 # 前置きは 1 要素ずつの代入で行う。"${a[@]/#/"$label|"}" の形は、bash の互換水準が 4.2 以下（シェル環境の BASH_COMPAT・
 # BASHOPTS。c3c は切らない）だと引用符が文字として残り、パスが " で始まって 4 つの比較がすべて外れる。
-# $1 = 表示に使う出どころの名前、$2 = パス。
+# $1 = 表示に使う出どころの名前、$2 = パス、$3 = 比べる側（HOME_MOUNT か CODEX_DIR。失敗の文だけが変わる）。
 home_mount_collect() {
   local label="$1" path="$2" rc=0
   _hm_forms=()
@@ -2432,8 +2447,14 @@ home_mount_collect() {
       for rc in "${!_hm_forms[@]}"; do _hm_forms[rc]="$label|${_hm_forms[rc]}"; done
       for rc in "${!_hm_mids[@]}"; do _hm_mids[rc]="$label|${_hm_mids[rc]}"; done
       return 0 ;;
-    2) guard_fail "ERROR: HOME_MOUNT か HOME_MOUNT_RO を使うときは、$label（$path）を絶対パスか ~/ 始まりで指定してください（相対パスでは、つなぐ範囲と重なるかを比べられません）。起動を中止します。" || return 1 ;;
-    *) guard_fail "ERROR: $label（$path）のパスを解決できません（symlink のループなど）。HOME_MOUNT・HOME_MOUNT_RO と重なるかを比べられないため、起動を中止します。" || return 1 ;;
+    2) if [[ "$3" == CODEX_DIR ]]; then
+         guard_fail "ERROR: CODEX_DIR を使うときは、$label（$path）を絶対パスか ~/ 始まりで指定してください（相対パスでは、つなぐ範囲と重なるかを比べられません）。起動を中止します。" || return 1
+       fi
+       guard_fail "ERROR: HOME_MOUNT か HOME_MOUNT_RO を使うときは、$label（$path）を絶対パスか ~/ 始まりで指定してください（相対パスでは、つなぐ範囲と重なるかを比べられません）。起動を中止します。" || return 1 ;;
+    *) if [[ "$3" == CODEX_DIR ]]; then
+         guard_fail "ERROR: $label（$path）のパスを解決できません（symlink のループなど）。CODEX_DIR と重なるかを比べられないため、起動を中止します。" || return 1
+       fi
+       guard_fail "ERROR: $label（$path）のパスを解決できません（symlink のループなど）。HOME_MOUNT・HOME_MOUNT_RO と重なるかを比べられないため、起動を中止します。" || return 1 ;;
   esac
   return 1
 }
@@ -2453,14 +2474,147 @@ home_mount_contains() {
   [[ "$inner" == "$outer" || "$inner" == "$outer"/* ]]
 }
 
+# つなぐ場所（HOME_MOUNT・HOME_MOUNT_RO・CODEX_DIR）と重なるかを比べる、守っている場所の一覧を作る。guard_home_mounts() と
+# guard_codex_dir_overlaps() が同じ一覧を使う。呼び出し側が local -a で宣言した credentials・protected（両端）と
+# credentials_mids・protected_mids（途中の段）に、<名前>|<パス> を足す。_hm_forms・_hm_mids も呼び出し側が宣言する。
+# $1 = 比べる側（HOME_MOUNT か CODEX_DIR）、$2・$3 = HOME_MOUNT_RO の実体と綴り、$4 = 空でなければ、CLAUDE_CONFIG_DIR を
+# 設定したときの元の ~/.claude の 13 項目も入れる。比べない行は、値でなく名前で、解決する前に外す（解決できない値で
+# 止めないため）。解決できない場所があれば guard_fail で止める。
+collect_home_protected() {
+  local item label path config_rc=0
+  local -a codex_homes=()
+  # Claude 設定の基点（CLAUDE_CONFIG_DIR）は prepare_claude_config_ro() と同じ関数で解決する（失敗したら
+  # 後の prepare_claude_config_ro() が起動を止めるので、ここでは比べない）。
+  resolve_claude_config_base || config_rc=$?
+  label="HOME の Claude 設定"
+  [[ -n "${CLAUDE_CONFIG_DIR:-}" ]] && label=CLAUDE_CONFIG_DIR
+  # 秘密と認証の置き場。どちらのキーでも、重なれば止める（#259 の PR 前レビュー）。秘密と認証の置き場を ~ の
+  # 別の位置に見せると、パスで隠す仕組み（作り直していない古いイメージに残る Copilot の起動口の sandbox など）から
+  # 読めるようになり、パスで隠す仕組みを今後足しても効かなくなるため。秘密は決まったマウント先だけに置く。
+  # 基点の .claude.json も入れる（通常ファイルへの symlink を許すので、実体が別の位置にありうる。#260 の PR 後レビュー）。
+  if [[ "$config_rc" == 0 ]]; then
+    for item in "$CLAUDE_CONFIG_BASE_REAL/.claude" "${CLAUDE_CONFIG_BASE_HOST%/}/.claude" \
+                "$CLAUDE_CONFIG_BASE_REAL/.claude.json" "${CLAUDE_CONFIG_BASE_HOST%/}/.claude.json"; do
+      # .claude.json の検査が失敗したら（--check）、CODEX_DIR とは比べない（同じ失敗を別の文で繰り返さない）。
+      [[ "$1" == CODEX_DIR && "$item" == */.claude.json && -z "${GUARD_PASSED[CLAUDE_JSON]:-}" ]] && continue
+      home_mount_collect "$label" "$item" "$1" || return 1
+      credentials+=("${_hm_forms[@]}")
+      credentials_mids+=("${_hm_mids[@]}")
+    done
+  fi
+  for item in "SECRETS_DIR|${SECRETS_DIR:-}" "SECRETS_DIR|${SECRETS_DIR_SPELLED:-}" \
+              "CODEX_DIR|${CODEX_DIR:-}" "CODEX_DIR|${CODEX_DIR_SPELLED:-}"; do
+    label="${item%%|*}"
+    # CODEX_DIR が比べる側のときは、自分自身と、検査を通っていない SECRETS_DIR を外す。
+    [[ "$1" == CODEX_DIR && ( "$label" == CODEX_DIR || -z "${GUARD_PASSED[$label]:-}" ) ]] && continue
+    home_mount_collect "$label" "${item#*|}" "$1" || return 1
+    credentials+=("${_hm_forms[@]}")
+    credentials_mids+=("${_hm_mids[@]}")
+  done
+  # ホストの Codex の設定ディレクトリ（~/.codex と、シェル環境の CODEX_HOME で移した先）も入れる。認証 auth.json と、
+  # notify などでホストでコマンドを走らせられる config.toml を、どちらのキーでも止める。ディレクトリとは別に 2 つの
+  # ファイルも比べるのは、中の項目が HOME の中の別の場所への symlink（dotfiles を stow などで置く形）でも実体を
+  # 止めるため（home_mount_forms() が辿るのは比べるパスの解決の途中の symlink だけ）。HOME 直下の . で始まる項目は
+  # home_mount_resolve() が止めるが、~/.codex 自体が symlink のときの実体もここで止まる。plugin のキャッシュ
+  # （ホストの Codex が plugin の skill・hook を読む）は、下の rw だけを止める一覧に入れる（v21 と同じ）。
+  # ほかの中の項目（skills など）が symlink のときの実体は比べない（README「HOME 配下を ~ の同じ位置につなぐ」の限界）。
+  # CODEX_DIR が比べる側のときは集めない（guard_codex_dir() が、自分の文で先に止めている）。
+  if [[ "$1" == HOME_MOUNT ]]; then
+    codex_homes=("HOME の .codex|$HOME/.codex")
+    # 末尾の / は home_mount_forms() が正規化する（ここで落とすと CODEX_HOME=/ が空になって比べる対象から漏れる）。
+    [[ -n "${CODEX_HOME:-}" ]] && codex_homes+=("シェル環境の CODEX_HOME|$CODEX_HOME")
+  fi
+  for item in "${codex_homes[@]}"; do
+    for path in "${item#*|}" "${item#*|}/auth.json" "${item#*|}/config.toml"; do
+      home_mount_collect "${item%%|*}" "$path" "$1" || return 1
+      credentials+=("${_hm_forms[@]}")
+      credentials_mids+=("${_hm_mids[@]}")
+    done
+  done
+  # HOME_MOUNT（rw）だけが止まる、:ro で守っているものとホストで実行・参照されるもの。既存の rw マウントは
+  # 警告に留めている（README「ホストの Claude Code 設定の読み取り専用保護」の限界 (1)）が、新しいキーは最初から塞ぐ。
+  # 相対パスの値は比べられないので止める（起動では前の検査で止まり、ここに届くのは --check で失敗した後の値だけ）。
+  # GITCONFIG_FILE は、綴りと、compose に渡す実体（検査の後に元の symlink が張り替わると、綴りの先と違う）の両方。
+  for item in "GITCONFIG_FILE|${GITCONFIG_FILE:-}" "GITCONFIG_FILE|${GITCONFIG_FILE:+$C3C_GITCONFIG_SOURCE}" \
+              "AGENTS_DIR|${AGENTS_DIR:-}" "AGENTS_DIR|${AGENTS_DIR_SPELLED:-}" \
+              "c3c の checkout|$RUN_DIR" "c3c の state directory|$CC_STATE_DIR" \
+              "HOME_MOUNT_RO|$2" "HOME_MOUNT_RO|$3"; do
+    label="${item%%|*}"
+    # CODEX_DIR が比べる側のときは、検査を通っていない設定と、guard_home_mounts() が比べる HOME_MOUNT_RO を外す。
+    if [[ "$1" == CODEX_DIR ]]; then
+      case "$label" in
+        GITCONFIG_FILE | AGENTS_DIR) [[ -n "${GUARD_PASSED[$label]:-}" ]] || continue ;;
+        HOME_MOUNT_RO) continue ;;
+      esac
+    fi
+    home_mount_collect "$label" "${item#*|}" "$1" || return 1
+    protected+=("${_hm_forms[@]}")
+    protected_mids+=("${_hm_mids[@]}")
+  done
+  # ホストの Codex の plugin のキャッシュ（上の codex_homes の plugins/cache。v21 と同じく rw だけを止める）。
+  for item in "${codex_homes[@]}"; do
+    item="${item%%|*}|${item#*|}/plugins/cache"
+    home_mount_collect "${item%%|*}" "${item#*|}" "$1" || return 1
+    protected+=("${_hm_forms[@]}")
+    protected_mids+=("${_hm_mids[@]}")
+  done
+  # CLAUDE_CONFIG_DIR を設定した起動でも、ホストの Claude Code は元の ~/.claude を読む。その ~/.claude と ~/.claude.json は
+  # 秘密と認証の置き場に、中の 13 項目（symlink なら先も）は rw だけを止める一覧に入れる。基点が HOME と同じでも足す
+  # （綴りが違えば途中の段が違う）。CODEX_DIR が比べる側で基点を解決できないときは、比べない（後の
+  # prepare_claude_config_ro() が起動を止める）。
+  [[ -n "${CLAUDE_CONFIG_DIR:-}" && ( "$1" == HOME_MOUNT || "$config_rc" == 0 ) ]] || return 0
+  for item in .claude .claude.json; do
+    [[ "$1" == CODEX_DIR && "$item" == .claude.json && -z "${GUARD_PASSED[CLAUDE_JSON]:-}" ]] && continue
+    home_mount_collect "元の ~/$item" "$HOME/$item" "$1" || return 1
+    credentials+=("${_hm_forms[@]}")
+    credentials_mids+=("${_hm_mids[@]}")
+  done
+  [[ -n "$4" ]] || return 0
+  for item in "${CLAUDE_CONFIG_RO_DIRS[@]}" "${CLAUDE_CONFIG_RO_FILES[@]}"; do
+    home_mount_collect "元の ~/.claude の 13 項目" "$HOME/.claude/$item" "$1" || return 1
+    protected+=("${_hm_forms[@]}")
+    protected_mids+=("${_hm_mids[@]}")
+  done
+  return 0
+}
+
+# CODEX_DIR（rw）が、HOME_MOUNT（rw）と同じ守っている場所と重なれば止める（#369）。ホストの Codex の設定との重なりは
+# guard_codex_dir() が見る。guard_claude_json() の後に呼ぶ（壊れた .claude.json は、その診断を先に出す）。
+# 比べるのは CODEX_DIR の実体だけ（コンテナにつなぐのは実体だけなので、書ける範囲も実体で決まる）。
+guard_codex_dir_overlaps() {
+  [[ -n "${GUARD_PASSED[CODEX_DIR]:-}" ]] || return 0
+  local item
+  local -a _hm_forms=() _hm_mids=() credentials=() credentials_mids=() protected=() protected_mids=()
+  collect_home_protected CODEX_DIR "" "" 1 || return 1
+  for item in "${credentials[@]}" "${protected[@]}"; do
+    if home_mount_overlap "$CODEX_DIR" "${item#*|}"; then
+      guard_fail "ERROR: CODEX_DIR=$CODEX_DIR が ${item%%|*}（${item#*|}）と重なります。コンテナ側のコードが、ホストで読まれる設定や c3c の守っている領域を書き換えられるため、重ならない専用ディレクトリ（例: ~/.codex-container）を指定してください。起動を中止します。" || return 1
+    fi
+  done
+  for item in "${credentials_mids[@]}" "${protected_mids[@]}"; do
+    if home_mount_contains "$CODEX_DIR" "${item#*|}"; then
+      guard_fail "ERROR: CODEX_DIR=$CODEX_DIR が ${item%%|*} へ向かう解決の途中の段（${item#*|}）を含みます。コンテナ側のコードが、ホストで読まれる設定や c3c の守っている領域を書き換えられるため、重ならない専用ディレクトリ（例: ~/.codex-container）を指定してください。起動を中止します。" || return 1
+    fi
+  done
+  # パスが違う同じディレクトリ（bind mount の別名）は、上の比べでは分からない。基点を解決できなければ比べない。
+  [[ -n "$CLAUDE_CONFIG_BASE_REAL" ]] || return 0
+  for item in "${CLAUDE_CONFIG_DIR:+CLAUDE_CONFIG_DIR|$CLAUDE_CONFIG_BASE_REAL/.claude}" \
+              "${CLAUDE_CONFIG_DIR:+元の ~/.claude|$HOME/.claude}" "HOME の Claude 設定|$HOME/.claude"; do
+    if [[ -n "$item" && "$CODEX_DIR" -ef "${item#*|}" ]]; then
+      guard_fail "ERROR: CODEX_DIR=$CODEX_DIR が ${item%%|*}（${item#*|}）と同じ実体です。コンテナ側のコードが、ホストで読まれる設定や c3c の守っている領域を書き換えられるため、重ならない専用ディレクトリ（例: ~/.codex-container）を指定してください。起動を中止します。" || return 1
+    fi
+  done
+  return 0
+}
+
 guard_home_mounts() {
   unset C3C_HOME_MOUNT_SOURCE C3C_HOME_MOUNT_TARGET C3C_HOME_MOUNT_RO_SOURCE C3C_HOME_MOUNT_RO_TARGET
   [[ -n "${HOME_MOUNT:-}" || -n "${HOME_MOUNT_RO:-}" ]] || return 0
   local _hm_source _hm_target _hm_spelled
   local -a _hm_forms=() _hm_mids=()
   local rw_source rw_target rw_spelled ro_source ro_target ro_spelled key source spelled target alias
-  local item label path mine other config_rc=0
-  local -a protected=() credentials=() own=() protected_mids=() credentials_mids=() codex_homes=()
+  local item label path mine other
+  local -a protected=() credentials=() own=() protected_mids=() credentials_mids=()
   home_mount_resolve HOME_MOUNT || return 1
   rw_source="$_hm_source"; rw_target="$_hm_target"; rw_spelled="$_hm_spelled"
   home_mount_resolve HOME_MOUNT_RO || return 1
@@ -2485,65 +2639,8 @@ guard_home_mounts() {
     done
   done
 
-  # Claude 設定の基点（CLAUDE_CONFIG_DIR）は prepare_claude_config_ro() と同じ関数で解決する（失敗したら
-  # 後の prepare_claude_config_ro() が起動を止めるので、ここでは比べない）。
-  resolve_claude_config_base || config_rc=$?
-  label="HOME の Claude 設定"
-  [[ -n "${CLAUDE_CONFIG_DIR:-}" ]] && label=CLAUDE_CONFIG_DIR
-  # 秘密と認証の置き場。どちらのキーでも、重なれば止める（#259 の PR 前レビュー）。秘密と認証の置き場を ~ の
-  # 別の位置に見せると、パスで隠す仕組み（作り直していない古いイメージに残る Copilot の起動口の sandbox など）から
-  # 読めるようになり、パスで隠す仕組みを今後足しても効かなくなるため。秘密は決まったマウント先だけに置く。
-  # 基点の .claude.json も入れる（通常ファイルへの symlink を許すので、実体が別の位置にありうる。#260 の PR 後レビュー）。
-  if [[ "$config_rc" == 0 ]]; then
-    for item in "$CLAUDE_CONFIG_BASE_REAL/.claude" "${CLAUDE_CONFIG_BASE_HOST%/}/.claude" \
-                "$CLAUDE_CONFIG_BASE_REAL/.claude.json" "${CLAUDE_CONFIG_BASE_HOST%/}/.claude.json"; do
-      home_mount_collect "$label" "$item" || return 1
-      credentials+=("${_hm_forms[@]}")
-      credentials_mids+=("${_hm_mids[@]}")
-    done
-  fi
-  for item in "SECRETS_DIR|${SECRETS_DIR:-}" "SECRETS_DIR|${SECRETS_DIR_SPELLED:-}" \
-              "CODEX_DIR|${CODEX_DIR:-}" "CODEX_DIR|${CODEX_DIR_SPELLED:-}"; do
-    home_mount_collect "${item%%|*}" "${item#*|}" || return 1
-    credentials+=("${_hm_forms[@]}")
-    credentials_mids+=("${_hm_mids[@]}")
-  done
-  # ホストの Codex の設定ディレクトリ（~/.codex と、シェル環境の CODEX_HOME で移した先）も入れる。認証 auth.json と、
-  # notify などでホストでコマンドを走らせられる config.toml を、どちらのキーでも止める。ディレクトリとは別に 2 つの
-  # ファイルも比べるのは、中の項目が HOME の中の別の場所への symlink（dotfiles を stow などで置く形）でも実体を
-  # 止めるため（home_mount_forms() が辿るのは比べるパスの解決の途中の symlink だけ）。HOME 直下の . で始まる項目は
-  # home_mount_resolve() が止めるが、~/.codex 自体が symlink のときの実体もここで止まる。plugin のキャッシュ
-  # （ホストの Codex が plugin の skill・hook を読む）は、下の rw だけを止める一覧に入れる（v21 と同じ）。
-  # ほかの中の項目（skills など）が symlink のときの実体は比べない（README「HOME 配下を ~ の同じ位置につなぐ」の限界）。
-  codex_homes=("HOME の .codex|$HOME/.codex")
-  # 末尾の / は home_mount_forms() が正規化する（ここで落とすと CODEX_HOME=/ が空になって比べる対象から漏れる）。
-  [[ -n "${CODEX_HOME:-}" ]] && codex_homes+=("シェル環境の CODEX_HOME|$CODEX_HOME")
-  for item in "${codex_homes[@]}"; do
-    for path in "${item#*|}" "${item#*|}/auth.json" "${item#*|}/config.toml"; do
-      home_mount_collect "${item%%|*}" "$path" || return 1
-      credentials+=("${_hm_forms[@]}")
-      credentials_mids+=("${_hm_mids[@]}")
-    done
-  done
-  # HOME_MOUNT（rw）だけが止まる、:ro で守っているものとホストで実行・参照されるもの。既存の rw マウントは
-  # 警告に留めている（README「ホストの Claude Code 設定の読み取り専用保護」の限界 (1)）が、新しいキーは最初から塞ぐ。
-  # 相対パスの値は比べられないので止める（起動では前の検査で止まり、ここに届くのは --check で失敗した後の値だけ）。
-  # GITCONFIG_FILE は、綴りと、compose に渡す実体（検査の後に元の symlink が張り替わると、綴りの先と違う）の両方。
-  for item in "GITCONFIG_FILE|${GITCONFIG_FILE:-}" "GITCONFIG_FILE|${GITCONFIG_FILE:+$C3C_GITCONFIG_SOURCE}" \
-              "AGENTS_DIR|${AGENTS_DIR:-}" "AGENTS_DIR|${AGENTS_DIR_SPELLED:-}" \
-              "c3c の checkout|$RUN_DIR" "c3c の state directory|$CC_STATE_DIR" \
-              "HOME_MOUNT_RO|$ro_source" "HOME_MOUNT_RO|$ro_spelled"; do
-    home_mount_collect "${item%%|*}" "${item#*|}" || return 1
-    protected+=("${_hm_forms[@]}")
-    protected_mids+=("${_hm_mids[@]}")
-  done
-  # ホストの Codex の plugin のキャッシュ（上の codex_homes の plugins/cache。v21 と同じく rw だけを止める）。
-  for item in "${codex_homes[@]}"; do
-    item="${item%%|*}|${item#*|}/plugins/cache"
-    home_mount_collect "${item%%|*}" "${item#*|}" || return 1
-    protected+=("${_hm_forms[@]}")
-    protected_mids+=("${_hm_mids[@]}")
-  done
+  # HOME_MOUNT が無ければ、rw だけで止める元の 13 項目は集めない（解決できない項目があっても HOME_MOUNT_RO を止めない）。
+  collect_home_protected HOME_MOUNT "$ro_source" "$ro_spelled" "${rw_source:+1}" || return 1
 
   for key in HOME_MOUNT HOME_MOUNT_RO; do
     if [[ "$key" == HOME_MOUNT ]]; then source="$rw_source"; spelled="$rw_spelled"; else source="$ro_source"; spelled="$ro_spelled"; fi
@@ -2604,6 +2701,28 @@ guard_home_mounts() {
       if home_mount_overlap "$source" "$path"; then
         guard_warn "WARNING: $key=$source と $other の範囲が重なるため、別の rw マウント経由でも書けます。"
       fi
+    done
+  done
+
+  # つなぐ場所へ向かう途中の段（symlink か .. で出るディレクトリ）が、コンテナの書ける CODEX_DIR か基点の .claude の中に
+  # あれば止める。コンテナから差し替えると、次の起動で別の場所をつなげる。どちらのキーでも止める。
+  # own には、比べる相手（<名前>|<実体>）を置く。基点の .claude は実体（_hm_forms の最後）で比べる。
+  own=()
+  if [[ -n "${GUARD_PASSED[CODEX_DIR]:-}" ]]; then own+=("CODEX_DIR|$CODEX_DIR"); fi
+  if [[ -n "$CLAUDE_CONFIG_BASE_REAL" ]]; then
+    home_mount_collect "基点の .claude" "$CLAUDE_CONFIG_BASE_REAL/.claude" HOME_MOUNT || return 1
+    own+=("${_hm_forms[-1]}")
+  fi
+  for key in HOME_MOUNT HOME_MOUNT_RO; do
+    if [[ "$key" == HOME_MOUNT ]]; then spelled="$rw_spelled"; else spelled="$ro_spelled"; fi
+    home_mount_collect "$key" "$spelled" HOME_MOUNT || return 1
+    for item in "${_hm_mids[@]}"; do
+      path="${item#*|}"
+      for mine in "${own[@]}"; do
+        if home_mount_contains "${mine#*|}" "$path"; then
+          guard_fail "ERROR: $key へ向かう解決の途中の段（$path）が ${mine%%|*}（${mine#*|}）の中にあります。コンテナから書き換えると、次の起動で別の場所をつなげます。起動を中止します。" || return 1
+        fi
+      done
     done
   done
 
@@ -3504,6 +3623,7 @@ check_one_project() {
   CHECK_HAS_ERROR=0
   CHECK_HAS_WARN=0
   COMPOSE_OVERRIDE_ARGS=()
+  GUARD_PASSED=()
   # env が CHECK_MODE=0 を書くと guard_warn が CHECK_HAS_WARN を立てなくなる（#39）
   readonly CHECK_MODE
   local dir="$1" from_ledger="$2"
@@ -3574,6 +3694,7 @@ check_one_project() {
   guard_base_image || true
   guard_ipv6 || true
   guard_claude_json || true
+  guard_codex_dir_overlaps || true
   prepare_claude_config_ro || true
   prepare_claude_json_mountpoint || true
   guard_plugins_alias || true
@@ -3986,6 +4107,7 @@ guard_env_boundary_keys
 guard_base_image
 guard_ipv6
 guard_claude_json
+guard_codex_dir_overlaps
 guard_asset_drift
 guard_image_layout
 if [[ $BYPASS -eq 1 ]]; then

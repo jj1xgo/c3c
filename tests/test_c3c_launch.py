@@ -2050,6 +2050,415 @@ class MountSourceRuleTests(LaunchCase):
         self.assert_single_run(result)
 
 
+class RwOverlapStopTests(LaunchCase):
+    """#369: コンテナが書けるマウントの source（CODEX_DIR・HOME_MOUNT）が、c3c の守っている場所と重なれば止まる。
+
+    起動は compose を 1 回も呼ばずに rc 1、--check は rc 1 で「→ 結果: FAIL」。どちらも、行の表示名とパス（途中の段なら
+    その段）を含む ERROR の行を出す。事例ごとに reset() で HOME と cfg を作り直す（起動が作る 13 項目と台帳を残さない）。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = self.root / 'cfg'
+        self.outside = self.root / 'outside'
+        self.reset()
+
+    def reset(self):
+        for path in (self.home, self.cfg, self.outside):
+            shutil.rmtree(path, ignore_errors=True)
+        (self.home / '.claude').mkdir(parents=True)
+        (self.home / '.claude.json').write_text('{}')
+        (self.cfg / '.claude').mkdir(parents=True)
+        (self.cfg / '.claude.json').write_text('{}')
+        self.outside.mkdir()
+
+    def directory(self, path):
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return path
+
+    def link(self, path, target):
+        """path を target への symlink にする。先に在るもの（土台の ~/.claude など）は置き換える。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_dir() and not path.is_symlink():
+            path.rmdir()
+        elif os.path.lexists(path):
+            path.unlink()
+        path.symlink_to(target)
+        return path
+
+    def write_env(self, **settings):
+        settings = {'CODEX_DIR': self.codex_dir, **settings}
+        (self.conf / 'env').write_text(''.join(f'{key}={value}\n' for key, value in settings.items() if value is not None))
+
+    def each_mode(self, settings, judge, env_extra=None, args=(), prefix=('bash',)):
+        """--check、起動の順に走らせ、モードごとの subTest の中で judge(モード, 結果, 出力) を呼ぶ。CODEX_DIR=None は書かない。"""
+        self.write_env(**settings)
+        for mode, argv in (('check', ('--check', str(self.proj))), ('launch', (*args, str(self.proj)))):
+            with self.subTest(mode=mode):
+                result = self.run_entry(self.c3c, *argv, env_extra=env_extra, command_prefix=prefix)
+                judge(mode, result, result.stdout + result.stderr)
+
+    def error_lines(self, out):
+        return [line for line in out.splitlines() if line.startswith('ERROR:')]
+
+    def assert_stops(self, needle, env_extra=None, args=(), prefix=('bash',), **settings):
+        def judge(mode, result, out):
+            self.assertEqual(result.returncode, 1, f'rc が {result.returncode}:\n{out}')
+            self.assert_no_containers()
+            self.assertTrue(any(needle in line for line in self.error_lines(out)), f'{needle!r} のある ERROR の行が無い:\n{out}')
+            if mode == 'check':
+                self.assertIn('→ 結果: FAIL', out)
+
+        self.each_mode(settings, judge, env_extra, args, prefix)
+
+    def assert_passes(self, env_extra=None, **settings):
+        def judge(mode, result, out):
+            self.assertEqual(result.returncode, 0, out)
+            self.assertEqual(self.error_lines(out), [])
+            if mode == 'launch':
+                self.assertEqual(len(self.main_runs()), 1, out)
+
+        self.each_mode(settings, judge, env_extra)
+
+    # --- CODEX_DIR と、守っている場所 -------------------------------------
+
+    def test_codex_dir_on_claude_dir(self):
+        claude = self.home / '.claude'
+        with self.subTest(case='same'):
+            self.assert_stops(f'HOME の Claude 設定（{claude}）と重なります', args=('-b',), CODEX_DIR='~/.claude')
+        with self.subTest(case='inside'):
+            self.reset()
+            self.directory(claude / 'hooks')
+            self.assert_stops(f'HOME の Claude 設定（{claude}）と重なります', CODEX_DIR='~/.claude/hooks')
+        with self.subTest(case='symlink target'):
+            self.reset()
+            real = self.directory(self.outside / 'claude')
+            self.link(claude, real)
+            self.assert_stops(f'HOME の Claude 設定（{real}）と重なります', CODEX_DIR=real)
+        with self.subTest(case='CLAUDE_CONFIG_DIR'):
+            self.reset()
+            self.assert_stops(f'CLAUDE_CONFIG_DIR（{self.cfg}/.claude）と重なります',
+                              CLAUDE_CONFIG_DIR=self.cfg, CODEX_DIR=self.cfg / '.claude')
+
+    def test_codex_dir_holds_claude_json_target(self):
+        target = self.directory(self.home / 'cx') / 'cj.json'
+        target.write_text('{}')
+        self.link(self.home / '.claude.json', target)
+        self.assert_stops(f'HOME の Claude 設定（{target}）と重なります', CODEX_DIR='~/cx')
+
+    def test_codex_dir_holds_claude_json_mid(self):
+        real = self.outside / 'real.json'
+        real.write_text('{}')
+        mid = self.link(self.home / 'cx' / 'mid', real)
+        self.link(self.home / '.claude.json', mid)
+        self.assert_stops(f'HOME の Claude 設定 へ向かう解決の途中の段（{mid}）を含みます', CODEX_DIR='~/cx')
+
+    def test_codex_dir_on_agents_dir(self):
+        agents = self.home / 'group' / 'ag'
+        for value in ('~/group/ag', '~/group', '~/group/ag/child'):
+            with self.subTest(CODEX_DIR=value):
+                self.reset()
+                self.directory(agents / 'child')
+                self.assert_stops(f'AGENTS_DIR（{agents}）と重なります', AGENTS_DIR='~/group/ag', CODEX_DIR=value)
+
+    def test_codex_dir_on_secrets_and_gitconfig(self):
+        with self.subTest(case='SECRETS_DIR'):
+            secrets = self.directory(self.home / 'sec')
+            self.assert_stops(f'SECRETS_DIR（{secrets}）と重なります', SECRETS_DIR='~/sec', CODEX_DIR='~/sec')
+        with self.subTest(case='GITCONFIG_FILE'):
+            self.reset()
+            gitconfig = self.directory(self.home / 'gc') / 'gitconfig'
+            gitconfig.write_text('[user]\n')
+            self.assert_stops(f'GITCONFIG_FILE（{gitconfig}）と重なります', GITCONFIG_FILE='~/gc/gitconfig', CODEX_DIR='~/gc')
+
+    def test_codex_dir_on_checkout_and_state(self):
+        with self.subTest(case='checkout'):
+            inside = self.directory(self.runner / 'cx')
+            self.assert_stops(f'c3c の checkout（{self.runner}）と重なります', CODEX_DIR=inside)
+        with self.subTest(case='state directory'):
+            self.reset()
+            self.directory(self.home / '.local' / 'state')
+            self.assert_stops(f'c3c の state directory（{self.state_dir}）と重なります', CODEX_DIR='~/.local/state')
+
+    def test_codex_dir_mid_of_protected(self):
+        self.directory(self.outside / 'ag')
+        hop = self.link(self.home / 'cx' / 'hop', self.outside)
+        self.link(self.home / 'lnk', hop)
+        self.assert_stops(f'AGENTS_DIR へ向かう解決の途中の段（{hop}）を含みます', AGENTS_DIR='~/lnk/ag', CODEX_DIR='~/cx')
+
+    def test_codex_dir_bind_alias_of_claude_dir(self):
+        # 同じディレクトリを別のパスで見せる bind mount は、パスを比べるだけでは分からない。
+        if shutil.which('unshare') is None:
+            self.skipTest('unshare がありません')
+        alias = self.directory(self.root / 'alias')
+        for name, source, label, settings in (
+                ('HOME', self.home / '.claude', 'HOME の Claude 設定', {}),
+                ('CLAUDE_CONFIG_DIR', self.cfg / '.claude', 'CLAUDE_CONFIG_DIR', {'CLAUDE_CONFIG_DIR': self.cfg}),
+                ('original', self.home / '.claude', '元の ~/.claude', {'CLAUDE_CONFIG_DIR': self.cfg})):
+            with self.subTest(case=name):
+                self.reset()
+                probe = subprocess.run(['unshare', '--user', '--map-root-user', '--mount', 'sh', '-c',
+                                        'mount --bind "$1" "$2"', 'sh', str(source), str(alias)],
+                                       capture_output=True, text=True)
+                if probe.returncode != 0:
+                    self.skipTest('unshare --user --mount か mount --bind を使えません: ' + probe.stderr.strip())
+                prefix = ('unshare', '--user', '--map-root-user', '--mount', 'bash', '-c',
+                          'mount --bind "$1" "$2" && shift 2 && exec bash "$@"', 'sh', str(source), str(alias))
+                self.assert_stops(f'{label}（{source}）と同じ実体です', prefix=prefix, CODEX_DIR=alias, **settings)
+
+    # --- CLAUDE_CONFIG_DIR を別の場所にしたときの、元の ~/.claude ----------------
+
+    def test_original_claude_dir_with_config_dir(self):
+        claude = self.home / '.claude'
+        with self.subTest(case='CODEX_DIR'):
+            self.assert_stops(f'元の ~/.claude（{claude}）と重なります', CLAUDE_CONFIG_DIR=self.cfg, CODEX_DIR='~/.claude')
+        for key in ('HOME_MOUNT', 'HOME_MOUNT_RO'):
+            with self.subTest(case=key):
+                self.reset()
+                real = self.directory(self.home / 'dotf' / 'claude')
+                self.link(claude, real)
+                self.assert_stops(f'{key}={self.home}/dotf が秘密か認証の置き場（元の ~/.claude: {real}）と重なります',
+                                  CLAUDE_CONFIG_DIR=self.cfg, **{key: '~/dotf'})
+        for key, shown in (('CODEX_DIR', '元の ~/.claude.json（{}）と重なります'),
+                           ('HOME_MOUNT', '秘密か認証の置き場（元の ~/.claude.json: {}）と重なります'),
+                           ('HOME_MOUNT_RO', '秘密か認証の置き場（元の ~/.claude.json: {}）と重なります')):
+            with self.subTest(case='.claude.json', key=key):
+                self.reset()
+                target = self.directory(self.home / 'dotf') / 'cj.json'
+                target.write_text('{}')
+                self.link(self.home / '.claude.json', target)
+                self.assert_stops(shown.format(target), CLAUDE_CONFIG_DIR=self.cfg, **{key: '~/dotf'})
+
+    def test_original_ro_items_with_config_dir(self):
+        def fixture():
+            self.reset()
+            target = self.directory(self.home / 'dotf') / 'settings.json'
+            target.write_text('{}')
+            self.link(self.home / '.claude' / 'settings.json', target)
+            return target
+
+        for key, shown in (('HOME_MOUNT', 'c3c の守っている領域（元の ~/.claude の 13 項目: {}）と重なります'),
+                           ('CODEX_DIR', '元の ~/.claude の 13 項目（{}）と重なります')):
+            with self.subTest(key=key):
+                self.assert_stops(shown.format(fixture()), CLAUDE_CONFIG_DIR=self.cfg, **{key: '~/dotf'})
+        with self.subTest(key='HOME_MOUNT_RO'):
+            fixture()
+            self.assert_passes(CLAUDE_CONFIG_DIR=self.cfg, HOME_MOUNT_RO='~/dotf')
+
+    def test_unresolvable_original_ro_item(self):
+        # 比べる相手を解決できなければ、比べる起動だけを止める。
+        item = self.home / '.claude' / 'settings.json'
+        shown = f'元の ~/.claude の 13 項目（{item}）のパスを解決できません（symlink のループなど）。'
+        for case, settings, tail in (
+                ('HOME_MOUNT_RO', {'CODEX_DIR': None, 'HOME_MOUNT_RO': '~/safe'}, None),
+                ('HOME_MOUNT', {'CODEX_DIR': None, 'HOME_MOUNT': '~/safe'}, 'HOME_MOUNT・HOME_MOUNT_RO と重なるか'),
+                ('CODEX_DIR', {}, 'CODEX_DIR と重なるか')):
+            with self.subTest(case=case):
+                self.reset()
+                self.directory(self.home / 'safe')
+                self.link(item, item)
+                if tail is None:
+                    self.assert_passes(CLAUDE_CONFIG_DIR=self.cfg, **settings)
+                else:
+                    self.assert_stops(shown + tail, CLAUDE_CONFIG_DIR=self.cfg, **settings)
+
+    # --- HOME_MOUNT・HOME_MOUNT_RO へ向かう途中の段 ----------------------------
+
+    def test_home_mount_mid_in_writable_dir(self):
+        link = self.home / 'link'
+        for key in ('HOME_MOUNT', 'HOME_MOUNT_RO'):
+            def stops(step, inside, **settings):
+                self.assert_stops(f'ERROR: {key} へ向かう解決の途中の段（{step}）が {inside}の中にあります', **{key: '~/link'}, **settings)
+
+            def fixture(*steps):
+                """~/link から steps を順に通って ~/safe に着く道を作る。"""
+                target = self.directory(self.home / 'safe')
+                for step in reversed(steps):
+                    target = self.link(step, target)
+                self.link(link, target)
+
+            cx = self.home / 'cx'
+            with self.subTest(key=key, case='CODEX_DIR'):
+                self.reset()
+                fixture(cx / 'step')
+                stops(cx / 'step', f'CODEX_DIR（{cx}）', CODEX_DIR='~/cx')
+            with self.subTest(key=key, case='~/.claude'):
+                self.reset()
+                fixture(self.home / '.claude' / 'step')
+                stops(self.home / '.claude' / 'step', f'基点の .claude（{self.home}/.claude）', CODEX_DIR=None)
+            with self.subTest(key=key, case='CLAUDE_CONFIG_DIR'):
+                self.reset()
+                fixture(self.cfg / '.claude' / 'step')
+                stops(self.cfg / '.claude' / 'step', f'基点の .claude（{self.cfg}/.claude）', CLAUDE_CONFIG_DIR=self.cfg)
+            with self.subTest(key=key, case='~/.claude is a symlink'):
+                self.reset()
+                real = self.directory(self.outside / 'claude')
+                self.link(self.home / '.claude', real)
+                fixture(real / 'step')
+                stops(real / 'step', f'基点の .claude（{real}）')
+            with self.subTest(key=key, case='first of two steps'):
+                self.reset()
+                fixture(cx / 'first', self.home / 'other' / 'last')
+                stops(cx / 'first', f'CODEX_DIR（{cx}）', CODEX_DIR='~/cx')
+            with self.subTest(key=key, case='last of two steps'):
+                self.reset()
+                fixture(self.home / 'other' / 'first', cx / 'last')
+                stops(cx / 'last', f'CODEX_DIR（{cx}）', CODEX_DIR='~/cx')
+            with self.subTest(key=key, case='all steps outside'):
+                self.reset()
+                self.directory(cx)
+                fixture(self.home / 'other' / 'first', self.home / 'other' / 'last')
+                self.assert_passes(CODEX_DIR='~/cx', **{key: '~/link'})
+
+    def test_home_mount_mid_stop_keeps_rw_overlap_warning(self):
+        safe = self.directory(self.home / 'safe')
+        self.link(self.home / 'link', self.link(self.home / '.claude' / 'step', safe))
+        for key in ('HOME_MOUNT', 'HOME_MOUNT_RO'):
+            def judge(mode, result, out):
+                self.assertEqual(result.returncode, 1, out)
+                self.assertTrue(any('へ向かう解決の途中の段' in line for line in self.error_lines(out)), out)
+                self.assertIn(f'WARNING: {key}={safe} と {safe} の範囲が重なるため、別の rw マウント経由でも書けます。', out)
+
+            with self.subTest(key=key):
+                self.each_mode({key: '~/link', 'EXTRA_MOUNT': safe}, judge)
+
+    # --- 検査に落ちた設定と、起動の前から在る同じ名前の変数 ------------------------
+
+    def test_failed_setting_is_not_compared(self):
+        # 設定そのものの検査が落ちたら、その診断だけを出し、重なりの ERROR を重ねない。
+        def secrets():
+            self.directory(self.home / 'cx' / 'noexport')
+
+        def nothing():
+            self.directory(self.home / 'cx')
+
+        for key, value, fixture, shown in (
+                ('SECRETS_DIR', '~/cx', secrets, 'noexport が見つかりました'),
+                ('GITCONFIG_FILE', '~/cx/gitconfig', nothing, 'GITCONFIG_FILE='),
+                ('AGENTS_DIR', '~/cx/ag', nothing, 'AGENTS_DIR=')):
+            def judge(mode, result, out):
+                self.assertEqual(result.returncode, 1, out)
+                self.assert_no_containers()
+                self.assertTrue(any(shown in line for line in self.error_lines(out)), out)
+                self.assertNotIn('ERROR: CODEX_DIR=', out)
+
+            with self.subTest(key=key):
+                self.reset()
+                fixture()
+                self.each_mode({key: value, 'CODEX_DIR': '~/cx'}, judge)
+
+    def test_inherited_variable_of_same_name(self):
+        startup = self.root / 'startup.sh'
+        for declared in ('declare -a GUARD_PASSED=(old)', 'declare -n GUARD_PASSED=HOME', 'declare -n GUARD_PASSED=inherited',
+                         'declare -A GUARD_PASSED=([SECRETS_DIR]=1)'):
+            startup.write_text(declared + '\n')
+            with self.subTest(declared=declared, case='separate'):
+                self.assert_passes(env_extra={'BASH_ENV': str(startup)})
+            with self.subTest(declared=declared, case='overlap'):
+                self.assert_stops('HOME の Claude 設定', env_extra={'BASH_ENV': str(startup)}, CODEX_DIR='~/.claude')
+        # 名前参照の参照先は、値も export も残り、c3c の子に届く。
+        startup.write_text('export inherited=kept\ndeclare -n GUARD_PASSED=inherited\n')
+
+        def judge(mode, result, out):
+            self.assertEqual(result.returncode, 0, out)
+            if mode == 'launch':
+                self.assertIn('inherited', self.main_runs()[0]['env_keys'])
+
+        with self.subTest(case='referenced variable is kept'):
+            self.each_mode({}, judge, env_extra={'BASH_ENV': str(startup)})
+
+    # --- 止めない組と、今までどおりの文 ---------------------------------------
+
+    def test_separate_dirs_still_launch(self):
+        for name in ('.claude-codex', '.codex-container'):
+            with self.subTest(CODEX_DIR=name):
+                self.reset()
+                self.directory(self.home / name)
+                self.assert_passes(CODEX_DIR=f'~/{name}')
+        with self.subTest(case='CLAUDE_CONFIG_DIR is HOME'):
+            self.reset()
+            self.assert_passes(CLAUDE_CONFIG_DIR=self.home)
+        with self.subTest(case='default'):
+            self.reset()
+            self.assert_passes()
+
+    def test_first_launch_without_claude_dir(self):
+        claude = self.home / '.claude'
+        claude.rmdir()
+        self.directory(self.home / '.codex-container')
+
+        def judge(mode, result, out):
+            self.assertEqual(result.returncode, 0, out)
+            self.assertEqual(self.error_lines(out), [])
+            self.assertEqual(claude.is_dir(), mode == 'launch')
+
+        self.each_mode({'CODEX_DIR': '~/.codex-container'}, judge)
+
+    def test_home_mount_messages_are_kept(self):
+        with self.subTest(case='CODEX_DIR spelling'):
+            self.directory(self.home / 'codexreal')
+            self.link(self.home / 'lnk' / 'codex', self.home / 'codexreal')
+            self.assert_stops(f'HOME_MOUNT={self.home}/lnk が秘密か認証の置き場（CODEX_DIR: {self.home}/lnk/codex）と重なります',
+                              HOME_MOUNT='~/lnk', CODEX_DIR='~/lnk/codex')
+        with self.subTest(case='relative CODEX_HOME'):
+            self.reset()
+            self.directory(self.home / 'data' / 'guard')
+            self.assert_stops('ERROR: HOME_MOUNT か HOME_MOUNT_RO を使うときは、シェル環境の CODEX_HOME（rcx）を絶対パスか ~/ 始まりで',
+                              env_extra={'CODEX_HOME': 'rcx'}, CODEX_DIR=None, HOME_MOUNT_RO='~/data/guard')
+
+    def test_broken_claude_settings_keep_their_own_error(self):
+        # 基点か .claude.json が壊れているときは、その診断だけを出す（CODEX_DIR と比べられない、とは言わない）。
+        claude_json = self.home / '.claude.json'
+        real = shlex.quote(shutil.which('readlink', path=os.environ['PATH']))
+        fake = self.root / 'fake-readlink'
+        fake.mkdir()
+        (fake / 'readlink').write_text('#!/bin/sh\nfor last; do :; done\ncase "$last" in */.claude.json) exit 1 ;; esac\n'
+                                       f'exec {real} "$@"\n')
+        (fake / 'readlink').chmod(0o755)
+
+        def unreadable():
+            self.link(claude_json, 'missing.json')
+            return {}, {'PATH': str(fake) + ':' + self.env['PATH']}, 'は壊れた symlink です（リンク先を辿れません'
+
+        def dangling():
+            self.link(claude_json, 'missing.json')
+            return {}, None, 'は壊れた symlink です（リンク先 missing.json を辿れません'
+
+        def is_directory():
+            claude_json.unlink()
+            claude_json.mkdir()
+            return {}, None, '.claude.json がディレクトリです'
+
+        def relative_base():
+            return {'CLAUDE_CONFIG_DIR': 'cfg'}, None, 'CLAUDE_CONFIG_DIR=cfg は絶対パス（または ~/ 始まり）で'
+
+        def missing_base():
+            return {'CLAUDE_CONFIG_DIR': self.root / 'none'}, None, f'CLAUDE_CONFIG_DIR={self.root}/none が見つかりません'
+
+        def home_alias():
+            # 基点の .claude.json と元の .claude.json が同じファイルになる。
+            self.link(self.outside / 'homelink', self.home)
+            self.link(claude_json, claude_json)
+            return {'CLAUDE_CONFIG_DIR': self.outside / 'homelink'}, None, 'は壊れた symlink です'
+
+        for setup in (unreadable, dangling, is_directory, relative_base, missing_base, home_alias):
+            with self.subTest(case=setup.__name__):
+                self.reset()
+                settings, env_extra, expected = setup()
+
+                def judge(mode, result, out):
+                    self.assertEqual(result.returncode, 1, out)
+                    self.assert_no_containers()
+                    lines = self.error_lines(out)
+                    self.assertTrue(any(expected in line for line in lines), out)
+                    self.assertEqual([line for line in lines if line.startswith('ERROR: CODEX_DIR=')
+                                      or 'CODEX_DIR と重なるかを比べられない' in line], [])
+                    if setup is home_alias:
+                        self.assertEqual(len(lines), 1, out)
+
+                self.each_mode(settings, judge, env_extra)
+
+
 class LegacyStateLaunchTests(LaunchCase):
     """改名 第 2 段: 旧 state は読まない・移さない・消さない。検出して案内するだけ。"""
 
@@ -3317,12 +3726,6 @@ class LaunchIdentityTests(LaunchCase, LaunchFilesMixin):
             local.mkdir()
             (self.conf / 'env').write_text(f'CODEX_DIR={self.codex_dir}\nSHARED_MOUNT={local}\n')
 
-        def codex_dir_is_state():
-            (local / 'state').mkdir(parents=True, mode=0o700)
-            local.chmod(0o700)
-            (local / 'state').chmod(0o700)
-            (self.conf / 'env').write_text(f'CODEX_DIR={local / "state"}\n')
-
         def local_points_into_project():
             (self.proj / 'local').mkdir()
             local.symlink_to(self.proj / 'local')
@@ -3343,7 +3746,6 @@ class LaunchIdentityTests(LaunchCase, LaunchFilesMixin):
         cases = (
             ('EXTRA_MOUNT', extra_is_state),
             ('SHARED_MOUNT', shared_is_local),
-            ('CODEX_DIR', codex_dir_is_state),
             ('CONTEXT', local_points_into_project),
             ('EXTRA_MOUNT', symlink_step_inside_extra),
             ('CLAUDE_CONFIG_DIR', claude_dir_points_at_state),

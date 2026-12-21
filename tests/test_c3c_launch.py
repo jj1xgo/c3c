@@ -2820,14 +2820,16 @@ class MountSourceStepTests(RwLaunchCase):
         with self.subTest(case='CDPATH is not used', target='-', step=True):
             self.assert_stops(self.step_text('ERROR', '作業ディレクトリ', step, '基点の .claude', self.home / '.claude'),
                               env_extra={'OLDPWD': f'{first}/link/../proj'}, args=('--',), target='-')
-        # 起動の前から OLDPWD が空だと、cd - は CDPATH の候補そのものか、無ければ今のディレクトリに入る。
+        # 起動の前から OLDPWD が空だと、cd - は、bash 5.3 では CDPATH の候補そのもの（無ければ今のディレクトリ）に入り、
+        # 5.2 では今のディレクトリに留まる。どちらの版でも同じ場所に着くように、候補の着く先から呼ぶ。
         startup = self.root / 'startup.sh'
         startup.write_text("OLDPWD=''\n")
         with self.subTest(case='empty OLDPWD'):
             self.assert_silent(env_extra={'BASH_ENV': str(startup)}, args=('--',), target='-', cwd=self.outside / 'proj')
         with self.subTest(case='empty OLDPWD, candidate with ..'):
             self.assert_stops(f'ERROR: 作業ディレクトリ（{self.outside}/proj）へ向かう途中の symlink を調べられません（CDPATH を',
-                              env_extra={'BASH_ENV': str(startup), 'CDPATH': f'{first}/link/../proj'}, args=('--',), target='-')
+                              env_extra={'BASH_ENV': str(startup), 'CDPATH': f'{first}/link/../proj'}, args=('--',), target='-',
+                              cwd=self.outside / 'proj')
         self.link(self.home / 'link', step)
         for target in (f'{self.home}/link/../proj', './link/../proj'):
             with self.subTest(case='CDPATH is not used', target=target):

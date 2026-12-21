@@ -2236,11 +2236,14 @@ run_resolve_newline_launcher_tests() {
   done
 
   # R6: CODEX_DIR の v21 の行き先（論理的な解決の先）が末尾改行の同名のとき、行き先の違いを見逃さない。
-  # 実体は $root/p、v21 の論理的な先は $root/p⏎。
-  mkdir -p "$root/p$NL" "$root/p/z"
-  chmod 700 "$root/p$NL" "$root/p/z"
-  ln -s "$root/p/z" "$root/p$NL/lnk"
-  run_launcher_check CODEX_DIR="$root/p$NL/lnk/.."
+  # 実体は $root/p、v21 の論理的な先は $root/p⏎。lnk は $root/b/z を指すので、lnk/../c は、物理的には b/c、文字で畳むと a/c。
+  # 途中の段は、どれも p の外に置く（つなぐ先そのものの中にあると、つなぐ場所へ向かう途中の段の検査で止まる）。
+  mkdir -p "$root/p$NL" "$root/p" "$root/a" "$root/b/z"
+  chmod 700 "$root/p$NL" "$root/p"
+  ln -s "$root/b/z" "$root/a/lnk"
+  ln -s "$root/p$NL" "$root/a/c"
+  ln -s "$root/p" "$root/b/c"
+  run_launcher_check CODEX_DIR="$root/a/lnk/../c"
   check "CODEX_DIR の v21 の行き先が末尾改行の同名なら違いを警告する（#315）" \
     bash -c '[ "$1" -eq 0 ] && [[ "$2" != *"結果: FAIL"* && "$2" == *"の symlink の後の .. は、v22 から"* ]]' _ "$rc" "$out"
   printf '%s\n' "$out" >> "$LOG_FILE"

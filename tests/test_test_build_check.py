@@ -288,12 +288,58 @@ class Plain(unittest.TestCase):
 
     def test_every_unittest_call_is_verbose(self):
         calls = self.unittest_calls()
-        self.assertGreaterEqual(len(calls), 19)
+        self.assertGreaterEqual(len(calls), 18)
         for rest in calls:
             self.assertIn('-v', rest, rest)
         patterns = {rest[rest.index('-p') + 1] for rest in calls if '-p' in rest}
-        for name in ('test_c3c_launch.py', 'test_test_build_check.py'):
-            self.assertIn(name, patterns)
+        self.assertIn('test_test_build_check.py', patterns)
+        self.assertEqual(self.parallel_calls(), [
+            ['test_launch_preflight'], ['test_claude_project_launch'],
+            ['test_c3c_launch'], ['test_c3c_config']])
+
+    def parallel_calls(self):
+        """run-unittest-parallel.py を呼ぶ check の行の、道具の後の引数を順に返す。"""
+        text = re.sub(r'\\\n[ \t]*', ' ', TEST_BUILD.read_text(encoding='utf-8'))
+        calls = []
+        for line in text.splitlines():
+            if not re.match(r'\s*check "', line) or PARALLEL_TOOL.name not in line:
+                continue
+            words = shlex.split(line, comments=True)
+            for index, word in enumerate(words):
+                if word.endswith('/' + PARALLEL_TOOL.name):
+                    calls.append(words[index + 1:])
+                    break
+        return calls
+
+    def run_parallel_check(self, source):
+        (self.tmp / 'test_sample.py').write_text(source, encoding='utf-8')
+        tool = self.tmp / PARALLEL_TOOL.name
+        shutil.copy(PARALLEL_TOOL, tool)
+        return self.run_check_command(
+            'env', 'PYTHONDONTWRITEBYTECODE=1', 'TEST_JOBS=2', 'python3', str(tool), 'test_sample')
+
+    def test_parallel_tool_skips_go_to_stdout(self):
+        source = 'import os\n' + SAMPLE[:SAMPLE.index('class ClassLevel')].replace(
+            "        self.skipTest('reason-plain')",
+            "        os.write(2, b'note')\n        self.skipTest('reason-plain')")
+        stdout, log, passed, failed = self.run_parallel_check(source)
+        lines = stdout.splitlines()
+        self.assertIn('note', log)
+        self.assertIn('test_plain_skip', self.only_line(lines, 'reason-plain'))
+        for reason in ('reason-plain', 'reason-doc', 'reason-sub'):
+            self.assertTrue(self.only_line(lines, reason).startswith('    skip: '), lines)
+        self.assertNotIn('unittest の集計', stdout)
+        self.assertEqual((passed, failed), (1, 0))
+
+    def test_parallel_tool_failure_counts_as_fail(self):
+        failing = SAMPLE.replace(
+            '    def test_ok(self):\n',
+            "    def test_fail(self):\n        self.fail('x')\n\n    def test_ok(self):\n",
+        )
+        for name, source in (('failure', failing), ('exit', 'import os\nos._exit(0)\n' + SAMPLE)):
+            with self.subTest(name=name):
+                _, _, passed, failed = self.run_parallel_check(source)
+                self.assertEqual((passed, failed), (0, 1))
 
 
 # 道具の中の関数を差し替える子プロセスの前置き。道具の写しを "tool" として読み、差し替えの後で入口を呼ぶ。

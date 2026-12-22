@@ -16,6 +16,7 @@ import shlex
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from test_c3c_launch import compose_binds, compose_lines
 
@@ -64,6 +65,24 @@ BINDS = [
     ('compose.shared-host.yml', '${SHARED_MOUNT:?launcher が export する}', '${CLAUDE_SHARED_HOST_PATH:?launcher が export する}',
      True, None, 'SHARED_MOUNT と同じ実体の、読むだけの別名'),
 ]
+
+# 上の source の変数と、表の ID。
+SOURCE_IDS = {
+    'CONTEXT': 'work', 'EXTRA_MOUNT': 'extra-mount', 'SHARED_MOUNT': 'shared-mount', 'CODEX_DIR': 'codex-dir',
+    'SECRETS_DIR': 'secrets-dir', 'C3C_GITCONFIG_SOURCE': 'gitconfig-file', 'AGENTS_DIR': 'agents-dir',
+    'C3C_HOME_MOUNT_SOURCE': 'home-mount', 'C3C_HOME_MOUNT_RO_SOURCE': 'home-mount-ro', 'MCP_APPROVAL_FILE': 'state-dir',
+    'CLAUDE_PROJECT_APPROVAL_FILE': 'state-dir', 'C3C_LAUNCH_IDENTITY_FILE': 'state-dir'}
+
+
+def source_id(source, table):
+    """bind の source の式が指す、表の ID。基点の項目は、表の項目の名前に在るものだけ。分からなければ None。"""
+    if source.startswith(f'{BASE}/'):
+        name = source.removeprefix(f'{BASE}/')
+        fixed = {'.claude': 'base-claude', '.claude.json': 'base-claude-json'}
+        return fixed.get(name) or ('base-items' if name in [f'.claude/{item}' for item in table.items['base-items']] else None)
+    match = re.fullmatch(r'\$\{(\w+)(?::[-?][^}]*)?\}', source)
+    return SOURCE_IDS.get(match.group(1)) if match else None
+
 
 GUARDS = ('guard_gitconfig_file', 'guard_secrets_dir', 'guard_codex_dir', 'guard_extra_mount', 'guard_shared_mount',
           'guard_shared_home_alias', 'guard_agents_dir', 'guard_home_mounts', 'guard_claude_json',
@@ -301,17 +320,21 @@ class OverlapTableTests(unittest.TestCase):
             self.fail(f'compose の bind を読めません: {error}')
         # ほかのサービスに書いた bind は、起動するコンテナには付かない。
         for name, text in composes.items():
-            self.assertEqual([line for line in compose_lines(text) if re.match(r'(?:  )?[^ ]', line)], ['services:', '  claude-auth-workspace:'],
+            headings = [line for line in compose_lines(text) if re.match(r'(?:  )?[^ ]', line)]
+            self.assertEqual(headings, ['services:', '  claude-auth-workspace:'],
                              f'{name} のサービスが claude-auth-workspace だけではありません')
         self.assertEqual(found, Counter(bind[:4] for bind in BINDS), 'compose の bind と、この試験の一覧が違います')
 
     def check_bind_ids(self, table):
         rows = {row for row, _ in table.cells}
+        for row in ('base-items', 'original-items'):
+            self.assertEqual(sorted(table.items[row]), sorted(RO_DIRS + RO_FILES), '13 項目が、表と試験の一覧で違います')
         for name, source, target, read_only, identity, reason in BINDS:
             with self.subTest(file=name, source=source, target=target):
                 self.assertNotEqual(identity is None, reason is None, '表の ID か、載せない理由のどちらか片方だけを書く')
                 if identity:
                     self.assertIn(identity, rows | set(table.cols))
+                    self.assertEqual(source_id(source, table), identity, 'source と表の ID が合いません')
                 if not read_only:
                     self.assertIn(identity, table.cols, '書ける bind は表の列に要ります')
 
@@ -420,15 +443,16 @@ realpath() {
         layout = copy.copy(self.layouts['plain'])
         layout.settings = {'HOME': layout.home, 'CLAUDE_CONFIG_DIR': layout.home,
                            **{key: layout.settings[key] for key in ('WORKING_DIR', 'RUN_DIR', 'CC_STATE_DIR', 'GITCONFIG_FILE')}}
-        for name in ('.claude.json', '.claude/hooks'):
-            with self.subTest(name=name):
+        for name, slashes in (('.claude.json', '/'), ('.claude/hooks', '/'), ('.claude.json', '//'), ('.claude/hooks', '//')):
+            with self.subTest(name=name, slashes=slashes):
                 path = layout.home / name
+                layout.settings = {**layout.settings, 'HOME': slashes + str(layout.home).lstrip('/')}
                 result = run_guards(read_texts()[0], layout, prelude='''
 realpath() {
-  if [[ " ${FUNCNAME[*]} " == *" warn_claude_config_overlaps "* && "${!#}" == %s ]]; then return 1; fi
+  if [[ " ${FUNCNAME[*]} " == *" warn_claude_config_overlaps "* && ( "${!#}" == %s || "${!#}" == /%s ) ]]; then return 1; fi
   command realpath "$@"
 }
-''' % shlex.quote(str(path)))
+''' % ((shlex.quote(str(path)),) * 2))
                 self.assertEqual(result.lines, [
                     f'WARNING: 基点の {name}（{path}）を解決できず（symlink のループなど）、書ける場所と重なるかを比べられません。'])
 
@@ -549,6 +573,22 @@ pwd() {
             with self.subTest(change=service):
                 added = composes['compose.ipv6.yml'] + f'  other: {service}\n'
                 self.assert_noticed(unreadable, type(self).check_binds, {**composes, 'compose.ipv6.yml': added})
+
+    def test_wrong_bind_ids_are_noticed(self):
+        # compose と一覧（BINDS）だけに bind を足し、表を直し忘れた形。
+        table = parse_table(read_texts()[1])
+        themes = ('compose.yml', f'{BASE}/.claude/themes', '/home/node/.claude/themes', True, 'base-items', None)
+        for change, bind in (
+                ('new item', themes),
+                ('unknown source', ('compose.yml', '/srv/reference', '/home/node/reference', True, 'base-items', None)),
+                ('unknown variable', ('compose.yml', '${OTHER:-/dev/null}', '/other', False, 'extra-mount', None)),
+                ('ID of another place', ('compose.yml', '${SECRETS_DIR:-/dev/null}', '/other', True, 'state-dir', None))):
+            with self.subTest(change=change), mock.patch(f'{__name__}.BINDS', [*BINDS, bind]):
+                self.assert_noticed('source と表の ID が合いません', type(self).check_bind_ids, table)
+        for row in ('base-items', 'original-items'):
+            with self.subTest(change=f'{row} has one more item'):
+                changed = table._replace(items={**table.items, row: [*table.items[row], 'themes']})
+                self.assert_noticed('13 項目が、表と試験の一覧で違います', type(self).check_bind_ids, changed)
 
     def test_c3c_changes_are_noticed(self):
         c3c_text, document, composes = read_texts()

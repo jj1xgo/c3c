@@ -75,12 +75,13 @@ SOURCE_IDS = {
 
 
 def source_id(source, table):
-    """bind の source の式が指す、表の ID。基点の項目は、表の項目の名前に在るものだけ。分からなければ None。"""
+    """bind の source の式が指す、表の ID。基点の項目は、表の項目の名前に在るものだけ。変数が無いときの値は /dev/null か、
+    エラー（:?）だけ（ほかの値は、表に無い場所をつなぐ）。分からなければ None。"""
     if source.startswith(f'{BASE}/'):
         name = source.removeprefix(f'{BASE}/')
         fixed = {'.claude': 'base-claude', '.claude.json': 'base-claude-json'}
         return fixed.get(name) or ('base-items' if name in [f'.claude/{item}' for item in table.items['base-items']] else None)
-    match = re.fullmatch(r'\$\{(\w+)(?::[-?][^}]*)?\}', source)
+    match = re.fullmatch(r'\$\{(\w+)(?::-/dev/null|:\?[^}]*)?\}', source)
     return SOURCE_IDS.get(match.group(1)) if match else None
 
 
@@ -582,6 +583,11 @@ pwd() {
                 ('new item', themes),
                 ('unknown source', ('compose.yml', '/srv/reference', '/home/node/reference', True, 'base-items', None)),
                 ('unknown variable', ('compose.yml', '${OTHER:-/dev/null}', '/other', False, 'extra-mount', None)),
+                ('another default, rw', ('compose.yml', '${EXTRA_MOUNT:-/srv/reference}', '/other', False, 'extra-mount', None)),
+                ('another default, ro', ('compose.yml', '${SECRETS_DIR:-/srv/reference}', '/other', True, 'secrets-dir', None)),
+                ('another default of base', ('compose.yml', '${CLAUDE_CONFIG_DIR:-/srv}/.claude', '/other', False, 'base-claude', None)),
+                ('alternative value', ('compose.yml', '${EXTRA_MOUNT:+/srv/reference}', '/other', False, 'extra-mount', None)),
+                ('under a known source', ('compose.yml', '${CODEX_DIR:-/dev/null}/sub', '/other', False, 'codex-dir', None)),
                 ('ID of another place', ('compose.yml', '${SECRETS_DIR:-/dev/null}', '/other', True, 'state-dir', None))):
             with self.subTest(change=change), mock.patch(f'{__name__}.BINDS', [*BINDS, bind]):
                 self.assert_noticed('source と表の ID が合いません', type(self).check_bind_ids, table)

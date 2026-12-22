@@ -11,6 +11,7 @@ import functools
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -248,11 +249,11 @@ done
 '''
 
 
-def run_guards(c3c_text, layout, hit=()):
-    """検査を --check と同じ順に走らせる。hit は、重なると答える 2 つの場所の ID。"""
+def run_guards(c3c_text, layout, hit=(), prelude=''):
+    """検査を --check と同じ順に走らせる。hit は、重なると答える 2 つの場所の ID。prelude は、検査の前に読ませる bash の文。"""
     with tempfile.TemporaryDirectory(prefix='cc-overlap-') as temp:
         script, record = Path(temp) / 'run.sh', Path(temp) / 'record'
-        script.write_text('set -euo pipefail\n' + extract(c3c_text) + RUNNER)
+        script.write_text('set -euo pipefail\n' + extract(c3c_text) + '\n' + prelude + RUNNER)
         record.write_text('')
         sides = [''.join(f'|{path}' for path in layout.paths[name]) + '|' for name in hit] or ['', '']
         env = {'PATH': os.environ['PATH'], 'LC_ALL': 'C.UTF-8', 'TABLE_RECORD': str(record), 'TABLE_GUARDS': ' '.join(GUARDS),
@@ -293,7 +294,10 @@ class OverlapTableTests(unittest.TestCase):
     # --- 照らす検査（直した写しでも走らせる） ---------------------------------
 
     def check_binds(self, composes):
-        found = Counter((name, *bind) for name, text in composes.items() for bind in compose_binds(text))
+        try:
+            found = Counter((name, *bind) for name, text in composes.items() for bind in compose_binds(text))
+        except ValueError as error:
+            self.fail(f'compose の bind を読めません: {error}')
         self.assertEqual(found, Counter(bind[:4] for bind in BINDS), 'compose の bind と、この試験の一覧が違います')
 
     def check_bind_ids(self, table):
@@ -329,6 +333,14 @@ class OverlapTableTests(unittest.TestCase):
                     wanted = {frozenset((str(a), str(b))) for a in mine for b in other}
                     with self.subTest(layout=name, row=row, item=item, col=col):
                         self.assertEqual(wanted - compared, set(), '綴りか実体の比較が足りません')
+
+    def check_warned_forms(self, c3c_text):
+        for name, layout in self.layouts.items():
+            warned = [c for c in self.quiet(c3c_text, name).compared if c.function in ('warn_rw_overlaps', 'warn_item_overlaps')]
+            self.assertTrue(warned)
+            reals = {str(real) for _, real in layout.paths.values()}
+            with self.subTest(layout=name):
+                self.assertEqual({path for c in warned for path in (c.first, c.second)} - reals, set(), '警告が実体でないパスを比べました')
 
     def check_results(self, c3c_text, table, only=None):
         """1 組ずつ重なると答えさせ、出た種類を表と比べる。only は、見る組を絞る ID の集合。"""
@@ -381,6 +393,36 @@ class OverlapTableTests(unittest.TestCase):
         c3c_text, document, _ = read_texts()
         self.check_forms(c3c_text, parse_table(document))
 
+    def test_warning_compares_real(self):
+        self.check_warned_forms(read_texts()[0])
+
+    def test_unresolvable_place_warns_once(self):
+        # 型の検査の後に解決できなくなった場所。いくつもの比較で使っても、知らせるのは 1 行で、残りは比べる。
+        layout = self.layouts['full']
+        path = layout.paths['base-claude-json'][1]
+        result = run_guards(read_texts()[0], layout, prelude='''
+realpath() {
+  if [[ " ${FUNCNAME[*]} " == *" warn_claude_config_overlaps "* && "${!#}" == %s ]]; then return 1; fi
+  command realpath "$@"
+}
+''' % shlex.quote(str(path)))
+        self.assertEqual(result.lines, [
+            f'WARNING: 基点の .claude.json（{path}）を解決できず（symlink のループなど）、書ける場所と重なるかを比べられません。'])
+        self.assertIn(frozenset(('original-items/hooks', 'base-claude')), result.pairs)
+
+    def test_unreadable_position_of_base_stops(self):
+        # 基点の .claude に入れても、その位置が求まらなければ止める。
+        layout = self.layouts['full']
+        spelled, real = layout.paths['base-claude']
+        result = run_guards(read_texts()[0], layout, prelude='''
+pwd() {
+  if [[ "$PWD" == %s || "$PWD" == %s ]]; then return 1; fi
+  builtin pwd "$@"
+}
+''' % (shlex.quote(str(spelled)), shlex.quote(str(real))))
+        self.assertEqual(len(result.lines), 1, result.lines)
+        self.assertRegex(result.lines[0], r'^ERROR: .*/\.claude に入れません')
+
     def test_result_of_each_pair_matches_table(self):
         c3c_text, document, _ = read_texts()
         self.check_results(c3c_text, parse_table(document))
@@ -432,14 +474,20 @@ class OverlapTableTests(unittest.TestCase):
         _, _, composes = read_texts()
         shared = '      - ${SHARED_MOUNT:-/dev/null}:/shared\n'
         hooks = f'      - {BASE}/.claude/hooks:/home/node/.claude/hooks:ro\n'
+        differ, unreadable = 'compose の bind と、この試験の一覧が違います', 'compose の bind を読めません'
         for change, old, new in (
                 ('another source of a variable', shared, shared + '      - ${SHARED_MOUNT:-/dev/null}/sub:/sub\n'),
                 ('another target of a source', shared, shared + '      - ${SHARED_MOUNT:-/dev/null}:/other\n'),
                 ('one target less', f'      - {BASE}/.claude.json:/home/node/.claude/.claude.json\n', ''),
                 ('hooks without :ro', hooks, hooks.replace(':ro\n', '\n'))):
             with self.subTest(change=change):
-                self.assert_noticed('compose の bind と、この試験の一覧が違います', type(self).check_binds,
+                self.assert_noticed(differ, type(self).check_binds,
                                     {**composes, 'compose.yml': self.replaced(composes['compose.yml'], old, new)})
+
+        for key in ('"volumes":', "'volumes':", 'volumes :', '? volumes', 'volumes: [/tmp/example:/example]'):
+            with self.subTest(change=key):
+                added = composes['compose.ipv6.yml'] + f'  other:\n    {key}\n      - /tmp/example:/example\n'
+                self.assert_noticed(unreadable, type(self).check_binds, {**composes, 'compose.ipv6.yml': added})
 
     def test_c3c_changes_are_noticed(self):
         c3c_text, document, composes = read_texts()
@@ -456,6 +504,8 @@ class OverlapTableTests(unittest.TestCase):
                 ('spelled AGENTS_DIR is not collected for CODEX_DIR', forms, gate,
                  gate + '      esac\n      case "$item" in "AGENTS_DIR|$AGENTS_DIR_SPELLED") continue ;;\n',
                  cls.check_forms, (table,)),
+                ('spelled path is warned', '警告が実体でないパスを比べました', '  path="${_hm_forms[-1]}"\n}', '  path="${_hm_forms[0]}"\n}',
+                 cls.check_warned_forms, ()),
                 ('one more item', '知らないパスを比べました', 'CLAUDE_CONFIG_RO_DIRS=(hooks ', 'CLAUDE_CONFIG_RO_DIRS=(hooks more ',
                  cls.check_compared, (table,)),
                 ('SHARED_MOUNT is not warned', 'home-mount + shared-mount',

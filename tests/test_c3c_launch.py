@@ -2698,6 +2698,10 @@ class RwOverlapWarnTests(RwLaunchCase):
             self.link(self.claude / 'settings.json', target)
             self.link(self.cfg / '.claude.json', target)
             self.assert_warns(self.json_in_line(target, '元の ~/.claude/settings.json', target), CLAUDE_CONFIG_DIR=self.cfg)
+        with self.subTest(case='two original items'):
+            # 2 つの項目が当たっても、警告は最初の項目の 1 行だけ。
+            self.link(self.claude / 'CLAUDE.md', target)
+            self.assert_warns(self.json_in_line(target, '元の ~/.claude/settings.json', target), CLAUDE_CONFIG_DIR=self.cfg)
 
     def test_config_dir_overlapping_original_warns(self):
         base = self.cfg / '.claude'
@@ -3810,7 +3814,8 @@ def compose_binds(text):
     """compose の volumes の中の bind を、(source の式, 宛先の式, 読み取り専用か) のリストにして、書いてある順に返す。
 
     読むのは、短い書式（読み取り専用は :ro）と、type: bind の長い書式（読み取り専用は read_only: true）。コメント（行頭か
-    空白の後の #）は落として読み、volumes: と同じインデントのリストも volumes の中として読む。読めない書き方は ValueError。"""
+    空白の後の #）は落として読み、volumes: と同じインデントのリストも volumes の中として読む。読めない書き方（引用符を付けた
+    キーなど、volumes の語が volumes: だけの行でない所に在るときを含む）は ValueError。"""
     found = []
     lines = [re.sub(r'(^|\s)#.*$', '', line).rstrip() for line in text.splitlines()]
     volumes_indent = None
@@ -3830,7 +3835,7 @@ def compose_binds(text):
             volumes_indent = indent
             i += 1
             continue
-        if stripped.startswith('volumes:'):
+        if re.search(r'\bvolumes\b', stripped):
             raise ValueError(f'volumes の書き方を読めません: {stripped}')
         if volumes_indent is None:
             i += 1
@@ -5031,6 +5036,8 @@ class LaunchIdentityTests(LaunchCase, LaunchFilesMixin):
                 self.assertEqual(compose_rw_bind_sources(text), expected[label])
         # 読めない書き方（流れの書式、引用した type）は止める。
         unreadable = {
+            'quoted key': 'services:\n  a:\n    "volumes":\n      - ${EXTRA_MOUNT}:/extra\n',
+            'space after key': 'services:\n  a:\n    volumes :\n      - ${EXTRA_MOUNT}:/extra\n',
             'flow': 'services:\n  a:\n    volumes: [${EXTRA_MOUNT}:/extra]\n',
             'quoted type': head + '      - type: "bind"\n        source: ${CODEX_DIR}\n        target: /x\n',
             # volumes: と同じインデントで、項目の - だけを 1 行に置く書き方（PR 後の確認限定巡の Codex M1）。

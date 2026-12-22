@@ -2070,7 +2070,7 @@ prepare_claude_config_ro() {
     fi
   done
 
-  if ! (cd "$cfg" 2>/dev/null); then
+  if ! (cd "$cfg" 2>/dev/null && pwd -P >/dev/null); then
     guard_fail "ERROR: $cfg に入れません（パーミッションを確認してください）。起動を中止します。" || return 1
   fi
   return 0
@@ -2686,8 +2686,12 @@ rw_warn_area() {
   path="${_hm_forms[-1]}"
 }
 
-# 重なりを比べられない場所の警告。$1 = 表示名、$2 = パス。
+# 重なりを比べられない場所の警告。同じ場所をいくつもの比較で使うので、知らせた場所を GUARD_PASSED（プロジェクトごとに空にする）に
+# 「比べられない|<表示名>|<パス>」で覚え、1 回だけ出す。$1 = 表示名、$2 = パス。
 warn_uncompared() {
+  local key="比べられない|$1|$2"
+  [[ -z "${GUARD_PASSED[$key]:-}" ]] || return 0
+  GUARD_PASSED[$key]=1
   guard_warn "WARNING: $1（$2）を解決できず（symlink のループなど）、書ける場所と重なるかを比べられません。"
 }
 
@@ -2773,6 +2777,7 @@ warn_claude_config_overlaps() {
   fi
   for name in "${CLAUDE_CONFIG_RO_DIRS[@]}" "${CLAUDE_CONFIG_RO_FILES[@]}"; do
     _hm_forms=()
+    _hm_mids=()
     if home_mount_forms "$base/$name" 2>/dev/null; then
       own+=("$name|${_hm_forms[-1]}")
     elif [[ -z "$label" ]]; then
@@ -2788,9 +2793,11 @@ warn_claude_config_overlaps() {
 
   [[ -n "${CLAUDE_CONFIG_DIR:-}" ]] || return 0
   _hm_forms=()
+  _hm_mids=()
   if home_mount_forms "$HOME/.claude" 2>/dev/null; then
     source="${_hm_forms[-1]}"
     _hm_forms=()
+    _hm_mids=()
     if ! home_mount_forms "$base" 2>/dev/null || [[ "${_hm_forms[-1]}" != "$source" ]]; then
       warn_rw_overlaps original "元の ~/.claude" "$HOME/.claude" \
         作業ディレクトリ EXTRA_MOUNT SHARED_MOUNT "基点の .claude" "基点の .claude.json"
@@ -2799,6 +2806,7 @@ warn_claude_config_overlaps() {
     protected=()
     for name in "${CLAUDE_CONFIG_RO_DIRS[@]}" "${CLAUDE_CONFIG_RO_FILES[@]}"; do
       _hm_forms=()
+      _hm_mids=()
       if ! home_mount_forms "$HOME/.claude/$name" 2>/dev/null; then
         [[ -n "$label" ]] || label="$name"
         continue
@@ -2815,9 +2823,11 @@ warn_claude_config_overlaps() {
     warn_uncompared "元の ~/.claude" "$HOME/.claude"
   fi
   _hm_forms=()
+  _hm_mids=()
   if home_mount_forms "$HOME/.claude.json" 2>/dev/null; then
     source="${_hm_forms[-1]}"
     _hm_forms=()
+    _hm_mids=()
     if home_mount_forms "$base.json" 2>/dev/null && [[ "${_hm_forms[-1]}" == "$source" ]]; then return 0; fi
   fi
   warn_rw_overlaps original "元の ~/.claude.json" "$HOME/.claude.json" \

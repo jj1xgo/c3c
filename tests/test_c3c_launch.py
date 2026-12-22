@@ -9,6 +9,7 @@ tests/test_launch_preflight.py と同じ方式（隔離 HOME・fixture project�
 契約は c3c 第2a段階で決めた（PR #134）。v22 で CLI の選択と記憶を外した（PR #285）。
 """
 
+from collections import Counter
 import fcntl
 import hashlib
 import itertools
@@ -2492,6 +2493,336 @@ STEP_STOPS = {
     'STATE': ('c3c の state directory', ('.claude',)),
     'APPROVAL': ('承認の記録', ('.claude', 'CODEX_DIR', 'HOME_MOUNT')),
 }
+
+
+class RwOverlapWarnTests(RwLaunchCase):
+    """#369: コンテナの書ける場所が、ホストの Claude の設定・AGENTS_DIR・HOME の 2 キーと重なれば、止めずに警告する。
+
+    重なりの WARNING の行（途中の段の警告は含めない）の全部を、起動と --check の両方で期待と比べる。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.claude = self.home / '.claude'
+        self.claude_json = self.home / '.claude.json'
+
+    # --- 警告の文 -----------------------------------------------------------
+
+    def base_line(self, other, real=None):
+        return (f'WARNING: {other} が {real or self.claude} を含む（または含まれる）ため、別の rw マウント経由で書けます。'
+                '~/.claude 設定の読み取り専用保護はこの経路には効きません。')
+
+    def agents_line(self, agents, other):
+        return f'WARNING: AGENTS_DIR={agents} と {other} の範囲が重なるため、別の rw マウント経由で書けます。'
+
+    def home_line(self, key, source, other):
+        return f'WARNING: {key}={source} と {other} の範囲が重なるため、別の rw マウント経由でも書けます。'
+
+    def base_json_line(self, other, real):
+        return f'WARNING: {other} が 基点の .claude.json（{real}）と重なるため、別の rw マウント経由で書けます。'
+
+    def original_line(self, other, label, real):
+        return (f'WARNING: {other} が {label}（{real}）と重なるため、コンテナから書けます。'
+                'ホストの Claude Code が読む設定です。')
+
+    def json_in_line(self, real, label, where):
+        return (f'WARNING: 基点の .claude.json の実体（{real}）が {label}（{where}）と重なるため、'
+                'そのファイルをコンテナから書けます。')
+
+    def unresolved_line(self, label, path):
+        return (f'WARNING: {label}（{path}）を解決できず（symlink のループなど）、'
+                '書ける場所と重なるかを比べられません。')
+
+    # --- 判定 ---------------------------------------------------------------
+
+    def overlap_lines(self, out):
+        return Counter(line for line in out.splitlines() if line.startswith('WARNING:') and '途中の段' not in line
+                       and re.search(r'重なるため|を含む（または含まれる）|比べられません', line))
+
+    def assert_warns(self, *lines, env_extra=None, status=True, **settings):
+        def judge(mode, result, out):
+            self.assertEqual(result.returncode, 0, out)
+            self.assertEqual(self.error_lines(out), [])
+            self.assertEqual(self.overlap_lines(out), Counter(lines), out)
+            if mode == 'launch':
+                self.assertEqual(len(self.main_runs()), 1, out)
+            elif status:
+                self.assertIn('→ 結果: WARN', out)
+
+        self.each_mode({'CODEX_DIR': None, **settings}, judge, env_extra)
+
+    def assert_warns_then_stops(self, needle, *lines, **settings):
+        """警告が出た後に、needle を含む ERROR で止まる。"""
+        def judge(mode, result, out):
+            self.judge_stop(needle, mode, result, out)
+            self.assertEqual(self.overlap_lines(out), Counter(lines), out)
+            shown = out.splitlines()
+            stop = next(i for i, line in enumerate(shown) if line.startswith('ERROR:') and needle in line)
+            for line in lines:
+                self.assertLess(shown.index(line), stop, out)
+
+        self.each_mode({'CODEX_DIR': None, **settings}, judge)
+
+    def file(self, path, text='{}'):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    # --- 足りなかった組 -----------------------------------------------------
+
+    def test_file_mount_warns(self):
+        with self.subTest(case='settings.json'):
+            target = self.file(self.claude / 'settings.json')
+            self.assert_warns(self.base_line(target), EXTRA_MOUNT=target)
+        with self.subTest(case='hooks'):
+            self.reset()
+            target = self.file(self.claude / 'hooks' / 'a.sh')
+            self.assert_warns(self.base_line(target), EXTRA_MOUNT=target)
+        with self.subTest(case='AGENTS_DIR'):
+            self.reset()
+            target = self.file(self.home / 'ag' / 'a.md')
+            self.assert_warns(self.agents_line(self.home / 'ag', target), AGENTS_DIR='~/ag', EXTRA_MOUNT=target)
+        for key in ('HOME_MOUNT', 'HOME_MOUNT_RO'):
+            with self.subTest(case=key):
+                self.reset()
+                target = self.file(self.home / 'data' / 'a.txt')
+                self.assert_warns(self.home_line(key, self.home / 'data', target), EXTRA_MOUNT=target, **{key: '~/data'})
+
+    def test_double_slash_warns(self):
+        with self.subTest(case='HOME'):
+            target = self.directory(self.claude / 'hooks')
+            self.assert_warns(self.base_line(target), env_extra={'HOME': f'/{self.home}'}, EXTRA_MOUNT=target)
+        with self.subTest(case='CLAUDE_CONFIG_DIR'):
+            self.reset()
+            target = self.directory(self.cfg / '.claude' / 'hooks')
+            self.assert_warns(self.base_line(target, self.cfg / '.claude'), CLAUDE_CONFIG_DIR=f'/{self.cfg}', EXTRA_MOUNT=target)
+        with self.subTest(case='AGENTS_DIR'):
+            self.reset()
+            target = self.directory(self.home / 'ag' / 'child')
+            self.assert_warns(self.agents_line(self.home / 'ag', target), AGENTS_DIR=f'/{self.home}/ag', EXTRA_MOUNT=target)
+
+    def test_double_slash_agents_dir_warns(self):
+        with self.subTest(case='base'):
+            skills = self.directory(self.claude / 'skills')
+            self.assert_warns(self.agents_line(skills, self.claude), AGENTS_DIR=f'/{skills}')
+        with self.subTest(case='CODEX_DIR'):
+            self.reset()
+            agents = self.directory(self.home / 'ag')
+            self.assert_warns_then_stops(f'AGENTS_DIR（{agents}）と重なります', self.agents_line(agents, agents),
+                                         AGENTS_DIR=f'/{agents}', CODEX_DIR=agents)
+
+    def test_original_claude_dir_warns(self):
+        with self.subTest(case='EXTRA_MOUNT'):
+            hooks = self.directory(self.claude / 'hooks')
+            self.assert_warns(self.original_line(hooks, '元の ~/.claude', self.claude),
+                              CLAUDE_CONFIG_DIR=self.cfg, EXTRA_MOUNT='~/.claude/hooks')
+        with self.subTest(case='SHARED_MOUNT'):
+            self.reset()
+            self.assert_warns(self.original_line(self.claude, '元の ~/.claude', self.claude),
+                              CLAUDE_CONFIG_DIR=self.cfg, SHARED_MOUNT='~/.claude')
+        with self.subTest(case='work'):
+            self.reset()
+            real = self.directory(self.proj / 'dot')
+            self.link(self.claude, real)
+            self.assert_warns(self.original_line(self.proj, '元の ~/.claude', real), CLAUDE_CONFIG_DIR=self.cfg)
+
+    def test_original_items_warn_once_per_place(self):
+        a, b = self.directory(self.home / 'a'), self.directory(self.home / 'b')
+        self.link(self.claude / 'settings.json', self.file(a / 's.json'))
+        self.link(self.claude / 'CLAUDE.md', self.file(a / 'c.md', ''))
+        self.link(self.claude / 'statusline.sh', self.file(b / 'st.sh', ''))
+        self.link(self.claude / 'hooks', self.directory(b / 'hk'))
+        self.assert_warns(self.original_line(a, '元の ~/.claude/settings.json', a / 's.json'),
+                          self.original_line(b, '元の ~/.claude/hooks', b / 'hk'),
+                          CLAUDE_CONFIG_DIR=self.cfg, EXTRA_MOUNT='~/a', SHARED_MOUNT='~/b')
+
+    def test_original_claude_json_warns(self):
+        with self.subTest(case='base .claude'):
+            target = self.file(self.cfg / '.claude' / 'runtime.json')
+            self.link(self.claude_json, target)
+            self.assert_warns(self.original_line(self.cfg / '.claude', '元の ~/.claude.json', target), CLAUDE_CONFIG_DIR=self.cfg)
+        with self.subTest(case='SHARED_MOUNT'):
+            self.reset()
+            target = self.file(self.home / 'dotf' / 'cj.json')
+            self.link(self.claude_json, target)
+            self.assert_warns(self.original_line(self.home / 'dotf', '元の ~/.claude.json', target),
+                              CLAUDE_CONFIG_DIR=self.cfg, SHARED_MOUNT='~/dotf')
+
+    def test_missing_claude_dir_warns(self):
+        self.claude.rmdir()
+
+        def judge(mode, result, out):
+            self.assertEqual(result.returncode, 0, out)
+            self.assertEqual(self.error_lines(out), [])
+            self.assertEqual(self.overlap_lines(out), Counter((
+                self.base_line(self.home), self.base_json_line(self.home, self.claude_json))), out)
+            if mode == 'check':
+                self.assertIn('→ 結果: WARN', out)
+                self.assertFalse(os.path.lexists(self.claude), '--check が ~/.claude を作りました')
+            else:
+                self.assertEqual(len(self.main_runs()), 1, out)
+
+        self.each_mode({'CODEX_DIR': None, 'EXTRA_MOUNT': self.home}, judge)
+
+    def test_claude_json_inside_mount_warns(self):
+        for key in ('EXTRA_MOUNT', 'SHARED_MOUNT'):
+            with self.subTest(case=key):
+                self.reset()
+                target = self.file(self.home / 'dotf' / 'cj.json')
+                self.link(self.claude_json, target)
+                self.assert_warns(self.base_json_line(self.home / 'dotf', target), **{key: '~/dotf'})
+        with self.subTest(case='work'):
+            self.reset()
+            target = self.file(self.proj / 'cj.json')
+            self.link(self.claude_json, target)
+            self.assert_warns(self.base_json_line(self.proj, target))
+
+    def test_claude_json_in_other_place_warns(self):
+        with self.subTest(case='base item'):
+            target = self.file(self.claude / 'settings.json')
+            self.link(self.claude_json, target)
+            self.assert_warns(self.json_in_line(target, '基点の .claude/settings.json', target))
+        with self.subTest(case='AGENTS_DIR'):
+            self.reset()
+            target = self.file(self.home / 'ag' / 'cj.json')
+            self.link(self.claude_json, target)
+            self.assert_warns(self.json_in_line(target, 'AGENTS_DIR', self.home / 'ag'), AGENTS_DIR='~/ag')
+        with self.subTest(case='original .claude'):
+            self.reset()
+            target = self.file(self.claude / 'other.json')
+            self.link(self.cfg / '.claude.json', target)
+            self.assert_warns(self.json_in_line(target, '元の ~/.claude', self.claude), CLAUDE_CONFIG_DIR=self.cfg)
+        with self.subTest(case='original item'):
+            self.reset()
+            target = self.file(self.home / 'a' / 's.json')
+            self.link(self.claude / 'settings.json', target)
+            self.link(self.cfg / '.claude.json', target)
+            self.assert_warns(self.json_in_line(target, '元の ~/.claude/settings.json', target), CLAUDE_CONFIG_DIR=self.cfg)
+
+    def test_config_dir_overlapping_original_warns(self):
+        base = self.cfg / '.claude'
+        with self.subTest(case='inside original'):
+            self.link(base, self.directory(self.claude / 'hooks' / 'sub'))
+            self.assert_warns(self.original_line(base, '元の ~/.claude', self.claude), CLAUDE_CONFIG_DIR=self.cfg)
+        with self.subTest(case='original item inside'):
+            self.reset()
+            target = self.file(base / 'other.md', '')
+            self.link(self.claude / 'CLAUDE.md', target)
+            self.assert_warns(self.original_line(base, '元の ~/.claude/CLAUDE.md', target), CLAUDE_CONFIG_DIR=self.cfg)
+
+    def test_unresolvable_original_item_warns(self):
+        settings = self.claude / 'settings.json'
+        for name in ('settings.json', 'CLAUDE.md'):
+            self.link(self.claude / name, self.claude / name)
+        hooks = self.directory(self.claude / 'hooks')
+        lines = (self.unresolved_line('元の ~/.claude/settings.json', settings),
+                 self.original_line(hooks, '元の ~/.claude', self.claude))
+        self.assert_warns(*lines, CLAUDE_CONFIG_DIR=self.cfg, EXTRA_MOUNT='~/.claude/hooks')
+
+        def judge(mode, result, out):
+            self.judge_stop(f'元の ~/.claude の 13 項目（{settings}）のパスを解決できません', mode, result, out)
+            self.assertEqual(self.overlap_lines(out), Counter(lines if mode == 'check' else ()), out)
+
+        with self.subTest(case='HOME_MOUNT'):
+            self.directory(self.home / 'data')
+            self.each_mode({'CODEX_DIR': None, 'CLAUDE_CONFIG_DIR': self.cfg, 'EXTRA_MOUNT': '~/.claude/hooks',
+                            'HOME_MOUNT': '~/data'}, judge)
+
+    def test_agents_dir_with_missing_base_warns(self):
+        (self.cfg / '.claude').rmdir()
+        self.assert_warns(self.agents_line(self.cfg, self.cfg / '.claude'),
+                          self.json_in_line(self.cfg / '.claude.json', 'AGENTS_DIR', self.cfg),
+                          CLAUDE_CONFIG_DIR=self.cfg, AGENTS_DIR=self.cfg)
+
+    def test_unenterable_base_is_left_to_the_stop(self):
+        if os.geteuid() == 0:
+            self.skipTest('root は権限の無いディレクトリにも入れます')
+        self.claude.chmod(0o600)
+        self.addCleanup(self.claude.chmod, 0o700)
+
+        def judge(mode, result, out):
+            needle = f'{self.claude} に入れません' if mode == 'check' else f'{self.claude}/hooks を作成できません'
+            self.judge_stop(needle, mode, result, out)
+            self.assertEqual(len(self.error_lines(out)), 1, out)
+            self.assertEqual(self.overlap_lines(out), Counter((self.base_json_line(self.home, self.claude_json),)), out)
+
+        self.each_mode({'CODEX_DIR': None, 'EXTRA_MOUNT': self.home}, judge)
+
+    def test_failed_setting_is_not_compared(self):
+        # 検査に落ちた値（相対パス）を、プロジェクトを基準に比べて警告しない。
+        self.link(self.proj / 'rel', self.directory(self.claude / 'hooks'))
+        self.write_env(CODEX_DIR=None, EXTRA_MOUNT='rel')
+        result = self.run_c3c('--check', str(self.proj), cwd=self.proj)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, out)
+        self.assertEqual(len(self.error_lines(out)), 1, out)
+        self.assertIn('EXTRA_MOUNT=rel', self.error_lines(out)[0])
+        self.assertEqual(self.overlap_lines(out), Counter(), out)
+
+    # --- 変わらない組 -------------------------------------------------------
+
+    def test_neighbours_are_silent(self):
+        with self.subTest(case='same prefix'):
+            self.directory(self.home / '.claude2')
+            self.assert_warns(status=False, EXTRA_MOUNT='~/.claude2')
+        with self.subTest(case='HOME is a symlink'):
+            self.reset()
+            home = self.link(self.root / 'home-link', self.home)
+            project = self.directory(self.home / 'work')
+            shutil.copytree(self.conf, project / '.c3c')
+            (project / '.c3c' / 'env').write_text('')
+            for argv in (('--check', str(home / 'work')), (str(home / 'work'),)):
+                result = self.run_c3c(*argv, env_extra={'HOME': str(home)})
+                out = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, out)
+                self.assertEqual(self.overlap_lines(out), Counter(), out)
+        with self.subTest(case='no ~/.claude'):
+            self.reset()
+            self.claude.rmdir()
+            self.assert_warns(status=False, EXTRA_MOUNT=self.outside)
+            self.assertTrue((self.claude / 'hooks').is_dir())
+        with self.subTest(case='base is a symlink to the original'):
+            self.reset()
+            self.link(self.cfg / '.claude', self.claude)
+            self.assert_warns(status=False, CLAUDE_CONFIG_DIR=self.cfg)
+
+    def test_same_base_warns_once(self):
+        hooks = self.directory(self.claude / 'hooks')
+        self.assert_warns(self.base_line(hooks), CLAUDE_CONFIG_DIR=self.home, EXTRA_MOUNT='~/.claude/hooks')
+
+    def test_two_places_warn_separately(self):
+        hooks, skills = self.directory(self.claude / 'hooks'), self.directory(self.claude / 'skills')
+        self.assert_warns(self.base_line(hooks), self.base_line(skills), EXTRA_MOUNT=hooks, SHARED_MOUNT=skills)
+
+    def test_each_shared_place_warns(self):
+        with self.subTest(case='work'):
+            real = self.directory(self.proj / 'dot')
+            self.link(self.claude, real)
+            self.assert_warns(self.base_line(self.proj, real))
+        data = self.home / 'data'
+        for key in ('AGENTS_DIR', 'HOME_MOUNT', 'HOME_MOUNT_RO'):
+            with self.subTest(case=key):
+                self.reset()
+                child = self.directory(data / 'child')
+                line = self.agents_line(data, child) if key == 'AGENTS_DIR' else self.home_line(key, data, child)
+                self.assert_warns(line, SHARED_MOUNT=child, **{key: '~/data'})
+        with self.subTest(case='AGENTS_DIR in base'):
+            self.reset()
+            skills = self.directory(self.claude / 'skills')
+            self.assert_warns(self.agents_line(skills, self.claude), AGENTS_DIR=skills)
+
+    def test_agents_dir_and_codex_dir_warn_then_stop(self):
+        codex = self.directory(self.home / 'ag' / 'codex')
+        self.assert_warns_then_stops(f'AGENTS_DIR（{self.home}/ag）と重なります', self.agents_line(self.home / 'ag', codex),
+                                     AGENTS_DIR='~/ag', CODEX_DIR=codex)
+
+    def test_warnings_continue_after_a_stop(self):
+        hooks = self.directory(self.claude / 'hooks')
+        self.write_env(CODEX_DIR='~/.claude', EXTRA_MOUNT='~/.claude/hooks')
+        result = self.run_c3c('--check', str(self.proj))
+        out = result.stdout + result.stderr
+        self.judge_stop(f'HOME の Claude 設定（{self.claude}）と重なります', 'check', result, out)
+        self.assertEqual(self.overlap_lines(out), Counter((self.base_line(hooks),)), out)
 
 
 class MountSourceStepTests(RwLaunchCase):

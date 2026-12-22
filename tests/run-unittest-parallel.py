@@ -17,7 +17,7 @@
 必ず回収する。入力の検査の間と、後始末が済んで信号を戻した後に届いたものは、OS の既定のまま終わる。
 約束するのはこれだけで、次は約束の外:
   1. ほかの信号（SIGKILL・SIGHUP など）
-  2. 始めから無視されている信号（無視のままにする）
+  2. 始めから無視されている SIGINT・SIGTERM（無視のままにする）
   3. 信号を送っても OS の中で終わらない処理（ディスクの無応答など）。読み手が止まっただけのパイプや端末への
      書き込み待ちは約束の中
   4. 一時ディレクトリを消せないとき（残る。終了コードの番号は守る）
@@ -141,10 +141,13 @@ def flatten(suite):
 
 
 def custom_suites(suite):
-    """unittest.TestSuite でない束の型の名前。flatten() で束を開くと、その run() が走らなくなる"""
+    """標準のままでない束の説明。flatten() で束を開くと、足した run() などが走らなくなる"""
     if type(suite) is not unittest.TestSuite:
         yield type(suite).__name__
         return
+    added = set(vars(suite)) - set(vars(unittest.TestSuite()))
+    if added:
+        yield 'TestSuite（%s を足している）' % '・'.join(sorted(added))
     for item in suite:
         if isinstance(item, unittest.TestSuite):
             yield from custom_suites(item)
@@ -161,7 +164,7 @@ def collect(name, report):
         return None
     custom = sorted(set(custom_suites(suite)))
     if custom:
-        report.write('ERROR: load_tests が unittest.TestSuite でないものを返しています: %s\n' % ', '.join(custom))
+        report.write('ERROR: load_tests が標準の unittest.TestSuite でないものを返しています: %s\n' % ', '.join(custom))
         return None
     tests = list(flatten(suite))
     foreign = [test.id() for test in tests if not test.id().startswith(name + '.')]

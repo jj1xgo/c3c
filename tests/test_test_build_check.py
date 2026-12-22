@@ -667,6 +667,23 @@ def load_tests(loader, tests, pattern):
                 self.assertIn('Guard', out)
                 self.assertEqual(self.last_line(out), 'FAILED (errors=1)')
 
+    def test_patched_suite_fails(self):
+        head = r'''
+class C(unittest.TestCase):
+    def test_a(self): pass
+def load_tests(loader, tests, pattern):
+    def guard(result, debug=False):
+        raise OSError('prepare failed')
+    tests.run = guard
+'''
+        for tail in ('    return tests\n', '    return unittest.TestSuite([tests])\n'):
+            with self.subTest(tail=tail):
+                self.write_module(head + tail)
+                rc, out, _ = self.run_tool()
+                self.assertEqual(rc, 1, out)
+                self.assertIn('TestSuite（run を足している）', out)
+                self.assertEqual(self.last_line(out), 'FAILED (errors=1)')
+
     def test_exit_while_loading_fails(self):
         for source in (
                 'os._exit(0)\n',
@@ -1261,28 +1278,22 @@ def load_tests(loader, tests, pattern):
         self.assert_scratch_empty()
 
     def test_leftover_grandchild_does_not_hang(self):
+        # 孫は alive がある間だけ待つ。一時ディレクトリが消えると自分で終わるので、記録した PID に
+        # 信号を送らない（PID が別のプロセスに渡っていても止めない）。通知が届かなくても 120 秒で終わる
+        (self.dir / 'alive').touch()
         self.write_module(r'''
             import subprocess
             class C(unittest.TestCase):
                 def test_a(self):
-                    # run_tool の時間切れより長くし、後始末のときに PID が別のプロセスに渡らないようにする
-                    child = subprocess.Popen(['sleep', '120'])
-                    with open(os.path.join(DIR, 'grandchild'), 'w') as stream:
-                        stream.write(str(child.pid))
+                    subprocess.Popen(['sh', '-c',
+                                      'n=0; while [ -e "$1" ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done',
+                                      'sh', os.path.join(DIR, 'alive')])
             ''')
-
-        def stop():
-            for pid in self.pids('grandchild'):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-
-        self.addCleanup(stop)
         started = time.monotonic()
         rc, out, _ = self.run_tool()
         self.assertEqual(rc, 0, out)
         self.assertLess(time.monotonic() - started, 15)
+
 
 if __name__ == '__main__':
     unittest.main()

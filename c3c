@@ -59,7 +59,7 @@ export -n \
   _legacy_vars_found _lek_new _lek_old _lek_pair _lek_rc _li_reason _li_sources _lv \
   _ms_real _ms_spelled age agents_path alias \
   approval_store arg argc args auth_json_perm bad base boundary_keys_found build_epoch c candidate candidates \
-  cfg cfg_real chain check_paths codex_cachebust codex_dir_logical codex_dir_perm codex_dir_real codex_homes codex_real_msg \
+  cfg chain check_paths codex_cachebust codex_dir_logical codex_dir_perm codex_dir_real codex_homes codex_real_msg \
   codex_value combined comp config_rc content_hash create created credentials credentials_mids cur current_hash \
   current_ref d dir dir_forms dir_ids dir_mids entry_rc exists_rc expected export_dir_perm extra f fail fail_names \
   fallback fetch_rc file files fixed form forms_rc found fp fp_desc fp_json from_ledger from_ledger_flags \
@@ -67,7 +67,7 @@ export -n \
   identity_store image_args image_check_tmp image_desc image_exists_rc image_json image_rc img_desc info \
   info_prefix input item key kind label launcher_dir launcher_path layout ledger_fd ledger_tmp leftover \
   leftover_bytes legacy_path line link links mcp_config mcp_confirm mid mine n name new new_path next nf_key \
-  node_value normalized now old origin_text other other_real out override own p pair part parts pass path phase \
+  node_value normalized now old origin_text other out override own p pair part parts pass path phase \
   pin_file preference_store project project_confirm project_count project_err project_hash project_out project_rc \
   protected protected_mids pwd_attrs pwd_probe q_new q_old rand rc real real_home real_relative recorded recorded_base_image \
   recorded_hash recorded_ref ref relative removed_setting_rc repo resolve_rc resolved rest ro_source ro_spelled \
@@ -167,6 +167,7 @@ COMPOSE_OVERRIDE_ARGS=()
 # 自分の名前を足す。--check は検査が
 # 失敗しても次へ進むので、後の重なりの検査が、失敗した設定の値を比べて同じ失敗を別の文で繰り返さないために見る。
 # --check は check_one_project() の冒頭でプロジェクトごとに空にする。
+# warn_uncompared() も、比べられないと知らせた場所を「比べられない|<パス>」の添字で足す（設定の名前とは重ならない）。
 declare -A GUARD_PASSED=()
 
 # guard_fail と guard_warn は、引数 1 つを 1 行で出す。設定の値の中の改行などで行が割れて別の行に見えないよう、引数の中の
@@ -2007,10 +2008,12 @@ prepare_claude_config_ro() {
     echo "[INFO] ~/.claude 読み取り専用保護: $(( ${#CLAUDE_CONFIG_RO_DIRS[@]} + ${#CLAUDE_CONFIG_RO_FILES[@]} )) 項目（基点 $cfg）"
   fi
 
+  if ! dir_or_absent "$cfg"; then
+    guard_fail "ERROR: $cfg がディレクトリではありません。起動を中止します。" || return 1
+  fi
+  # 書ける場所との重なりは、何かを作る前に、まだ無い ~/.claude も含めて比べる（起動は止めない）。
+  warn_claude_config_overlaps
   if [[ ! -d "$cfg" ]]; then
-    if [[ -e "$cfg" || -L "$cfg" ]]; then
-      guard_fail "ERROR: $cfg がディレクトリではありません。起動を中止します。" || return 1
-    fi
     if [[ ${CHECK_MODE:-0} -eq 1 ]]; then
       guard_warn "[WARN] $cfg が無い（通常起動時に空で作成。13 項目もその際に作成）"
       return 0
@@ -2068,28 +2071,9 @@ prepare_claude_config_ro() {
     fi
   done
 
-  # 別の rw マウント（/workspace・/data・/shared）が同じ実体を含んでいれば、:ro 重ねは
-  # その経路からは効かない。起動は止めず警告する（運用者が意図して選べる構成のため）。
-  # 別の rw マウント（/workspace・/data・/shared）が同じ実体を含む、または同じ実体に含まれる
-  # （保護対象そのものを /data に載せる等）場合、:ro 重ねはその経路からは効かない。
-  # 起動は止めず警告する（運用者が意図して選べる構成のため）。
-  # 実体は pwd -P の出力に番兵を付けて取り、名前の末尾の改行を落とさない（落とすと改行の無い同名と比べる。#315）。
-  local cfg_real other other_real
-  if ! cfg_real="$(cd "$cfg" 2>/dev/null && pwd -P && printf .)"; then
+  if ! (cd "$cfg" 2>/dev/null && pwd -P >/dev/null); then
     guard_fail "ERROR: $cfg に入れません（パーミッションを確認してください）。起動を中止します。" || return 1
   fi
-  cfg_real="${cfg_real%$'\n.'}"
-  for other in "${WORKING_DIR:-}" "${EXTRA_MOUNT:-}" "${SHARED_MOUNT:-}"; do
-    [[ -n "$other" ]] || continue
-    expand_home_prefix other
-    [[ -d "$other" ]] || continue
-    other_real="$(cd "$other" 2>/dev/null && pwd -P && printf .)" || continue
-    other_real="${other_real%$'\n.'}"   # 末尾の改行を落とさない（#315）
-    other_real="${other_real%/}"   # "/" は "" になり、次の "$other_real"/* が "/*" として全パスに一致する
-    if [[ "$cfg_real" == "$other_real" || "$cfg_real" == "$other_real"/* || "$other_real" == "$cfg_real"/* ]]; then
-      guard_warn "WARNING: $other が $cfg_real を含む（または含まれる）ため、別の rw マウント経由で書けます。~/.claude 設定の読み取り専用保護はこの経路には効きません。"
-    fi
-  done
   return 0
 }
 
@@ -2324,7 +2308,7 @@ guard_agents_dir() {
   # 解決前の綴り（~ 展開済み）を guard_home_mounts() が比べる（symlink の差し替えの経路。#259）。
   unset AGENTS_DIR_SPELLED
   [[ -n "${AGENTS_DIR:-}" ]] || return 0
-  local agents_path other other_real
+  local agents_path
   agents_path="$AGENTS_DIR"
   expand_home_prefix agents_path
   AGENTS_DIR_SPELLED="$agents_path"
@@ -2342,19 +2326,10 @@ guard_agents_dir() {
   export AGENTS_DIR="$agents_path"
   COMPOSE_OVERRIDE_ARGS+=(-f "$RUN_DIR/compose.agents.yml")
   [[ "$CHECK_MODE" == 1 ]] && echo "[OK]   AGENTS_DIR: $AGENTS_DIR -> /home/node/.agents (ro)"
-  # 指定した source と別の rw source の包含を調べる。リンク先は正規化するが、
-  # ディレクトリ内部の symlink・別マウントまでは探索しない。
-  for other in "${WORKING_DIR:-}" "${EXTRA_MOUNT:-}" "${SHARED_MOUNT:-}" "${CODEX_DIR:-}" "${CLAUDE_CONFIG_DIR:-$HOME}/.claude"; do
-    expand_home_prefix other
-    [[ -d "$other" ]] || continue
-    other_real=$(cd "$other" 2>/dev/null && pwd -P && printf .) || continue
-    other_real="${other_real%$'\n.'}"   # 末尾の改行を落とさない（#315）
-    other_real="${other_real%/}"
-    # instruction_paths_overlap は末尾 / を含む値（/ 自体）を正しく比べられないので、末尾 / を除く（#112）
-    if instruction_paths_overlap "${agents_path%/}" "$other_real"; then
-      guard_warn "WARNING: AGENTS_DIR=$agents_path と $other の範囲が重なるため、別の rw マウント経由で書けます。"
-    fi
-  done
+  # 別の rw source との包含を調べる。リンク先は正規化するが、ディレクトリ内部の symlink・別マウントまでは探索しない。
+  # 基点を解決できなければ、基点の .claude とは比べない（後の prepare_claude_config_ro() が止める）。
+  resolve_claude_config_base || true
+  warn_rw_overlaps agents AGENTS_DIR "$agents_path" 作業ディレクトリ EXTRA_MOUNT SHARED_MOUNT CODEX_DIR "基点の .claude"
   GUARD_PASSED[AGENTS_DIR]=1
   return 0
 }
@@ -2682,6 +2657,187 @@ dir_or_absent() {
   [[ -d "$1" || ( ! -e "$1" && ! -L "$1" ) ]]
 }
 
+# 重なりの警告（#369）で比べる、コンテナの書ける場所 1 つを採る。採れたら、文に出す綴りを other に、比べる実体を path に置く
+# （呼び出し側が local で宣言する。_hm_forms・_hm_mids も）。検査を通っていない値は採らずに rc 1 を返し、何も出さない（その値の
+# 誤りは、その検査が ERROR で知らせる）。基点の .claude は、まだ無いか、入れるディレクトリのときだけ採る。
+# $1 = 書ける場所の名前。基点を使う名前の前に resolve_claude_config_base() を済ませておく。
+rw_warn_area() {
+  local key="$1"
+  case "$key" in
+    作業ディレクトリ) other="$WORKING_DIR"; path="$WORKING_DIR" ;;
+    EXTRA_MOUNT | SHARED_MOUNT | CODEX_DIR)
+      [[ -n "${GUARD_PASSED[$key]:-}" ]] || return 1
+      other="${!key}"; path="${!key}" ;;
+    "基点の .claude")
+      [[ -n "$CLAUDE_CONFIG_BASE_REAL" ]] || return 1
+      other="$CLAUDE_CONFIG_BASE_HOST/.claude"; path="$CLAUDE_CONFIG_BASE_REAL/.claude"
+      dir_or_absent "$path" || return 1
+      [[ ! -d "$path" ]] || (cd "$path" 2>/dev/null) || return 1 ;;
+    "基点の .claude.json")
+      [[ -n "${GUARD_PASSED[CLAUDE_JSON]:-}" ]] || return 1
+      other="$key"; path="$CLAUDE_CONFIG_BASE_REAL/.claude.json" ;;
+    *) guard_fail "ERROR: 書ける場所の名前 $key を知りません（c3c の誤り）。起動を中止します。" || return 1 ;;
+  esac
+  _hm_forms=()
+  _hm_mids=()
+  if ! home_mount_forms "$path" 2>/dev/null; then
+    warn_uncompared "$key" "$path"
+    return 1
+  fi
+  path="${_hm_forms[-1]}"
+}
+
+# 重なりを比べられない場所の警告。同じ場所をいくつもの比較で使うので、知らせた場所を GUARD_PASSED（プロジェクトごとに空にする）に
+# 「比べられない|<パス>」で覚え（先頭の / は 1 つにする）、同じパスは、表示名が違っても、先に比べた名前で 1 回だけ出す。$1 = 表示名、$2 = パス。
+warn_uncompared() {
+  local key="$2"
+  while [[ "$key" == //* ]]; do key="${key#/}"; done
+  key="比べられない|$key"
+  [[ -z "${GUARD_PASSED[$key]:-}" ]] || return 0
+  GUARD_PASSED[$key]=1
+  guard_warn "WARNING: $1（$2）を解決できず（symlink のループなど）、書ける場所と重なるかを比べられません。"
+}
+
+# 重なりの警告を 1 行出す。$1 = 文の型（守る場所の種類）、$2 = 守る場所の表示名、$3 = その実体、$4 = 書ける場所の名前、
+# $5 = 書ける場所の文に出す綴り、$6 = その実体。書ける場所が基点の .claude.json なら、どの型でも同じ文にする。
+warn_overlap() {
+  if [[ "$4" == "基点の .claude.json" ]]; then
+    guard_warn "WARNING: 基点の .claude.json の実体（$6）が $2（$3）と重なるため、そのファイルをコンテナから書けます。"
+    return 0
+  fi
+  case "$1" in
+    base) guard_warn "WARNING: $5 が $3 を含む（または含まれる）ため、別の rw マウント経由で書けます。~/.claude 設定の読み取り専用保護はこの経路には効きません。" ;;
+    agents) guard_warn "WARNING: AGENTS_DIR=$3 と $5 の範囲が重なるため、別の rw マウント経由で書けます。" ;;
+    home) guard_warn "WARNING: $2=$3 と $5 の範囲が重なるため、別の rw マウント経由でも書けます。" ;;
+    base-json) guard_warn "WARNING: $5 が $2（$3）と重なるため、別の rw マウント経由で書けます。" ;;
+    *) guard_warn "WARNING: $5 が $2（$3）と重なるため、コンテナから書けます。ホストの Claude Code が読む設定です。" ;;
+  esac
+}
+
+# 守る場所 1 つを、名前で渡した書ける場所と、実体どうしで比べ、重なる組ごとに 1 行警告する（止めない。いつも rc 0）。比べる組の
+# 正本は docs/development-invariants.md の重なりの表。collect_rw_areas() は、関係の無い場所の失敗で止まるので使わない。
+# $1 = 文の型（warn_overlap()）、$2 = 表示名、$3 = 守る場所のパス、$4 以降 = 書ける場所の名前（rw_warn_area()）。
+warn_rw_overlaps() {
+  local kind="$1" label="$2" source="$3" item path other
+  local -a _hm_forms=() _hm_mids=()
+  shift 3
+  if ! home_mount_forms "$source" 2>/dev/null; then
+    warn_uncompared "$label" "$source"
+    return 0
+  fi
+  source="${_hm_forms[-1]}"
+  for item in "$@"; do
+    rw_warn_area "$item" || continue
+    if home_mount_overlap "$source" "$path"; then
+      warn_overlap "$kind" "$label" "$source" "$item" "$other" "$path"
+    fi
+  done
+  return 0
+}
+
+# ~/.claude の 13 項目を、名前で渡した書ける場所と比べ、書ける場所ごとに、最初に当たった項目で 1 行だけ警告する。
+# 項目は、呼び出し側の protected（<項目の名前>|<実体>）。基点の .claude.json のほかの場所では、1 つ上のディレクトリの行と
+# 2 重に警告しないよう、$2（元の ~/.claude の実体）の中の項目を外す。基点の .claude では、呼び出し側の own（基点の 13 項目。
+# :ro で守っている）と同じか、その中にある項目も外す。外す判定は組の比較ではないので、home_mount_overlap() を使わない。
+# $1 = 表示名の頭、$2 = 元の ~/.claude の実体、$3 以降 = 書ける場所の名前。
+warn_item_overlaps() {
+  local label="$1" source="$2" key item mine path other
+  local -a _hm_forms=() _hm_mids=()
+  shift 2
+  for key in "$@"; do
+    rw_warn_area "$key" || continue
+    for item in "${protected[@]}"; do
+      if [[ "$key" != "基点の .claude.json" ]] && home_mount_contains "$source" "${item#*|}"; then continue; fi
+      if [[ "$key" == "基点の .claude" ]]; then
+        for mine in "${own[@]}"; do
+          if home_mount_contains "${mine#*|}" "${item#*|}"; then continue 2; fi
+        done
+      fi
+      if home_mount_overlap "${item#*|}" "$path"; then
+        warn_overlap original "$label/${item%%|*}" "${item#*|}" "$key" "$other" "$path"
+        break
+      fi
+    done
+  done
+  return 0
+}
+
+# ホストの Claude の設定（基点と、CLAUDE_CONFIG_DIR を設定したときの元の場所）が、書ける場所と重なれば警告する（#369）。
+# 基点の .claude.json は、守る場所でも書ける場所でもある。元の場所の実体が、基点の同じ名前の場所と同じなら比べない（同じ場所を
+# 2 回警告しない）。元の ~/.claude を解決できなければ、その 13 項目は見ない。項目だけなら、最初の 1 つを知らせて残りを見る。
+# prepare_claude_config_ro() が、基点を解決した後、何かを作る前に呼ぶ。いつも rc 0。
+warn_claude_config_overlaps() {
+  local base="$CLAUDE_CONFIG_BASE_REAL/.claude" name item source label="" path other
+  local -a _hm_forms=() _hm_mids=() own=() protected=()
+  if rw_warn_area "基点の .claude"; then
+    warn_rw_overlaps base "基点の .claude" "$base" 作業ディレクトリ EXTRA_MOUNT SHARED_MOUNT
+  fi
+  if [[ -n "${GUARD_PASSED[CLAUDE_JSON]:-}" ]]; then
+    warn_rw_overlaps base-json "基点の .claude.json" "$base.json" 作業ディレクトリ EXTRA_MOUNT SHARED_MOUNT
+  fi
+  if [[ -n "${GUARD_PASSED[AGENTS_DIR]:-}" ]]; then
+    warn_rw_overlaps agents AGENTS_DIR "$AGENTS_DIR" "基点の .claude.json"
+  fi
+  for name in "${CLAUDE_CONFIG_RO_DIRS[@]}" "${CLAUDE_CONFIG_RO_FILES[@]}"; do
+    _hm_forms=()
+    _hm_mids=()
+    if home_mount_forms "$base/$name" 2>/dev/null; then
+      own+=("$name|${_hm_forms[-1]}")
+    elif [[ -z "$label" ]]; then
+      label="$name"
+    fi
+  done
+  # 基点の項目と比べるのは .claude.json だけなので、それを採らないときは知らせない。
+  if [[ -n "$label" && -n "${GUARD_PASSED[CLAUDE_JSON]:-}" ]]; then
+    warn_uncompared "基点の .claude/$label" "$base/$label"
+  fi
+  protected=("${own[@]}")
+  warn_item_overlaps "基点の .claude" "" "基点の .claude.json"
+
+  [[ -n "${CLAUDE_CONFIG_DIR:-}" ]] || return 0
+  _hm_forms=()
+  _hm_mids=()
+  if home_mount_forms "$HOME/.claude" 2>/dev/null; then
+    source="${_hm_forms[-1]}"
+    _hm_forms=()
+    _hm_mids=()
+    if ! home_mount_forms "$base" 2>/dev/null || [[ "${_hm_forms[-1]}" != "$source" ]]; then
+      warn_rw_overlaps original "元の ~/.claude" "$HOME/.claude" \
+        作業ディレクトリ EXTRA_MOUNT SHARED_MOUNT "基点の .claude" "基点の .claude.json"
+    fi
+    label=""
+    protected=()
+    for name in "${CLAUDE_CONFIG_RO_DIRS[@]}" "${CLAUDE_CONFIG_RO_FILES[@]}"; do
+      _hm_forms=()
+      _hm_mids=()
+      if ! home_mount_forms "$HOME/.claude/$name" 2>/dev/null; then
+        [[ -n "$label" ]] || label="$name"
+        continue
+      fi
+      for item in "${own[@]}"; do
+        if [[ "$item" == "$name|${_hm_forms[-1]}" ]]; then continue 2; fi
+      done
+      protected+=("$name|${_hm_forms[-1]}")
+    done
+    if [[ -n "$label" ]]; then warn_uncompared "元の ~/.claude/$label" "$HOME/.claude/$label"; fi
+    warn_item_overlaps "元の ~/.claude" "$source" \
+      作業ディレクトリ EXTRA_MOUNT SHARED_MOUNT "基点の .claude" "基点の .claude.json"
+  else
+    warn_uncompared "元の ~/.claude" "$HOME/.claude"
+  fi
+  _hm_forms=()
+  _hm_mids=()
+  if home_mount_forms "$HOME/.claude.json" 2>/dev/null; then
+    source="${_hm_forms[-1]}"
+    _hm_forms=()
+    _hm_mids=()
+    if home_mount_forms "$base.json" 2>/dev/null && [[ "${_hm_forms[-1]}" == "$source" ]]; then return 0; fi
+  fi
+  warn_rw_overlaps original "元の ~/.claude.json" "$HOME/.claude.json" \
+    作業ディレクトリ EXTRA_MOUNT SHARED_MOUNT "基点の .claude"
+  return 0
+}
+
 # つなぐ場所 1 つへ向かう途中の段（symlink か .. で出るディレクトリ）が、コンテナの書ける場所の中にあるかを見る（#369）。
 # コンテナが段を差し替えると、次の起動で別の場所をつなげるため。段を通る順に見て、つなぐ先そのもの、rw_areas の順に比べ、
 # 最初に当たったところで止める（ERROR は 1 行だけ。警告は出さない）。無ければ、rw_warn_areas に当たる段と場所の組ごとに
@@ -2797,7 +2953,7 @@ guard_home_mounts() {
   local _hm_source _hm_target _hm_spelled
   local -a _hm_forms=() _hm_mids=()
   local rw_source rw_target rw_spelled ro_source ro_target ro_spelled key source spelled target alias
-  local item label path mine other
+  local item label path mine
   local -a protected=() credentials=() own=() protected_mids=() credentials_mids=() rw_areas=() rw_warn_areas=()
   home_mount_resolve HOME_MOUNT || return 1
   rw_source="$_hm_source"; rw_target="$_hm_target"; rw_spelled="$_hm_spelled"
@@ -2874,18 +3030,7 @@ guard_home_mounts() {
   for key in HOME_MOUNT HOME_MOUNT_RO; do
     if [[ "$key" == HOME_MOUNT ]]; then source="$rw_source"; else source="$ro_source"; fi
     [[ -n "$source" ]] || continue
-    for other in "${WORKING_DIR:-}" "${EXTRA_MOUNT:-}" "${SHARED_MOUNT:-}"; do
-      [[ -n "$other" ]] || continue
-      # 警告だけの比較なので、解決できない値（相対パスなど）は比べずに飛ばす。
-      _hm_forms=()
-      _hm_mids=()
-      home_mount_forms "$other" || continue
-      path="${_hm_forms[-1]:-}"
-      [[ -n "$path" && -d "$path" ]] || continue
-      if home_mount_overlap "$source" "$path"; then
-        guard_warn "WARNING: $key=$source と $other の範囲が重なるため、別の rw マウント経由でも書けます。"
-      fi
-    done
+    warn_rw_overlaps home "$key" "$source" 作業ディレクトリ EXTRA_MOUNT SHARED_MOUNT
   done
 
   # つなぐ場所へ向かう途中の段が、コンテナの書ける場所の中にあるかを見る（ほかのつなぐ場所の分は guard_mount_source_mids()）。

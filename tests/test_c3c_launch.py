@@ -9,6 +9,7 @@ tests/test_launch_preflight.py と同じ方式（隔離 HOME・fixture project�
 契約は c3c 第2a段階で決めた（PR #134）。v22 で CLI の選択と記憶を外した（PR #285）。
 """
 
+from collections import Counter
 import fcntl
 import hashlib
 import itertools
@@ -26,6 +27,7 @@ import subprocess
 import tempfile
 import termios
 import time
+import unicodedata
 import unittest
 
 import test_c3c_internal_names as names
@@ -2494,6 +2496,340 @@ STEP_STOPS = {
 }
 
 
+class RwOverlapWarnTests(RwLaunchCase):
+    """#369: コンテナの書ける場所が、ホストの Claude の設定・AGENTS_DIR・HOME の 2 キーと重なれば、止めずに警告する。
+
+    重なりの WARNING の行（途中の段の警告は含めない）の全部を、起動と --check の両方で期待と比べる。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.claude = self.home / '.claude'
+        self.claude_json = self.home / '.claude.json'
+
+    # --- 警告の文 -----------------------------------------------------------
+
+    def base_line(self, other, real=None):
+        return (f'WARNING: {other} が {real or self.claude} を含む（または含まれる）ため、別の rw マウント経由で書けます。'
+                '~/.claude 設定の読み取り専用保護はこの経路には効きません。')
+
+    def agents_line(self, agents, other):
+        return f'WARNING: AGENTS_DIR={agents} と {other} の範囲が重なるため、別の rw マウント経由で書けます。'
+
+    def home_line(self, key, source, other):
+        return f'WARNING: {key}={source} と {other} の範囲が重なるため、別の rw マウント経由でも書けます。'
+
+    def base_json_line(self, other, real):
+        return f'WARNING: {other} が 基点の .claude.json（{real}）と重なるため、別の rw マウント経由で書けます。'
+
+    def original_line(self, other, label, real):
+        return (f'WARNING: {other} が {label}（{real}）と重なるため、コンテナから書けます。'
+                'ホストの Claude Code が読む設定です。')
+
+    def json_in_line(self, real, label, where):
+        return (f'WARNING: 基点の .claude.json の実体（{real}）が {label}（{where}）と重なるため、'
+                'そのファイルをコンテナから書けます。')
+
+    def unresolved_line(self, label, path):
+        return (f'WARNING: {label}（{path}）を解決できず（symlink のループなど）、'
+                '書ける場所と重なるかを比べられません。')
+
+    # --- 判定 ---------------------------------------------------------------
+
+    def overlap_lines(self, out):
+        return Counter(line for line in out.splitlines() if line.startswith('WARNING:') and '途中の段' not in line
+                       and re.search(r'重なるため|を含む（または含まれる）|比べられません', line))
+
+    def assert_warns(self, *lines, env_extra=None, status=True, **settings):
+        def judge(mode, result, out):
+            self.assertEqual(result.returncode, 0, out)
+            self.assertEqual(self.error_lines(out), [])
+            self.assertEqual(self.overlap_lines(out), Counter(lines), out)
+            if mode == 'launch':
+                self.assertEqual(len(self.main_runs()), 1, out)
+            elif status:
+                self.assertIn('→ 結果: WARN', out)
+
+        self.each_mode({'CODEX_DIR': None, **settings}, judge, env_extra)
+
+    def assert_warns_then_stops(self, needle, *lines, **settings):
+        """警告が出た後に、needle を含む ERROR で止まる。"""
+        def judge(mode, result, out):
+            self.judge_stop(needle, mode, result, out)
+            self.assertEqual(self.overlap_lines(out), Counter(lines), out)
+            shown = out.splitlines()
+            stop = next(i for i, line in enumerate(shown) if line.startswith('ERROR:') and needle in line)
+            for line in lines:
+                self.assertLess(shown.index(line), stop, out)
+
+        self.each_mode({'CODEX_DIR': None, **settings}, judge)
+
+    def file(self, path, text='{}'):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    # --- 足りなかった組 -----------------------------------------------------
+
+    def test_file_mount_warns(self):
+        with self.subTest(case='settings.json'):
+            target = self.file(self.claude / 'settings.json')
+            self.assert_warns(self.base_line(target), EXTRA_MOUNT=target)
+        with self.subTest(case='hooks'):
+            self.reset()
+            target = self.file(self.claude / 'hooks' / 'a.sh')
+            self.assert_warns(self.base_line(target), EXTRA_MOUNT=target)
+        with self.subTest(case='AGENTS_DIR'):
+            self.reset()
+            target = self.file(self.home / 'ag' / 'a.md')
+            self.assert_warns(self.agents_line(self.home / 'ag', target), AGENTS_DIR='~/ag', EXTRA_MOUNT=target)
+        for key in ('HOME_MOUNT', 'HOME_MOUNT_RO'):
+            with self.subTest(case=key):
+                self.reset()
+                target = self.file(self.home / 'data' / 'a.txt')
+                self.assert_warns(self.home_line(key, self.home / 'data', target), EXTRA_MOUNT=target, **{key: '~/data'})
+
+    def test_double_slash_warns(self):
+        with self.subTest(case='HOME'):
+            target = self.directory(self.claude / 'hooks')
+            self.assert_warns(self.base_line(target), env_extra={'HOME': f'/{self.home}'}, EXTRA_MOUNT=target)
+        with self.subTest(case='CLAUDE_CONFIG_DIR'):
+            self.reset()
+            target = self.directory(self.cfg / '.claude' / 'hooks')
+            self.assert_warns(self.base_line(target, self.cfg / '.claude'), CLAUDE_CONFIG_DIR=f'/{self.cfg}', EXTRA_MOUNT=target)
+        with self.subTest(case='AGENTS_DIR'):
+            self.reset()
+            target = self.directory(self.home / 'ag' / 'child')
+            self.assert_warns(self.agents_line(self.home / 'ag', target), AGENTS_DIR=f'/{self.home}/ag', EXTRA_MOUNT=target)
+
+    def test_double_slash_agents_dir_warns(self):
+        with self.subTest(case='base'):
+            skills = self.directory(self.claude / 'skills')
+            self.assert_warns(self.agents_line(skills, self.claude), AGENTS_DIR=f'/{skills}')
+        with self.subTest(case='CODEX_DIR'):
+            self.reset()
+            agents = self.directory(self.home / 'ag')
+            self.assert_warns_then_stops(f'AGENTS_DIR（{agents}）と重なります', self.agents_line(agents, agents),
+                                         AGENTS_DIR=f'/{agents}', CODEX_DIR=agents)
+
+    def test_original_claude_dir_warns(self):
+        with self.subTest(case='EXTRA_MOUNT'):
+            hooks = self.directory(self.claude / 'hooks')
+            self.assert_warns(self.original_line(hooks, '元の ~/.claude', self.claude),
+                              CLAUDE_CONFIG_DIR=self.cfg, EXTRA_MOUNT='~/.claude/hooks')
+        with self.subTest(case='SHARED_MOUNT'):
+            self.reset()
+            self.assert_warns(self.original_line(self.claude, '元の ~/.claude', self.claude),
+                              CLAUDE_CONFIG_DIR=self.cfg, SHARED_MOUNT='~/.claude')
+        with self.subTest(case='work'):
+            self.reset()
+            real = self.directory(self.proj / 'dot')
+            self.link(self.claude, real)
+            self.assert_warns(self.original_line(self.proj, '元の ~/.claude', real), CLAUDE_CONFIG_DIR=self.cfg)
+
+    def test_original_items_warn_once_per_place(self):
+        a, b = self.directory(self.home / 'a'), self.directory(self.home / 'b')
+        self.link(self.claude / 'settings.json', self.file(a / 's.json'))
+        self.link(self.claude / 'CLAUDE.md', self.file(a / 'c.md', ''))
+        self.link(self.claude / 'statusline.sh', self.file(b / 'st.sh', ''))
+        self.link(self.claude / 'hooks', self.directory(b / 'hk'))
+        self.assert_warns(self.original_line(a, '元の ~/.claude/settings.json', a / 's.json'),
+                          self.original_line(b, '元の ~/.claude/hooks', b / 'hk'),
+                          CLAUDE_CONFIG_DIR=self.cfg, EXTRA_MOUNT='~/a', SHARED_MOUNT='~/b')
+
+    def test_original_claude_json_warns(self):
+        with self.subTest(case='base .claude'):
+            target = self.file(self.cfg / '.claude' / 'runtime.json')
+            self.link(self.claude_json, target)
+            self.assert_warns(self.original_line(self.cfg / '.claude', '元の ~/.claude.json', target), CLAUDE_CONFIG_DIR=self.cfg)
+        with self.subTest(case='SHARED_MOUNT'):
+            self.reset()
+            target = self.file(self.home / 'dotf' / 'cj.json')
+            self.link(self.claude_json, target)
+            self.assert_warns(self.original_line(self.home / 'dotf', '元の ~/.claude.json', target),
+                              CLAUDE_CONFIG_DIR=self.cfg, SHARED_MOUNT='~/dotf')
+
+    def test_missing_claude_dir_warns(self):
+        self.claude.rmdir()
+
+        def judge(mode, result, out):
+            self.assertEqual(result.returncode, 0, out)
+            self.assertEqual(self.error_lines(out), [])
+            self.assertEqual(self.overlap_lines(out), Counter((
+                self.base_line(self.home), self.base_json_line(self.home, self.claude_json))), out)
+            if mode == 'check':
+                self.assertIn('→ 結果: WARN', out)
+                self.assertFalse(os.path.lexists(self.claude), '--check が ~/.claude を作りました')
+            else:
+                self.assertEqual(len(self.main_runs()), 1, out)
+
+        self.each_mode({'CODEX_DIR': None, 'EXTRA_MOUNT': self.home}, judge)
+
+    def test_claude_json_inside_mount_warns(self):
+        for key in ('EXTRA_MOUNT', 'SHARED_MOUNT'):
+            with self.subTest(case=key):
+                self.reset()
+                target = self.file(self.home / 'dotf' / 'cj.json')
+                self.link(self.claude_json, target)
+                self.assert_warns(self.base_json_line(self.home / 'dotf', target), **{key: '~/dotf'})
+        with self.subTest(case='work'):
+            self.reset()
+            target = self.file(self.proj / 'cj.json')
+            self.link(self.claude_json, target)
+            self.assert_warns(self.base_json_line(self.proj, target))
+
+    def test_claude_json_in_other_place_warns(self):
+        with self.subTest(case='base item'):
+            target = self.file(self.claude / 'settings.json')
+            self.link(self.claude_json, target)
+            self.assert_warns(self.json_in_line(target, '基点の .claude/settings.json', target))
+        with self.subTest(case='AGENTS_DIR'):
+            self.reset()
+            target = self.file(self.home / 'ag' / 'cj.json')
+            self.link(self.claude_json, target)
+            self.assert_warns(self.json_in_line(target, 'AGENTS_DIR', self.home / 'ag'), AGENTS_DIR='~/ag')
+        with self.subTest(case='original .claude'):
+            self.reset()
+            target = self.file(self.claude / 'other.json')
+            self.link(self.cfg / '.claude.json', target)
+            self.assert_warns(self.json_in_line(target, '元の ~/.claude', self.claude), CLAUDE_CONFIG_DIR=self.cfg)
+        with self.subTest(case='original item'):
+            self.reset()
+            target = self.file(self.home / 'a' / 's.json')
+            self.link(self.claude / 'settings.json', target)
+            self.link(self.cfg / '.claude.json', target)
+            self.assert_warns(self.json_in_line(target, '元の ~/.claude/settings.json', target), CLAUDE_CONFIG_DIR=self.cfg)
+        with self.subTest(case='two original items'):
+            # 2 つの項目が当たっても、警告は最初の項目の 1 行だけ。
+            self.link(self.claude / 'CLAUDE.md', target)
+            self.assert_warns(self.json_in_line(target, '元の ~/.claude/settings.json', target), CLAUDE_CONFIG_DIR=self.cfg)
+
+    def test_config_dir_overlapping_original_warns(self):
+        base = self.cfg / '.claude'
+        with self.subTest(case='inside original'):
+            self.link(base, self.directory(self.claude / 'hooks' / 'sub'))
+            self.assert_warns(self.original_line(base, '元の ~/.claude', self.claude), CLAUDE_CONFIG_DIR=self.cfg)
+        with self.subTest(case='original item inside'):
+            self.reset()
+            target = self.file(base / 'other.md', '')
+            self.link(self.claude / 'CLAUDE.md', target)
+            self.assert_warns(self.original_line(base, '元の ~/.claude/CLAUDE.md', target), CLAUDE_CONFIG_DIR=self.cfg)
+
+    def test_unresolvable_original_item_warns(self):
+        settings = self.claude / 'settings.json'
+        for name in ('settings.json', 'CLAUDE.md'):
+            self.link(self.claude / name, self.claude / name)
+        hooks = self.directory(self.claude / 'hooks')
+        lines = (self.unresolved_line('元の ~/.claude/settings.json', settings),
+                 self.original_line(hooks, '元の ~/.claude', self.claude))
+        self.assert_warns(*lines, CLAUDE_CONFIG_DIR=self.cfg, EXTRA_MOUNT='~/.claude/hooks')
+
+        def judge(mode, result, out):
+            self.judge_stop(f'元の ~/.claude の 13 項目（{settings}）のパスを解決できません', mode, result, out)
+            self.assertEqual(self.overlap_lines(out), Counter(lines if mode == 'check' else ()), out)
+
+        with self.subTest(case='HOME_MOUNT'):
+            self.directory(self.home / 'data')
+            self.each_mode({'CODEX_DIR': None, 'CLAUDE_CONFIG_DIR': self.cfg, 'EXTRA_MOUNT': '~/.claude/hooks',
+                            'HOME_MOUNT': '~/data'}, judge)
+
+    def test_agents_dir_with_missing_base_warns(self):
+        (self.cfg / '.claude').rmdir()
+        self.assert_warns(self.agents_line(self.cfg, self.cfg / '.claude'),
+                          self.json_in_line(self.cfg / '.claude.json', 'AGENTS_DIR', self.cfg),
+                          CLAUDE_CONFIG_DIR=self.cfg, AGENTS_DIR=self.cfg)
+
+    def test_unenterable_base_is_left_to_the_stop(self):
+        if os.geteuid() == 0:
+            self.skipTest('root は権限の無いディレクトリにも入れます')
+        self.claude.chmod(0o600)
+        self.addCleanup(self.claude.chmod, 0o700)
+
+        def judge(mode, result, out):
+            needle = f'{self.claude} に入れません' if mode == 'check' else f'{self.claude}/hooks を作成できません'
+            self.judge_stop(needle, mode, result, out)
+            self.assertEqual(len(self.error_lines(out)), 1, out)
+            self.assertEqual(self.overlap_lines(out), Counter((self.base_json_line(self.home, self.claude_json),)), out)
+
+        self.each_mode({'CODEX_DIR': None, 'EXTRA_MOUNT': self.home}, judge)
+
+    def test_failed_setting_is_not_compared(self):
+        # 検査に落ちた値（相対パス）を、プロジェクトを基準に比べて警告しない。
+        self.link(self.proj / 'rel', self.directory(self.claude / 'hooks'))
+        self.write_env(CODEX_DIR=None, EXTRA_MOUNT='rel')
+        result = self.run_c3c('--check', str(self.proj), cwd=self.proj)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, out)
+        self.assertEqual(len(self.error_lines(out)), 1, out)
+        self.assertIn('EXTRA_MOUNT=rel', self.error_lines(out)[0])
+        self.assertEqual(self.overlap_lines(out), Counter(), out)
+
+    # --- 変わらない組 -------------------------------------------------------
+
+    def test_neighbours_are_silent(self):
+        with self.subTest(case='same prefix'):
+            self.directory(self.home / '.claude2')
+            self.assert_warns(status=False, EXTRA_MOUNT='~/.claude2')
+        with self.subTest(case='HOME is a symlink'):
+            self.reset()
+            home = self.link(self.root / 'home-link', self.home)
+            project = self.directory(self.home / 'work')
+            shutil.copytree(self.conf, project / '.c3c')
+            (project / '.c3c' / 'env').write_text('')
+            for argv in (('--check', str(home / 'work')), (str(home / 'work'),)):
+                result = self.run_c3c(*argv, env_extra={'HOME': str(home)})
+                out = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, out)
+                self.assertEqual(self.overlap_lines(out), Counter(), out)
+        with self.subTest(case='no ~/.claude'):
+            self.reset()
+            self.claude.rmdir()
+            self.assert_warns(status=False, EXTRA_MOUNT=self.outside)
+            self.assertTrue((self.claude / 'hooks').is_dir())
+        with self.subTest(case='base is a symlink to the original'):
+            self.reset()
+            self.link(self.cfg / '.claude', self.claude)
+            self.assert_warns(status=False, CLAUDE_CONFIG_DIR=self.cfg)
+
+    def test_same_base_warns_once(self):
+        hooks = self.directory(self.claude / 'hooks')
+        self.assert_warns(self.base_line(hooks), CLAUDE_CONFIG_DIR=self.home, EXTRA_MOUNT='~/.claude/hooks')
+
+    def test_two_places_warn_separately(self):
+        hooks, skills = self.directory(self.claude / 'hooks'), self.directory(self.claude / 'skills')
+        self.assert_warns(self.base_line(hooks), self.base_line(skills), EXTRA_MOUNT=hooks, SHARED_MOUNT=skills)
+
+    def test_each_shared_place_warns(self):
+        with self.subTest(case='work'):
+            real = self.directory(self.proj / 'dot')
+            self.link(self.claude, real)
+            self.assert_warns(self.base_line(self.proj, real))
+        data = self.home / 'data'
+        for key in ('AGENTS_DIR', 'HOME_MOUNT', 'HOME_MOUNT_RO'):
+            with self.subTest(case=key):
+                self.reset()
+                child = self.directory(data / 'child')
+                line = self.agents_line(data, child) if key == 'AGENTS_DIR' else self.home_line(key, data, child)
+                self.assert_warns(line, SHARED_MOUNT=child, **{key: '~/data'})
+        with self.subTest(case='AGENTS_DIR in base'):
+            self.reset()
+            skills = self.directory(self.claude / 'skills')
+            self.assert_warns(self.agents_line(skills, self.claude), AGENTS_DIR=skills)
+
+    def test_agents_dir_and_codex_dir_warn_then_stop(self):
+        codex = self.directory(self.home / 'ag' / 'codex')
+        self.assert_warns_then_stops(f'AGENTS_DIR（{self.home}/ag）と重なります', self.agents_line(self.home / 'ag', codex),
+                                     AGENTS_DIR='~/ag', CODEX_DIR=codex)
+
+    def test_warnings_continue_after_a_stop(self):
+        hooks = self.directory(self.claude / 'hooks')
+        self.write_env(CODEX_DIR='~/.claude', EXTRA_MOUNT='~/.claude/hooks')
+        result = self.run_c3c('--check', str(self.proj))
+        out = result.stdout + result.stderr
+        self.judge_stop(f'HOME の Claude 設定（{self.claude}）と重なります', 'check', result, out)
+        self.assertEqual(self.overlap_lines(out), Counter((self.base_line(hooks),)), out)
+
+
 class MountSourceStepTests(RwLaunchCase):
     """#369: つなぐ場所へ向かう途中の段（symlink か .. で出るディレクトリ）が、コンテナの書ける場所の中にあれば知らせる。
 
@@ -3475,13 +3811,74 @@ class RunImagePinTests(LaunchCase):
 RW_MOUNT_SOURCE_KEYS = {'CLAUDE_CONFIG_DIR', 'CONTEXT', 'EXTRA_MOUNT', 'SHARED_MOUNT', 'CODEX_DIR', 'C3C_HOME_MOUNT_SOURCE'}
 
 
-def compose_rw_bind_sources(text):
-    """compose の volumes の中の、:ro の付かない短い書式の bind と、read_only: true の無い長い書式の bind の
-    source から、${ の直後の変数名（無ければ source そのもの）を集める。コメント（行頭か空白の後の #）は落として読み、
-    volumes: と同じインデントのリストも volumes の中として読む。読めない書き方は ValueError にする。"""
-    found = set()
-    lines = [re.sub(r'(^|\s)#.*$', '', line).rstrip() for line in text.splitlines()]
-    volumes_indent = None
+# compose_binds() が読める行。キーを持つリストの項目は - type: bind だけで、ほかの項目は値だけ（コロンの後に空白か行末が来ない）。引用符を付けたキー・流れの書式・アンカー・タグなどの、マウントが増えても気づけない書き方は読まない。
+COMPOSE_KEY_LINE = re.compile(r'''([A-Za-z_][\w.-]*):(?: +(?:"[^"\\]*"|'[^']*'|[^\s"'\[\]{}&*!|>%@`#-][^"']*|-[^\s"']+))?''')
+COMPOSE_ITEM_LINE = re.compile(r'''- (?!.*:(?:\s|$))[^\s"'\[\]{}&*!|>%@`#?:,-].*''')
+# ほかのファイルのサービスを取り込むか、volumes 以外でホストの場所をつなぐキー。使うなら、読み方を足す。
+COMPOSE_UNREAD_KEYS = {'extends', 'include', 'volumes_from', 'configs', 'secrets', 'devices'}
+
+
+def compose_lines(text):
+    """compose の行のリスト（コメントと行末の空白を落とす）。行の区切りや空白の扱いが YAML と Python で違う文字（改行と
+    半角の空白以外の、空白・区切り・制御・書式の文字）は、コメントの中でも ValueError。"""
+    for char in text:
+        if char not in '\n ' and unicodedata.category(char)[0] in 'CZ':
+            raise ValueError(f'compose に読めない文字があります: {char!r}')
+    return [re.sub(r'(^| )#.*$', '', line).rstrip(' ') for line in text.split('\n')]
+
+
+def compose_long_bind(lines):
+    """長い書式の bind 1 つを (source の式, 宛先の式, 読み取り専用か) にする。lines は - type: bind の次の行からで、項目の
+    直下のキーが行頭に来るように、インデントを落としてある。決めたキーが決めた位置に 1 回ずつでなければ ValueError。"""
+    fields = {}
+    for line in lines:
+        match = re.fullmatch(r'(source|target): +(\S.*)|(read_only): +(true|false)|(bind):|  (create_host_path): +(?:true|false)', line)
+        if not match:
+            raise ValueError(f'bind の書き方を読めません: {line}')
+        key, value = [part for part in (*match.groups(), '') if part is not None][:2]
+        if key in fields or (key == 'create_host_path' and list(fields)[-1:] != ['bind']):
+            raise ValueError(f'bind の書き方を読めません: {line}')
+        fields[key] = value
+    if not {'source', 'target'} <= set(fields):
+        raise ValueError('bind に source か target がありません')
+    return fields['source'], fields['target'], fields.get('read_only') == 'true'
+
+
+def compose_binds(text):
+    """compose の volumes の中の bind を、(source の式, 宛先の式, 読み取り専用か) のリストにして、書いてある順に返す。
+
+    読むのは、短い書式（読み取り専用は :ro）と、type: bind の長い書式（読み取り専用は read_only: true）。コメント（行頭か
+    空白の後の #）は落として読み、volumes: と同じインデントのリストも volumes の中として読む。YAML の全部は読めないので、
+    読める文字（compose_lines()）と行の形（COMPOSE_KEY_LINE・COMPOSE_ITEM_LINE・- type: bind）を決め、
+    どの行でも、それ以外は ValueError にする。位置も決める: volumes: は services: の下のサービスの直下、項目は同じ深さ、
+    長い書式の source・target・read_only・bind は項目の直下、create_host_path は bind: の直下（compose_long_bind()）だけ。
+    同じキーの繰り返しも ValueError。"""
+    found = []
+    lines = compose_lines(text)
+    top = set()
+    parents = []  # 今の行を囲むキーの (インデント, 名前, その直下に出たキー)
+    for line in filter(None, lines):
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(' '))
+        key = COMPOSE_KEY_LINE.fullmatch(stripped)
+        if not key and stripped != '- type: bind' and not COMPOSE_ITEM_LINE.fullmatch(stripped):
+            raise ValueError(f'compose の書き方を読めません: {stripped}')
+        if key and (key.group(1) in COMPOSE_UNREAD_KEYS or (key.group(1) == 'volumes' and stripped != 'volumes:')):
+            raise ValueError(f'compose の書き方を読めません: {stripped}')
+        while parents and parents[-1][0] >= indent:
+            parents.pop()
+        if stripped == 'volumes:' and not (len(parents) == 2 and parents[0][:2] == (0, 'services') and parents[1][1] != '- type'):
+            raise ValueError('volumes: がサービスの直下にありません')
+        if key:
+            # 同じキーを 2 回書くと、後の分だけが効く。
+            siblings = parents[-1][2] if parents else top
+            if key.group(1) in siblings:
+                raise ValueError(f'同じキーが 2 回あります: {stripped}')
+            siblings.add(key.group(1))
+            parents.append((indent, key.group(1), set()))
+        elif stripped == '- type: bind':
+            parents.append((indent, '- type', {'type'}))
+    volumes_indent = item_indent = None
     i = 0
     while i < len(lines):
         line = lines[i]
@@ -3495,44 +3892,47 @@ def compose_rw_bind_sources(text):
                                                and not (stripped == '-' or stripped.startswith('- ')))):
             volumes_indent = None
         if stripped == 'volumes:':
-            volumes_indent = indent
+            volumes_indent, item_indent = indent, None
             i += 1
             continue
-        if stripped.startswith('volumes:'):
-            raise ValueError(f'volumes の書き方を読めません: {stripped}')
         if volumes_indent is None:
             i += 1
             continue
+        item_indent = indent if item_indent is None else item_indent
+        if indent != item_indent:
+            raise ValueError(f'volumes の項目の深さが違います: {stripped}')
         if stripped.startswith('- type:'):
-            kind = stripped[len('- type:'):].strip()
-            if not re.fullmatch(r'[a-z]+', kind):
-                raise ValueError(f'volumes の書き方を読めません: {stripped}')
-            fields = {}
             j = i + 1
             while j < len(lines):
                 inner = lines[j]
                 inner_indent = len(inner) - len(inner.lstrip(' '))
                 if inner.strip() and (inner_indent <= indent or inner.strip().startswith('- ')):
                     break
-                if ':' in inner:
-                    key, _, value = inner.strip().partition(':')
-                    fields[key.strip()] = value.strip()
                 j += 1
-            if kind == 'bind' and fields.get('read_only') != 'true':
-                source = fields.get('source', '')
-                match = re.match(r'\$\{(\w+)', source)
-                found.add(match.group(1) if match else source)
+            fields = [inner for inner in lines[i + 1:j] if inner]
+            if not all(inner.startswith(' ' * (indent + 2)) for inner in fields):
+                raise ValueError(f'bind の設定の深さが違います: {fields}')
+            found.append(compose_long_bind([inner[indent + 2:] for inner in fields]))
             i = j
             continue
         # 引用・空白を含む書き方などは読めないので、黙って落とさずに止める（突き合わせが赤にならなくなるため）。
-        part = r'(?:\$\{[^}]*\}|[^:\s"\'$])+'
-        match = re.match(r'- (' + part + r'):((?:' + part + r'|:)+)$', stripped)
+        part = r'\$\{[^}]*\}|[^:\s"\'$]'
+        match = re.fullmatch(r'- ((?:' + part + r')+):((?:' + part + r'|:)+)', stripped)
         if not match:
             raise ValueError(f'volumes の書き方を読めません: {stripped}')
-        if not re.search(r':ro$', match.group(2)):
-            name = re.match(r'\$\{(\w+)', match.group(1))
-            found.add(name.group(1) if name else match.group(1))
+        target = match.group(2)
+        found.append((match.group(1), target.removesuffix(':ro'), target.endswith(':ro')))
         i += 1
+    return found
+
+
+def compose_rw_bind_sources(text):
+    """compose_binds() のうち、読み取り専用でない bind の source から、${ の直後の変数名（無ければ source そのもの）を集める。"""
+    found = set()
+    for source, _, read_only in compose_binds(text):
+        if not read_only:
+            match = re.match(r'\$\{(\w+)', source)
+            found.add(match.group(1) if match else source)
     return found
 
 
@@ -4683,21 +5083,46 @@ class LaunchIdentityTests(LaunchCase, LaunchFilesMixin):
             'same indent': 'services:\n  a:\n    volumes:\n    - ${SHARED_MOUNT:-/dev/null}:/shared\n',
             'comment after type': head + long_form.format('  # rw', ''),
             'comment after source': head + long_form.format('', '  # rw'),
+            'word in path': head + '      - /srv/volumes:/x/volumes\n',
             'comment after volumes': 'services:\n  a:\n    volumes:  # mounts\n      - ${EXTRA_MOUNT:-/dev/null}:/extra  # rw\n',
         }
         expected = {'same indent': {'SHARED_MOUNT'}, 'comment after type': {'CODEX_DIR'},
-                    'comment after source': {'CODEX_DIR'}, 'comment after volumes': {'EXTRA_MOUNT'}}
+                    'comment after source': {'CODEX_DIR'}, 'word in path': {'/srv/volumes'}, 'comment after volumes': {'EXTRA_MOUNT'}}
         for label, text in readable.items():
             with self.subTest(readable=label):
                 self.assertEqual(compose_rw_bind_sources(text), expected[label])
         # 読めない書き方（流れの書式、引用した type）は止める。
         unreadable = {
+            'quoted key': 'services:\n  a:\n    "volumes":\n      - ${EXTRA_MOUNT}:/extra\n',
+            'space after key': 'services:\n  a:\n    volumes :\n      - ${EXTRA_MOUNT}:/extra\n',
             'flow': 'services:\n  a:\n    volumes: [${EXTRA_MOUNT}:/extra]\n',
             'quoted type': head + '      - type: "bind"\n        source: ${CODEX_DIR}\n        target: /x\n',
             # volumes: と同じインデントで、項目の - だけを 1 行に置く書き方（PR 後の確認限定巡の Codex M1）。
             'dash alone same indent': 'services:\n  a:\n    volumes:\n    -\n      type: bind\n      source: ${CODEX_DIR}\n'
                                       '      target: /x\n',
+            # YAML としては正しいが、bind の設定が、読んだとおりの位置に無い書き方。
+            'nested read_only': head + long_form.format('', '') + '        x-note:\n          read_only: true\n',
+            'read_only in bind': head + long_form.format('', '') + '        bind:\n          read_only: true\n',
+            'repeated field': head + long_form.format('', '') + '        target: /y\n',
+            'no target': head + '      - type: bind\n        source: ${CODEX_DIR}\n',
+            'other type': head + '      - type: volume\n        source: data\n        target: /x\n',
+            'joined items': head + '      - /a:/a\n        - /b:/b\n',
+            'volumes in another key': 'services:\n  a:\n    x-note:\n      volumes:\n        - /a:/a:ro\n',
+            'repeated volumes': head + '      - /a:/a:ro\n    volumes:\n      - /b:/b\n',
+            'repeated service': head + '      - /a:/a:ro\n  a:\n    tty: true\n',
+            # - の付いたキーは、別の設定のリストになる。
+            'service in list': 'services:\n  - a:\n    volumes:\n      - /a:/a:ro\n',
+            'services in list': 'x-note:\n- services:\n    a:\n      volumes:\n        - /a:/a:ro\n',
+            'service under bind': 'services:\n  - type: bind\n    volumes:\n      - /a:/a:ro\n',
+            'repeated key in list': 'services:\n  a:\n    x-notes:\n      - key: one\n        key: two\n',
+            'short indent': head + long_form.format('', '') + '       xread_only: true\n',
+            # 読めない短い書式で、照らすのに何秒も掛からない（掛かる形に戻ると、この試験が終わらない）。
+            'long target': head + '      - /a:/' + 'b' * 60 + '$\n',
+            'volumes at top': 'services:\n  a:\n    tty: true\nvolumes:\n  data:\n',
         }
+        # 行の区切りや空白の扱いが YAML と Python で違う文字は、どこに在っても読まない。
+        for char in '\r\t\v\f\x1c\x85\xa0\u2028\u2029\u200b\u3000\ufeff':
+            unreadable[f'character {char!r}'] = f'services:\n  a:\n    tty: true{char}\n    volumes:\n      - /a:/a:ro\n'
         for label, text in unreadable.items():
             with self.subTest(unreadable=label):
                 with self.assertRaises(ValueError):

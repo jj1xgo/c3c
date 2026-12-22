@@ -820,6 +820,19 @@ class ParallelToolTests(unittest.TestCase):
         self.assertIn('note', out)
         self.assertRegex(out, r"(?m)^test_a \(.*\) \.\.\. skipped 'r1'$")
 
+    def test_warnings_are_shown_like_unittest(self):
+        self.write_module(r'''
+            import warnings
+            class C(unittest.TestCase):
+                def test_a(self):
+                    warnings.warn('marker-deprecated', DeprecationWarning)
+            ''')
+        for options, shown in (('', True), ('ignore', False)):
+            with self.subTest(options=options):
+                rc, out, _ = self.run_tool(PYTHONWARNINGS=options)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual('marker-deprecated' in out, shown, out)
+
     def test_non_utf8_output_passes_through(self):
         self.write_module(r'''
             import sys

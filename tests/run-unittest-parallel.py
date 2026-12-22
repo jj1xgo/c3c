@@ -192,7 +192,9 @@ def run_worker(name, ids_path, index, count, report_path, out_path):
                 ran.append(test.id())
                 super().startTest(test)
 
-        runner = unittest.TextTestRunner(stream=report, verbosity=2, resultclass=Result)
+        # python3 -m unittest と同じく、-W や PYTHONWARNINGS の指定が無ければ非推奨などの警告も出す
+        runner = unittest.TextTestRunner(stream=report, verbosity=2, resultclass=Result,
+                                         warnings=None if sys.warnoptions else 'default')
         result = runner.run(unittest.TestSuite(tests[index::count]))
     data = {'ran': ran}
     for key in RESULT_COUNTS:

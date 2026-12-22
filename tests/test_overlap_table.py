@@ -299,6 +299,10 @@ class OverlapTableTests(unittest.TestCase):
             found = Counter((name, *bind) for name, text in composes.items() for bind in compose_binds(text))
         except ValueError as error:
             self.fail(f'compose の bind を読めません: {error}')
+        # ほかのサービスに書いた bind は、起動するコンテナには付かない。
+        for name, text in composes.items():
+            self.assertEqual(re.findall(r'^(?:  )?[^\s#].*', text, re.M), ['services:', '  claude-auth-workspace:'],
+                             f'{name} のサービスが claude-auth-workspace だけではありません')
         self.assertEqual(found, Counter(bind[:4] for bind in BINDS), 'compose の bind と、この試験の一覧が違います')
 
     def check_bind_ids(self, table):
@@ -515,6 +519,18 @@ pwd() {
             head, _, rest = composes[name].partition('    volumes:\n')
             text = head + '    x-note:\n      volumes:\n' + ''.join('  ' + part for part in rest.splitlines(True))
             self.assert_noticed(unreadable, type(self).check_binds, {**composes, name: text})
+        with self.subTest(change='service in list'):
+            text = self.replaced(composes[name], '\n  claude-auth-workspace:', '\n  - claude-auth-workspace:')
+            self.assert_noticed(unreadable, type(self).check_binds, {**composes, name: text})
+        with self.subTest(change='services in list'):
+            _, _, rest = composes[name].partition('services:\n')
+            text = 'services:\n  a:\n    tty: true\nx-note:\n- services:\n' + ''.join('  ' + part for part in rest.splitlines(True))
+            self.assert_noticed(unreadable, type(self).check_binds, {**composes, name: text})
+
+        for change, new in (('another service', '\n  other:'), ('two services', '\n  claude-auth-workspace:\n    tty: true\n  other:')):
+            with self.subTest(change=change):
+                text = self.replaced(composes[name], '\n  claude-auth-workspace:', new)
+                self.assert_noticed('サービスが claude-auth-workspace だけではありません', type(self).check_binds, {**composes, name: text})
 
         # どれも YAML としては正しく、マウントが増える書き方。
         item = '\n      - /tmp/example:/example'

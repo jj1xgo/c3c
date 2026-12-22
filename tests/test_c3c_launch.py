@@ -3810,9 +3810,9 @@ class RunImagePinTests(LaunchCase):
 RW_MOUNT_SOURCE_KEYS = {'CLAUDE_CONFIG_DIR', 'CONTEXT', 'EXTRA_MOUNT', 'SHARED_MOUNT', 'CODEX_DIR', 'C3C_HOME_MOUNT_SOURCE'}
 
 
-# compose_binds() が読める行。引用符を付けたキー・流れの書式・アンカー・タグなどの、マウントが増えても気づけない書き方は読まない。
-COMPOSE_KEY_LINE = re.compile(r'''(?:- )?([A-Za-z_][\w.-]*):(?: +(?:"[^"\\]*"|'[^']*'|[^\s"'\[\]{}&*!|>%@`#-][^"']*|-[^\s"']+))?''')
-COMPOSE_ITEM_LINE = re.compile(r'''- [^\s"'\[\]{}&*!|>%@`#?:,-].*''')
+# compose_binds() が読める行。キーを持つリストの項目は - type: bind だけで、ほかの項目は値だけ（コロンの後に空白か行末が来ない）。引用符を付けたキー・流れの書式・アンカー・タグなどの、マウントが増えても気づけない書き方は読まない。
+COMPOSE_KEY_LINE = re.compile(r'''([A-Za-z_][\w.-]*):(?: +(?:"[^"\\]*"|'[^']*'|[^\s"'\[\]{}&*!|>%@`#-][^"']*|-[^\s"']+))?''')
+COMPOSE_ITEM_LINE = re.compile(r'''- (?!.*:(?:\s|$))[^\s"'\[\]{}&*!|>%@`#?:,-].*''')
 # ほかのファイルのサービスを取り込むか、volumes 以外でホストの場所をつなぐキー。使うなら、読み方を足す。
 COMPOSE_UNREAD_KEYS = {'extends', 'include', 'volumes_from', 'configs', 'secrets', 'devices'}
 
@@ -3840,8 +3840,8 @@ def compose_binds(text):
     読むのは、短い書式（読み取り専用は :ro）と、type: bind の長い書式（読み取り専用は read_only: true）。コメント（行頭か
     空白の後の #）は落として読み、volumes: と同じインデントのリストも volumes の中として読む。YAML の全部は読めないので、
     読める行の形（COMPOSE_KEY_LINE・COMPOSE_ITEM_LINE）を決め、どの行でも、それ以外は ValueError にする。位置も決める:
-    volumes: は services: の下のサービスの直下、項目は同じ深さ、長い書式の設定は項目の直下（compose_long_bind()）だけで、
-    同じキーの繰り返しも ValueError。"""
+    volumes: は services: の下のサービスの直下、項目は同じ深さ、長い書式の source・target・read_only・bind は項目の
+    直下、create_host_path は bind: の直下（compose_long_bind()）だけ。同じキーの繰り返しも ValueError。"""
     found = []
     lines = [re.sub(r'(^|\s)#.*$', '', line).rstrip() for line in text.splitlines()]
     top = set()
@@ -3850,22 +3850,23 @@ def compose_binds(text):
         stripped = line.strip()
         indent = len(line) - len(line.lstrip(' '))
         key = COMPOSE_KEY_LINE.fullmatch(stripped)
-        if not key and not COMPOSE_ITEM_LINE.fullmatch(stripped):
+        if not key and stripped != '- type: bind' and not COMPOSE_ITEM_LINE.fullmatch(stripped):
             raise ValueError(f'compose の書き方を読めません: {stripped}')
         if key and (key.group(1) in COMPOSE_UNREAD_KEYS or (key.group(1) == 'volumes' and stripped != 'volumes:')):
             raise ValueError(f'compose の書き方を読めません: {stripped}')
         while parents and parents[-1][0] >= indent:
             parents.pop()
-        if stripped == 'volumes:' and not (len(parents) == 2 and parents[0][:2] == (0, 'services')):
+        if stripped == 'volumes:' and not (len(parents) == 2 and parents[0][:2] == (0, 'services') and parents[1][1] != '- type'):
             raise ValueError('volumes: がサービスの直下にありません')
         if key:
-            # 同じキーを 2 回書くと、後の分だけが効く。リストの項目（- で始まる）は、項目ごとに別の設定なので数えない。
+            # 同じキーを 2 回書くと、後の分だけが効く。
             siblings = parents[-1][2] if parents else top
-            if not stripped.startswith('- '):
-                if key.group(1) in siblings:
-                    raise ValueError(f'同じキーが 2 回あります: {stripped}')
-                siblings.add(key.group(1))
+            if key.group(1) in siblings:
+                raise ValueError(f'同じキーが 2 回あります: {stripped}')
+            siblings.add(key.group(1))
             parents.append((indent, key.group(1), set()))
+        elif stripped == '- type: bind':
+            parents.append((indent, '- type', {'type'}))
     volumes_indent = item_indent = None
     i = 0
     while i < len(lines):
@@ -3890,8 +3891,6 @@ def compose_binds(text):
         if indent != item_indent:
             raise ValueError(f'volumes の項目の深さが違います: {stripped}')
         if stripped.startswith('- type:'):
-            if stripped != '- type: bind':
-                raise ValueError(f'volumes の書き方を読めません: {stripped}')
             j = i + 1
             while j < len(lines):
                 inner = lines[j]
@@ -3899,7 +3898,10 @@ def compose_binds(text):
                 if inner.strip() and (inner_indent <= indent or inner.strip().startswith('- ')):
                     break
                 j += 1
-            found.append(compose_long_bind([inner[indent + 2:] for inner in lines[i + 1:j] if inner]))
+            fields = [inner for inner in lines[i + 1:j] if inner]
+            if not all(inner.startswith(' ' * (indent + 2)) for inner in fields):
+                raise ValueError(f'bind の設定の深さが違います: {fields}')
+            found.append(compose_long_bind([inner[indent + 2:] for inner in fields]))
             i = j
             continue
         # 引用・空白を含む書き方などは読めないので、黙って落とさずに止める（突き合わせが赤にならなくなるため）。
@@ -5097,6 +5099,12 @@ class LaunchIdentityTests(LaunchCase, LaunchFilesMixin):
             'volumes in another key': 'services:\n  a:\n    x-note:\n      volumes:\n        - /a:/a:ro\n',
             'repeated volumes': head + '      - /a:/a:ro\n    volumes:\n      - /b:/b\n',
             'repeated service': head + '      - /a:/a:ro\n  a:\n    tty: true\n',
+            # - の付いたキーは、別の設定のリストになる。
+            'service in list': 'services:\n  - a:\n    volumes:\n      - /a:/a:ro\n',
+            'services in list': 'x-note:\n- services:\n    a:\n      volumes:\n        - /a:/a:ro\n',
+            'service under bind': 'services:\n  - type: bind\n    volumes:\n      - /a:/a:ro\n',
+            'repeated key in list': 'services:\n  a:\n    x-notes:\n      - key: one\n        key: two\n',
+            'short indent': head + long_form.format('', '') + '       xread_only: true\n',
             'volumes at top': 'services:\n  a:\n    tty: true\nvolumes:\n  data:\n',
         }
         for label, text in unreadable.items():

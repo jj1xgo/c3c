@@ -7,6 +7,7 @@ c3c から関数を取り出し、2 つのパスを比べる home_mount_overlap(
 
 from collections import Counter, namedtuple
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import functools
 import os
 from pathlib import Path
@@ -410,6 +411,23 @@ realpath() {
             f'WARNING: 基点の .claude.json（{path}）を解決できず（symlink のループなど）、書ける場所と重なるかを比べられません。'])
         self.assertIn(frozenset(('original-items/hooks', 'base-claude')), result.pairs)
 
+    def test_same_unresolvable_path_warns_once(self):
+        # 基点と元の場所が同じなら、同じパスを 2 つの表示名で扱う。知らせるのは、先に比べた名前の 1 行だけ。
+        layout = copy.copy(self.layouts['plain'])
+        layout.settings = {'HOME': layout.home, 'CLAUDE_CONFIG_DIR': layout.home,
+                           **{key: layout.settings[key] for key in ('WORKING_DIR', 'RUN_DIR', 'CC_STATE_DIR', 'GITCONFIG_FILE')}}
+        for name in ('.claude.json', '.claude/hooks'):
+            with self.subTest(name=name):
+                path = layout.home / name
+                result = run_guards(read_texts()[0], layout, prelude='''
+realpath() {
+  if [[ " ${FUNCNAME[*]} " == *" warn_claude_config_overlaps "* && "${!#}" == %s ]]; then return 1; fi
+  command realpath "$@"
+}
+''' % shlex.quote(str(path)))
+                self.assertEqual(result.lines, [
+                    f'WARNING: 基点の {name}（{path}）を解決できず（symlink のループなど）、書ける場所と重なるかを比べられません。'])
+
     def test_unreadable_position_of_base_stops(self):
         # 基点の .claude に入れても、その位置が求まらなければ止める。
         layout = self.layouts['full']
@@ -484,9 +502,18 @@ pwd() {
                 self.assert_noticed(differ, type(self).check_binds,
                                     {**composes, 'compose.yml': self.replaced(composes['compose.yml'], old, new)})
 
-        for key in ('"volumes":', "'volumes':", 'volumes :', '? volumes', 'volumes: [/tmp/example:/example]'):
-            with self.subTest(change=key):
-                added = composes['compose.ipv6.yml'] + f'  other:\n    {key}\n      - /tmp/example:/example\n'
+        # どれも YAML としては正しく、マウントが増える書き方。
+        item = '\n      - /tmp/example:/example'
+        for service in ('    "volumes":' + item, "    'volumes':" + item, '    volumes :' + item, '    "vol\\u0075mes":' + item,
+                        '    ? volumes\n    :' + item, '    volumes: [/tmp/example:/example]', '    volumes: !override' + item,
+                        '    volumes: &mounts' + item, '    <<: {volumes: [/tmp/example:/example]}',
+                        '    extends: {file: other.yml, service: a}', '    extends:\n      file: other.yml\n      service: a'):
+            with self.subTest(change=service):
+                added = composes['compose.ipv6.yml'] + f'  other:\n{service}\n'
+                self.assert_noticed(unreadable, type(self).check_binds, {**composes, 'compose.ipv6.yml': added})
+        for service in ('{volumes: [/tmp/example:/example]}', '{environment: {NOTE: "build #1"}, volumes: [/tmp/example:/example]}'):
+            with self.subTest(change=service):
+                added = composes['compose.ipv6.yml'] + f'  other: {service}\n'
                 self.assert_noticed(unreadable, type(self).check_binds, {**composes, 'compose.ipv6.yml': added})
 
     def test_c3c_changes_are_noticed(self):

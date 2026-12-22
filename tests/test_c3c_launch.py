@@ -3810,14 +3810,27 @@ class RunImagePinTests(LaunchCase):
 RW_MOUNT_SOURCE_KEYS = {'CLAUDE_CONFIG_DIR', 'CONTEXT', 'EXTRA_MOUNT', 'SHARED_MOUNT', 'CODEX_DIR', 'C3C_HOME_MOUNT_SOURCE'}
 
 
+# compose_binds() が読める行。引用符を付けたキー・流れの書式・アンカー・タグなどの、マウントが増えても気づけない書き方は読まない。
+COMPOSE_KEY_LINE = re.compile(r'''(?:- )?([A-Za-z_][\w.-]*):(?: +(?:"[^"\\]*"|'[^']*'|[^\s"'\[\]{}&*!|>%@`#-][^"']*|-[^\s"']+))?''')
+COMPOSE_ITEM_LINE = re.compile(r'''- [^\s"'\[\]{}&*!|>%@`#?:,-].*''')
+# ほかのファイルのサービスを取り込むか、volumes 以外でホストの場所をつなぐキー。使うなら、読み方を足す。
+COMPOSE_UNREAD_KEYS = {'extends', 'include', 'volumes_from', 'configs', 'secrets', 'devices'}
+
+
 def compose_binds(text):
     """compose の volumes の中の bind を、(source の式, 宛先の式, 読み取り専用か) のリストにして、書いてある順に返す。
 
     読むのは、短い書式（読み取り専用は :ro）と、type: bind の長い書式（読み取り専用は read_only: true）。コメント（行頭か
-    空白の後の #）は落として読み、volumes: と同じインデントのリストも volumes の中として読む。読めない書き方（引用符を付けた
-    キーなど、volumes の語が volumes: だけの行でない所に在るときを含む）は ValueError。"""
+    空白の後の #）は落として読み、volumes: と同じインデントのリストも volumes の中として読む。YAML の全部は読めないので、
+    読める行の形（COMPOSE_KEY_LINE・COMPOSE_ITEM_LINE）を決め、どの行でも、それ以外は ValueError にする。"""
     found = []
     lines = [re.sub(r'(^|\s)#.*$', '', line).rstrip() for line in text.splitlines()]
+    for stripped in filter(None, map(str.strip, lines)):
+        key = COMPOSE_KEY_LINE.fullmatch(stripped)
+        if not key and not COMPOSE_ITEM_LINE.fullmatch(stripped):
+            raise ValueError(f'compose の書き方を読めません: {stripped}')
+        if key and (key.group(1) in COMPOSE_UNREAD_KEYS or (key.group(1) == 'volumes' and stripped != 'volumes:')):
+            raise ValueError(f'compose の書き方を読めません: {stripped}')
     volumes_indent = None
     i = 0
     while i < len(lines):
@@ -3835,8 +3848,6 @@ def compose_binds(text):
             volumes_indent = indent
             i += 1
             continue
-        if re.search(r'\bvolumes\b', stripped):
-            raise ValueError(f'volumes の書き方を読めません: {stripped}')
         if volumes_indent is None:
             i += 1
             continue
@@ -5027,10 +5038,11 @@ class LaunchIdentityTests(LaunchCase, LaunchFilesMixin):
             'same indent': 'services:\n  a:\n    volumes:\n    - ${SHARED_MOUNT:-/dev/null}:/shared\n',
             'comment after type': head + long_form.format('  # rw', ''),
             'comment after source': head + long_form.format('', '  # rw'),
+            'word in path': head + '      - /srv/volumes:/x/volumes\n',
             'comment after volumes': 'services:\n  a:\n    volumes:  # mounts\n      - ${EXTRA_MOUNT:-/dev/null}:/extra  # rw\n',
         }
         expected = {'same indent': {'SHARED_MOUNT'}, 'comment after type': {'CODEX_DIR'},
-                    'comment after source': {'CODEX_DIR'}, 'comment after volumes': {'EXTRA_MOUNT'}}
+                    'comment after source': {'CODEX_DIR'}, 'word in path': {'/srv/volumes'}, 'comment after volumes': {'EXTRA_MOUNT'}}
         for label, text in readable.items():
             with self.subTest(readable=label):
                 self.assertEqual(compose_rw_bind_sources(text), expected[label])

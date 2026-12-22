@@ -59,6 +59,10 @@ def count_line(expected, found):
     return f'    skip: unittest の集計では {expected} 件の skip、拾えたのは {found} 件（全文はログ）'
 
 
+def ignore_sigchld():
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+
+
 class CheckSkipLinesTests(unittest.TestCase):
     def setUp(self):
         match = re.search(r'^check\(\) \{\n.*?^\}\n', TEST_BUILD.read_text(encoding='utf-8'), re.M | re.S)
@@ -332,14 +336,17 @@ class Plain(unittest.TestCase):
         self.assertEqual((passed, failed), (1, 0))
 
     def test_parallel_tool_failure_counts_as_fail(self):
-        failing = SAMPLE.replace(
+        failing = SAMPLE[:SAMPLE.index('class ClassLevel')].replace(
             '    def test_ok(self):\n',
             "    def test_fail(self):\n        self.fail('x')\n\n    def test_ok(self):\n",
         )
         for name, source in (('failure', failing), ('exit', 'import os\nos._exit(0)\n' + SAMPLE)):
             with self.subTest(name=name):
-                _, _, passed, failed = self.run_parallel_check(source)
+                _, full, passed, failed = self.run_parallel_check(source)
                 self.assertEqual((passed, failed), (0, 1))
+                if name == 'failure':
+                    self.assertIn('FAIL: test_fail', full)
+                    self.assertRegex(full, r'(?m)^FAILED \(failures=1, skipped=3\)$')
 
 
 # 道具の中の関数を差し替える子プロセスの前置き。道具の写しを "tool" として読み、差し替えの後で入口を呼ぶ。
@@ -636,9 +643,29 @@ class ParallelToolTests(unittest.TestCase):
             class C(unittest.TestCase):
                 def test_a(self): atexit.register(os._exit, 3)
             ''')
-        rc, out, _ = self.run_tool()
-        self.assertEqual(rc, 1, out)
-        self.assertRegex(out, r'ERROR: プロセス .*終了コード 3')
+        for preexec in (None, ignore_sigchld):
+            with self.subTest(preexec=preexec):
+                rc, out, _ = self.run_tool(preexec=preexec)
+                self.assertEqual(rc, 1, out)
+                self.assertRegex(out, r'ERROR: プロセス .*終了コード 3')
+
+    def test_custom_suite_fails(self):
+        head = r'''
+class C(unittest.TestCase):
+    def test_a(self): pass
+class Guard(unittest.TestSuite):
+    def run(self, result, debug=False):
+        raise OSError('prepare failed')
+def load_tests(loader, tests, pattern):
+    suite = Guard(loader.loadTestsFromTestCase(C))
+'''
+        for tail in ('    return suite\n', '    return unittest.TestSuite([suite])\n'):
+            with self.subTest(tail=tail):
+                self.write_module(head + tail)
+                rc, out, _ = self.run_tool()
+                self.assertEqual(rc, 1, out)
+                self.assertIn('Guard', out)
+                self.assertEqual(self.last_line(out), 'FAILED (errors=1)')
 
     def test_exit_while_loading_fails(self):
         for source in (
@@ -945,8 +972,9 @@ class ParallelToolTests(unittest.TestCase):
 
     def test_closed_output_fails(self):
         self.write_module('class C(unittest.TestCase):\n    def test_a(self): pass\n')
-        for case in ('stderr-read', 'stderr-full'):
-            with self.subTest(case=case):
+        for case, preexec in (('stderr-read', None), ('stderr-full', None),
+                              ('stderr-read', ignore_sigchld)):
+            with self.subTest(case=case, preexec=preexec):
                 read_end, write_end = os.pipe()
                 os.close(read_end)
                 options = {'stdout': write_end}
@@ -964,7 +992,8 @@ class ParallelToolTests(unittest.TestCase):
                     os.set_blocking(err_write, True)
                     options['stderr'] = err_write
                 process = subprocess.Popen(
-                    [sys.executable, '-B', str(self.tool), 'test_sample'], env=self.env(), **options)
+                    [sys.executable, '-B', str(self.tool), 'test_sample'], env=self.env(),
+                    preexec_fn=preexec, **options)
                 self.addCleanup(process.kill)
                 os.close(write_end)
                 if case == 'stderr-full':
@@ -1236,7 +1265,8 @@ class ParallelToolTests(unittest.TestCase):
             import subprocess
             class C(unittest.TestCase):
                 def test_a(self):
-                    child = subprocess.Popen(['sleep', '30'])
+                    # run_tool の時間切れより長くし、後始末のときに PID が別のプロセスに渡らないようにする
+                    child = subprocess.Popen(['sleep', '120'])
                     with open(os.path.join(DIR, 'grandchild'), 'w') as stream:
                         stream.write(str(child.pid))
             ''')

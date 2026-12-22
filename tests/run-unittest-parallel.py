@@ -140,15 +140,30 @@ def flatten(suite):
             yield item
 
 
+def custom_suites(suite):
+    """unittest.TestSuite でない束の型の名前。flatten() で束を開くと、その run() が走らなくなる"""
+    if type(suite) is not unittest.TestSuite:
+        yield type(suite).__name__
+        return
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from custom_suites(item)
+
+
 def collect(name, report):
-    """モジュールの試験を集める。読み込みの失敗か別のモジュールの試験があれば report に書いて None"""
+    """モジュールの試験を集める。読み込みの失敗、独自の束、別のモジュールの試験があれば report に書いて None"""
     module = load_module(name)
     loader = unittest.TestLoader()
-    tests = list(flatten(loader.loadTestsFromModule(module, pattern=name + '.py')))
+    suite = loader.loadTestsFromModule(module, pattern=name + '.py')
     if loader.errors:
         for error in loader.errors:
             report.write(error + '\n')
         return None
+    custom = sorted(set(custom_suites(suite)))
+    if custom:
+        report.write('ERROR: load_tests が unittest.TestSuite でないものを返しています: %s\n' % ', '.join(custom))
+        return None
+    tests = list(flatten(suite))
     foreign = [test.id() for test in tests if not test.id().startswith(name + '.')]
     if foreign:
         report.write('ERROR: このモジュールのものではない試験: %s\n' % ', '.join(foreign))
@@ -431,6 +446,8 @@ def main(argv):
     for number in handled:
         signal.signal(number, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, handled)
+    # 起動元が SIGCHLD を無視していると、子の終了コードを受け取れず、失敗した子も 0 に見える
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
     if len(argv) != 1 or not MODULE_NAME.fullmatch(argv[0]):
         return usage_error('使い方: %s MODULE（MODULE は test_ で始まる、この道具と同じ場所の試験の名前）'

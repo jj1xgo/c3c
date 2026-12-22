@@ -3806,11 +3806,12 @@ class RunImagePinTests(LaunchCase):
 RW_MOUNT_SOURCE_KEYS = {'CLAUDE_CONFIG_DIR', 'CONTEXT', 'EXTRA_MOUNT', 'SHARED_MOUNT', 'CODEX_DIR', 'C3C_HOME_MOUNT_SOURCE'}
 
 
-def compose_rw_bind_sources(text):
-    """compose の volumes の中の、:ro の付かない短い書式の bind と、read_only: true の無い長い書式の bind の
-    source から、${ の直後の変数名（無ければ source そのもの）を集める。コメント（行頭か空白の後の #）は落として読み、
-    volumes: と同じインデントのリストも volumes の中として読む。読めない書き方は ValueError にする。"""
-    found = set()
+def compose_binds(text):
+    """compose の volumes の中の bind を、(source の式, 宛先の式, 読み取り専用か) のリストにして、書いてある順に返す。
+
+    読むのは、短い書式（読み取り専用は :ro）と、type: bind の長い書式（読み取り専用は read_only: true）。コメント（行頭か
+    空白の後の #）は落として読み、volumes: と同じインデントのリストも volumes の中として読む。読めない書き方は ValueError。"""
+    found = []
     lines = [re.sub(r'(^|\s)#.*$', '', line).rstrip() for line in text.splitlines()]
     volumes_indent = None
     i = 0
@@ -3849,10 +3850,8 @@ def compose_rw_bind_sources(text):
                     key, _, value = inner.strip().partition(':')
                     fields[key.strip()] = value.strip()
                 j += 1
-            if kind == 'bind' and fields.get('read_only') != 'true':
-                source = fields.get('source', '')
-                match = re.match(r'\$\{(\w+)', source)
-                found.add(match.group(1) if match else source)
+            if kind == 'bind':
+                found.append((fields.get('source', ''), fields.get('target', ''), fields.get('read_only') == 'true'))
             i = j
             continue
         # 引用・空白を含む書き方などは読めないので、黙って落とさずに止める（突き合わせが赤にならなくなるため）。
@@ -3860,10 +3859,19 @@ def compose_rw_bind_sources(text):
         match = re.match(r'- (' + part + r'):((?:' + part + r'|:)+)$', stripped)
         if not match:
             raise ValueError(f'volumes の書き方を読めません: {stripped}')
-        if not re.search(r':ro$', match.group(2)):
-            name = re.match(r'\$\{(\w+)', match.group(1))
-            found.add(name.group(1) if name else match.group(1))
+        target = match.group(2)
+        found.append((match.group(1), target.removesuffix(':ro'), target.endswith(':ro')))
         i += 1
+    return found
+
+
+def compose_rw_bind_sources(text):
+    """compose_binds() のうち、読み取り専用でない bind の source から、${ の直後の変数名（無ければ source そのもの）を集める。"""
+    found = set()
+    for source, _, read_only in compose_binds(text):
+        if not read_only:
+            match = re.match(r'\$\{(\w+)', source)
+            found.add(match.group(1) if match else source)
     return found
 
 

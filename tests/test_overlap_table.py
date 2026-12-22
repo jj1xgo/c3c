@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_c3c_launch import compose_binds
+from test_c3c_launch import compose_binds, compose_lines
 
 REPO = Path(__file__).resolve().parent.parent
 RO_DIRS = ('hooks', 'skills', 'plugins', 'commands', 'agents', 'workflows', 'rules', 'output-styles', 'dev-mods', '.git')
@@ -301,7 +301,7 @@ class OverlapTableTests(unittest.TestCase):
             self.fail(f'compose の bind を読めません: {error}')
         # ほかのサービスに書いた bind は、起動するコンテナには付かない。
         for name, text in composes.items():
-            self.assertEqual(re.findall(r'^(?:  )?[^\s#].*', text, re.M), ['services:', '  claude-auth-workspace:'],
+            self.assertEqual([line for line in compose_lines(text) if re.match(r'(?:  )?[^ ]', line)], ['services:', '  claude-auth-workspace:'],
                              f'{name} のサービスが claude-auth-workspace だけではありません')
         self.assertEqual(found, Counter(bind[:4] for bind in BINDS), 'compose の bind と、この試験の一覧が違います')
 
@@ -527,6 +527,10 @@ pwd() {
             text = 'services:\n  a:\n    tty: true\nx-note:\n- services:\n' + ''.join('  ' + part for part in rest.splitlines(True))
             self.assert_noticed(unreadable, type(self).check_binds, {**composes, name: text})
 
+        for char in '\r\x85\u2028\u2029':
+            with self.subTest(change=f'another service after {char!r}'):
+                text = self.replaced(composes[name], '    volumes:\n', f'    tty: true{char}  other:\n    volumes:\n')
+                self.assert_noticed(unreadable, type(self).check_binds, {**composes, name: text})
         for change, new in (('another service', '\n  other:'), ('two services', '\n  claude-auth-workspace:\n    tty: true\n  other:')):
             with self.subTest(change=change):
                 text = self.replaced(composes[name], '\n  claude-auth-workspace:', new)

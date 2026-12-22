@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import termios
 import time
+import unicodedata
 import unittest
 
 import test_c3c_internal_names as names
@@ -3817,6 +3818,15 @@ COMPOSE_ITEM_LINE = re.compile(r'''- (?!.*:(?:\s|$))[^\s"'\[\]{}&*!|>%@`#?:,-].*
 COMPOSE_UNREAD_KEYS = {'extends', 'include', 'volumes_from', 'configs', 'secrets', 'devices'}
 
 
+def compose_lines(text):
+    """compose の行のリスト（コメントと行末の空白を落とす）。行の区切りや空白の扱いが YAML と Python で違う文字（改行と
+    半角の空白以外の、空白・区切り・制御・書式の文字）は、コメントの中でも ValueError。"""
+    for char in text:
+        if char not in '\n ' and unicodedata.category(char)[0] in 'CZ':
+            raise ValueError(f'compose に読めない文字があります: {char!r}')
+    return [re.sub(r'(^| )#.*$', '', line).rstrip(' ') for line in text.split('\n')]
+
+
 def compose_long_bind(lines):
     """長い書式の bind 1 つを (source の式, 宛先の式, 読み取り専用か) にする。lines は - type: bind の次の行からで、項目の
     直下のキーが行頭に来るように、インデントを落としてある。決めたキーが決めた位置に 1 回ずつでなければ ValueError。"""
@@ -3839,11 +3849,12 @@ def compose_binds(text):
 
     読むのは、短い書式（読み取り専用は :ro）と、type: bind の長い書式（読み取り専用は read_only: true）。コメント（行頭か
     空白の後の #）は落として読み、volumes: と同じインデントのリストも volumes の中として読む。YAML の全部は読めないので、
-    読める行の形（COMPOSE_KEY_LINE・COMPOSE_ITEM_LINE）を決め、どの行でも、それ以外は ValueError にする。位置も決める:
-    volumes: は services: の下のサービスの直下、項目は同じ深さ、長い書式の source・target・read_only・bind は項目の
-    直下、create_host_path は bind: の直下（compose_long_bind()）だけ。同じキーの繰り返しも ValueError。"""
+    読める文字（compose_lines()）と行の形（COMPOSE_KEY_LINE・COMPOSE_ITEM_LINE・- type: bind）を決め、
+    どの行でも、それ以外は ValueError にする。位置も決める: volumes: は services: の下のサービスの直下、項目は同じ深さ、
+    長い書式の source・target・read_only・bind は項目の直下、create_host_path は bind: の直下（compose_long_bind()）だけ。
+    同じキーの繰り返しも ValueError。"""
     found = []
-    lines = [re.sub(r'(^|\s)#.*$', '', line).rstrip() for line in text.splitlines()]
+    lines = compose_lines(text)
     top = set()
     parents = []  # 今の行を囲むキーの (インデント, 名前, その直下に出たキー)
     for line in filter(None, lines):
@@ -3905,8 +3916,8 @@ def compose_binds(text):
             i = j
             continue
         # 引用・空白を含む書き方などは読めないので、黙って落とさずに止める（突き合わせが赤にならなくなるため）。
-        part = r'(?:\$\{[^}]*\}|[^:\s"\'$])+'
-        match = re.match(r'- (' + part + r'):((?:' + part + r'|:)+)$', stripped)
+        part = r'\$\{[^}]*\}|[^:\s"\'$]'
+        match = re.fullmatch(r'- ((?:' + part + r')+):((?:' + part + r'|:)+)', stripped)
         if not match:
             raise ValueError(f'volumes の書き方を読めません: {stripped}')
         target = match.group(2)
@@ -5105,8 +5116,13 @@ class LaunchIdentityTests(LaunchCase, LaunchFilesMixin):
             'service under bind': 'services:\n  - type: bind\n    volumes:\n      - /a:/a:ro\n',
             'repeated key in list': 'services:\n  a:\n    x-notes:\n      - key: one\n        key: two\n',
             'short indent': head + long_form.format('', '') + '       xread_only: true\n',
+            # 読めない短い書式で、照らすのに何秒も掛からない（掛かる形に戻ると、この試験が終わらない）。
+            'long target': head + '      - /a:/' + 'b' * 60 + '$\n',
             'volumes at top': 'services:\n  a:\n    tty: true\nvolumes:\n  data:\n',
         }
+        # 行の区切りや空白の扱いが YAML と Python で違う文字は、どこに在っても読まない。
+        for char in '\r\t\v\f\x1c\x85\xa0\u2028\u2029\u200b\u3000\ufeff':
+            unreadable[f'character {char!r}'] = f'services:\n  a:\n    tty: true{char}\n    volumes:\n      - /a:/a:ro\n'
         for label, text in unreadable.items():
             with self.subTest(unreadable=label):
                 with self.assertRaises(ValueError):

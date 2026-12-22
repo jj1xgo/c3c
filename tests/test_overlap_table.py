@@ -502,6 +502,20 @@ pwd() {
                 self.assert_noticed(differ, type(self).check_binds,
                                     {**composes, 'compose.yml': self.replaced(composes['compose.yml'], old, new)})
 
+        # どれも YAML としては正しく、読み取り専用の印や :ro のマウントが、効かない位置に移る書き方。
+        name, line = 'compose.home-mount-ro.yml', '        read_only: true\n'
+        for change, new in (('read_only in another key', '        x-note:\n          read_only: true\n'),
+                            ('read_only in bind', '        bind:\n          read_only: true\n')):
+            with self.subTest(change=change):
+                text = self.replaced(composes[name], line, '')
+                self.assert_noticed(unreadable, type(self).check_binds, {**composes, name: text.replace('        bind:\n', new, 1)
+                                                                         if 'bind' in change else text + new})
+        with self.subTest(change='volumes in another key'):
+            name = 'compose.plugins-alias.yml'
+            head, _, rest = composes[name].partition('    volumes:\n')
+            text = head + '    x-note:\n      volumes:\n' + ''.join('  ' + part for part in rest.splitlines(True))
+            self.assert_noticed(unreadable, type(self).check_binds, {**composes, name: text})
+
         # どれも YAML としては正しく、マウントが増える書き方。
         item = '\n      - /tmp/example:/example'
         for service in ('    "volumes":' + item, "    'volumes':" + item, '    volumes :' + item, '    "vol\\u0075mes":' + item,

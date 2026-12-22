@@ -3817,21 +3817,56 @@ COMPOSE_ITEM_LINE = re.compile(r'''- [^\s"'\[\]{}&*!|>%@`#?:,-].*''')
 COMPOSE_UNREAD_KEYS = {'extends', 'include', 'volumes_from', 'configs', 'secrets', 'devices'}
 
 
+def compose_long_bind(lines):
+    """長い書式の bind 1 つを (source の式, 宛先の式, 読み取り専用か) にする。lines は - type: bind の次の行からで、項目の
+    直下のキーが行頭に来るように、インデントを落としてある。決めたキーが決めた位置に 1 回ずつでなければ ValueError。"""
+    fields = {}
+    for line in lines:
+        match = re.fullmatch(r'(source|target): +(\S.*)|(read_only): +(true|false)|(bind):|  (create_host_path): +(?:true|false)', line)
+        if not match:
+            raise ValueError(f'bind の書き方を読めません: {line}')
+        key, value = [part for part in (*match.groups(), '') if part is not None][:2]
+        if key in fields or (key == 'create_host_path' and list(fields)[-1:] != ['bind']):
+            raise ValueError(f'bind の書き方を読めません: {line}')
+        fields[key] = value
+    if not {'source', 'target'} <= set(fields):
+        raise ValueError('bind に source か target がありません')
+    return fields['source'], fields['target'], fields.get('read_only') == 'true'
+
+
 def compose_binds(text):
     """compose の volumes の中の bind を、(source の式, 宛先の式, 読み取り専用か) のリストにして、書いてある順に返す。
 
     読むのは、短い書式（読み取り専用は :ro）と、type: bind の長い書式（読み取り専用は read_only: true）。コメント（行頭か
     空白の後の #）は落として読み、volumes: と同じインデントのリストも volumes の中として読む。YAML の全部は読めないので、
-    読める行の形（COMPOSE_KEY_LINE・COMPOSE_ITEM_LINE）を決め、どの行でも、それ以外は ValueError にする。"""
+    読める行の形（COMPOSE_KEY_LINE・COMPOSE_ITEM_LINE）を決め、どの行でも、それ以外は ValueError にする。位置も決める:
+    volumes: は services: の下のサービスの直下、項目は同じ深さ、長い書式の設定は項目の直下（compose_long_bind()）だけで、
+    同じキーの繰り返しも ValueError。"""
     found = []
     lines = [re.sub(r'(^|\s)#.*$', '', line).rstrip() for line in text.splitlines()]
-    for stripped in filter(None, map(str.strip, lines)):
+    top = set()
+    parents = []  # 今の行を囲むキーの (インデント, 名前, その直下に出たキー)
+    for line in filter(None, lines):
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(' '))
         key = COMPOSE_KEY_LINE.fullmatch(stripped)
         if not key and not COMPOSE_ITEM_LINE.fullmatch(stripped):
             raise ValueError(f'compose の書き方を読めません: {stripped}')
         if key and (key.group(1) in COMPOSE_UNREAD_KEYS or (key.group(1) == 'volumes' and stripped != 'volumes:')):
             raise ValueError(f'compose の書き方を読めません: {stripped}')
-    volumes_indent = None
+        while parents and parents[-1][0] >= indent:
+            parents.pop()
+        if stripped == 'volumes:' and not (len(parents) == 2 and parents[0][:2] == (0, 'services')):
+            raise ValueError('volumes: がサービスの直下にありません')
+        if key:
+            # 同じキーを 2 回書くと、後の分だけが効く。リストの項目（- で始まる）は、項目ごとに別の設定なので数えない。
+            siblings = parents[-1][2] if parents else top
+            if not stripped.startswith('- '):
+                if key.group(1) in siblings:
+                    raise ValueError(f'同じキーが 2 回あります: {stripped}')
+                siblings.add(key.group(1))
+            parents.append((indent, key.group(1), set()))
+    volumes_indent = item_indent = None
     i = 0
     while i < len(lines):
         line = lines[i]
@@ -3845,29 +3880,26 @@ def compose_binds(text):
                                                and not (stripped == '-' or stripped.startswith('- ')))):
             volumes_indent = None
         if stripped == 'volumes:':
-            volumes_indent = indent
+            volumes_indent, item_indent = indent, None
             i += 1
             continue
         if volumes_indent is None:
             i += 1
             continue
+        item_indent = indent if item_indent is None else item_indent
+        if indent != item_indent:
+            raise ValueError(f'volumes の項目の深さが違います: {stripped}')
         if stripped.startswith('- type:'):
-            kind = stripped[len('- type:'):].strip()
-            if not re.fullmatch(r'[a-z]+', kind):
+            if stripped != '- type: bind':
                 raise ValueError(f'volumes の書き方を読めません: {stripped}')
-            fields = {}
             j = i + 1
             while j < len(lines):
                 inner = lines[j]
                 inner_indent = len(inner) - len(inner.lstrip(' '))
                 if inner.strip() and (inner_indent <= indent or inner.strip().startswith('- ')):
                     break
-                if ':' in inner:
-                    key, _, value = inner.strip().partition(':')
-                    fields[key.strip()] = value.strip()
                 j += 1
-            if kind == 'bind':
-                found.append((fields.get('source', ''), fields.get('target', ''), fields.get('read_only') == 'true'))
+            found.append(compose_long_bind([inner[indent + 2:] for inner in lines[i + 1:j] if inner]))
             i = j
             continue
         # 引用・空白を含む書き方などは読めないので、黙って落とさずに止める（突き合わせが赤にならなくなるため）。
@@ -5055,6 +5087,17 @@ class LaunchIdentityTests(LaunchCase, LaunchFilesMixin):
             # volumes: と同じインデントで、項目の - だけを 1 行に置く書き方（PR 後の確認限定巡の Codex M1）。
             'dash alone same indent': 'services:\n  a:\n    volumes:\n    -\n      type: bind\n      source: ${CODEX_DIR}\n'
                                       '      target: /x\n',
+            # YAML としては正しいが、bind の設定が、読んだとおりの位置に無い書き方。
+            'nested read_only': head + long_form.format('', '') + '        x-note:\n          read_only: true\n',
+            'read_only in bind': head + long_form.format('', '') + '        bind:\n          read_only: true\n',
+            'repeated field': head + long_form.format('', '') + '        target: /y\n',
+            'no target': head + '      - type: bind\n        source: ${CODEX_DIR}\n',
+            'other type': head + '      - type: volume\n        source: data\n        target: /x\n',
+            'joined items': head + '      - /a:/a\n        - /b:/b\n',
+            'volumes in another key': 'services:\n  a:\n    x-note:\n      volumes:\n        - /a:/a:ro\n',
+            'repeated volumes': head + '      - /a:/a:ro\n    volumes:\n      - /b:/b\n',
+            'repeated service': head + '      - /a:/a:ro\n  a:\n    tty: true\n',
+            'volumes at top': 'services:\n  a:\n    tty: true\nvolumes:\n  data:\n',
         }
         for label, text in unreadable.items():
             with self.subTest(unreadable=label):

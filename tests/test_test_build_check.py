@@ -299,7 +299,7 @@ class Plain(unittest.TestCase):
         self.assertIn('test_test_build_check.py', patterns)
         self.assertEqual(self.parallel_calls(), [
             ['test_launch_preflight'], ['test_claude_project_launch'],
-            ['test_c3c_launch'], ['test_c3c_config']])
+            ['test_c3c_launch'], ['test_overlap_table'], ['test_c3c_config']])
 
     def parallel_calls(self):
         """run-unittest-parallel.py を呼ぶ check の行の、道具の後の引数を順に返す。"""

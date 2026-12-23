@@ -32,10 +32,10 @@ export -n BASHOPTS
 set +o emacs +o errtrace +o functrace +o histexpand +o history +o keyword +o monitor +o noclobber +o noglob +o nolog +o notify +o physical +o privileged +o vi
 shopt -u array_expand_once assoc_expand_once autocd bash_source_fullpath cdable_vars cdspell checkhash checkjobs direxpand dirspell dotglob execfail expand_aliases extdebug extglob failglob globstar gnu_errfmt histappend histreedit histverify huponexit inherit_errexit lastpipe lithist localvar_inherit localvar_unset mailwarn no_empty_cmd_completion nocaseglob nocasematch noexpand_translation nullglob progcomp_alias shift_verbose varredir_close xpg_echo 2>/dev/null || true
 # 起動の前（BASH_ENV など）に同じ名前の配列や名前参照が在ると、下の declare -A GUARD_PASSED=() が型を変えられずに
-# 止まるか、参照先の変数を消す。名前参照なら参照先でなくそれ自身を消し、残った変数も消してから使う。ほかの 5 つも、
+# 止まるか、参照先の変数を消す。名前参照なら参照先でなくそれ自身を消し、残った変数も消してから使う。ほかの 6 つも、
 # 名前参照のままだと、下の export -n や検査の中の unset が、参照先（利用者の設定など）の export か値を落とす。
-unset -n GUARD_PASSED EXTRA_MOUNT_SPELLED WORKING_DIR_ROUTE given_paths rw_areas rw_warn_areas
-unset -v GUARD_PASSED EXTRA_MOUNT_SPELLED WORKING_DIR_ROUTE given_paths rw_areas rw_warn_areas
+unset -n GUARD_PASSED EXTRA_MOUNT_SPELLED WORKING_DIR_ROUTE LAUNCHER_ROUTE given_paths rw_areas rw_warn_areas
+unset -v GUARD_PASSED EXTRA_MOUNT_SPELLED WORKING_DIR_ROUTE LAUNCHER_ROUTE given_paths rw_areas rw_warn_areas
 # 親が c3c の内部の変数と同じ名前（例: name・BUILD）を export していると、bash はその export を残し、関数の
 # local も受け継ぐので、c3c が入れた値が子に出る（#292）。最初の代入より前に、内部の変数の名前の export を外す。
 # 一覧は「c3c が代入していて export していない名前」全部（上がグローバル〈大文字始まり〉、下がそれ以外。それぞれ
@@ -51,7 +51,7 @@ export -n \
   CLAUDE_PROJECT_COUNT CLAUDE_PROJECT_DISPLAY CLAUDE_PROJECT_GATE CLAUDE_PROJECT_HASH \
   CLAUDE_PROJECT_PREFLIGHT_TMP CLEAN CLEAN_MISSING CODEX_DIR_SPELLED COMPOSE_OVERRIDE_ARGS ENV_FILE \
   ENV_FILE_ALLOWED_KEYS EXTRA_MOUNT_KIND EXTRA_MOUNT_SPELLED GUARD_PASSED IMAGE_LAYOUT_LABEL IMAGE_LAYOUT_VERSION IMAGE_MAX_AGE_DAYS IMAGE_NAME IMAGE_PRESENT \
-  LAUNCH_IDENTITY_CREATING LAUNCH_IDENTITY_DIR MAIN_RUN_CONTAINER_NAME MCP_APPROVAL_RECORD MCP_APPROVAL_STORE \
+  LAUNCHER_ROUTE LAUNCH_IDENTITY_CREATING LAUNCH_IDENTITY_DIR MAIN_RUN_CONTAINER_NAME MCP_APPROVAL_RECORD MCP_APPROVAL_STORE \
   MCP_CURRENT_HASH MCP_STATE MCP_STDIO_JSON POSITIONAL_ARGS PROJECT_CONFIG_SNAPSHOT_AT_LOAD PROJECT_CONF_DIR \
   PROJECT_CONF_LEGACY_NAME PROJECT_CONF_NEW_NAME PROJECT_NAME REMOVED_CODEX_HOST_PLUGINS_MESSAGE RUN_DIR \
   RUN_IMAGE_PIN_ARGS RW_MOUNT_SOURCE_KEYS SECRETS_DIR_SPELLED SHARED_MOUNT_SPELLED WORKING_DIR WORKING_DIR_ROUTE \
@@ -451,6 +451,26 @@ resolve_launcher_path() {
   [[ -f "$target" ]] || return 1
   printf '%s\n' "$target"
 }
+# c3c を呼んだパス（$1 = $0）を、段を調べられる絶対パスで出す（末尾に改行と番兵 . を付ける。cd_route() と同じ形。#369）。
+# 相対パスなら、先頭に続く ./ と ../ の分だけ、今いるディレクトリの実体から進めた場所を前に付ける。先頭の ../ は利用者が
+# いる場所から上がるだけなので、段に数えない（数えると、つないだプロジェクトの下で ../c3c と打つたびに警告になる）。途中の ..
+# は残し、段に数えさせる。変数を使わず位置引数（$1 = 残り、$2 = 進む先）だけで書き、失敗を「今いるディレクトリを
+# 決められない」の rc 1 だけにする。
+launcher_route() {
+  if [[ "$1" == /* ]]; then
+    printf '%s\n.' "$1"
+    return 0
+  fi
+  set -- "$1" .
+  while [[ "$1" == ./* || "$1" == ../* ]]; do
+    if [[ "$1" == ../* ]]; then set -- "${1#../}" "$2/.."; else set -- "${1#./}" "$2"; fi
+    while [[ "$1" == /* ]]; do set -- "${1#/}" "$2"; done
+  done
+  set -- "$1" "$(CDPATH='' cd -P -- "$2" >/dev/null 2>&1 && pwd -P 2>/dev/null && printf .)"
+  [[ "$2" == /*$'\n.' ]] || return 1
+  set -- "$1" "${2%$'\n.'}"
+  printf '%s/%s\n.' "${2%/}" "$1"
+}
 if ! launcher_path=$(resolve_launcher_path "$0") \
     || ! launcher_dir=$(dirname -- "$launcher_path" && printf .) || [[ "$launcher_dir" != ?*$'\n.' ]] \
     || ! RUN_DIR=$(CDPATH='' cd -P -- "${launcher_dir%$'\n.'}/." >/dev/null 2>&1 && pwd -P && printf .); then
@@ -462,6 +482,11 @@ if [[ "$RUN_DIR" =~ [[:cntrl:]] ]]; then
   printf 'ERROR: c3c の置き場 %q の実体の名前に制御文字が含まれます。c3c の checkout を制御文字の無い名前のディレクトリに置いてください。\n' "$RUN_DIR" >&2
   exit 1
 fi
+# 後で cd するので、c3c を呼んだパスをここで残す（guard_host_read_mids() が、そこへ向かう途中の段を見る）。決められなければ
+# 空にする（起動は止めず、調べられないことを知らせる）。
+LAUNCHER_ROUTE=$(launcher_route "$0") || LAUNCHER_ROUTE=""
+LAUNCHER_ROUTE=${LAUNCHER_ROUTE%$'\n.'}
+readonly LAUNCHER_ROUTE
 unset launcher_path launcher_dir
 # readonly は代入と別文にする（readonly VAR="$( ... )" はコマンド置換の失敗を握り潰し、
 # set -e にも if ! にも伝わらないため fail-closed が無言で壊れる。#39）
@@ -2953,14 +2978,14 @@ guard_mount_source_mids() {
 }
 
 # コンテナにはつながないが、ホストだけが読む場所へ向かう途中の段を見る（#369）。コンテナが段を差し替えると、ホストの
-# Claude Code や Codex が別の設定を読むため。ホストだけが読む場所を足したら、ここと docs/development-invariants.md の
-# 途中の段の表に足す。guard_mount_source_mids() の終わりで呼び、その rw_areas・rw_warn_areas を使う。止まる場所が
+# Claude Code や Codex が別の設定を読み、次に c3c として走るファイルも変わるため。ホストだけが読む場所を足したら、
+# ここと docs/development-invariants.md の途中の段の表に足す。guard_mount_source_mids() の終わりで呼び、その rw_areas・rw_warn_areas を使う。止まる場所が
 # あっても（--check）、残りの場所を続けて見る。
 guard_host_read_mids() {
   local base="$CLAUDE_CONFIG_BASE_HOST" home="$HOME" rc=0 ||
-    guard_fail "ERROR: ホストだけが読む設定へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
+    guard_fail "ERROR: ホストだけが読む場所へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
   local -a check_paths=() ||
-    guard_fail "ERROR: ホストだけが読む設定へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
+    guard_fail "ERROR: ホストだけが読む場所へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
   # 元の ~/.claude は、基点の綴りが HOME と同じなら、基点の行と同じ道なので見ない。実体だけが同じなら、道が違うので見る。
   while [[ "$base" == */ ]]; do base="${base%/}"; done
   while [[ "$home" == */ ]]; do home="${home%/}"; done
@@ -2982,6 +3007,15 @@ guard_host_read_mids() {
   fi
   if [[ ${#check_paths[@]} -gt 0 ]]; then
     guard_path_mids "ホストの Codex の設定" "" "" "ホストの Codex が読む設定を変えられます" "${check_paths[@]}" || rc=1
+  fi
+  check_paths=()
+  if [[ -n "$LAUNCHER_ROUTE" ]]; then
+    add_resolvable_paths "c3c の起動用の symlink" "$LAUNCHER_ROUTE" || return 1
+  else
+    guard_warn "WARNING: c3c の起動用の symlink（$0）を解決できず（symlink のループなど）、そこへ向かう途中の段が書ける場所の中にあるかを調べられません。"
+  fi
+  if [[ ${#check_paths[@]} -gt 0 ]]; then
+    guard_path_mids "c3c の起動用の symlink" "" "" "次に c3c として走るファイルを変えられます" "${check_paths[@]}" || rc=1
   fi
   return "$rc"
 }

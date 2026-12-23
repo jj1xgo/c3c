@@ -114,6 +114,7 @@ STEP_LABELS = {
     'secrets-dir': (['SECRETS_DIR'], 'SECRETS_DIR', SECRET), 'agents-dir': (['AGENTS_DIR'], 'AGENTS_DIR', GUARDED),
     'gitconfig-file': (['GITCONFIG_FILE'], 'GITCONFIG_FILE', GUARDED),
     'state-dir': (['c3c の state directory', '承認の記録'], 'c3c の state directory', GUARDED),
+    'checkout': (['c3c の起動用の symlink'], None, None),
     'original-claude': (['元の ~/.claude'], '元の ~/.claude', SECRET),
     'original-items': (['元の ~/.claude'], '元の ~/.claude の 13 項目', GUARDED),
     'original-claude-json': (['元の ~/.claude.json'], '元の ~/.claude.json', SECRET),
@@ -132,8 +133,6 @@ STEP_VERDICTS = ('止める', '警告', '-（b）', '-（e）', '-（h）')
 # 重なりの表に無く、途中の段の表にだけある行。
 STEP_ONLY_ROWS = {'work', 'extra-mount', 'shared-mount', 'codex-dir', 'approval-records'}
 STEP_ONLY_ITEMS = {'approval-records': ['mcp-approvals', 'claude-project']}
-# 途中の段の表にまだ無い行。
-NOT_YET = {'checkout'}
 
 
 def read_texts():
@@ -303,6 +302,10 @@ class Layout:
         if full:
             self.routes.update({key: [real] for key, (_, real) in self.paths.items() if key.startswith('base-')})
             self.routes['base-claude'].insert(0, spelled)
+        # c3c の checkout へ向かう道は、c3c を呼んだパス（起動用の symlink）。
+        launcher = self.link(root / 'links' / 'c3c', self.file(self.paths['checkout'][1] / 'c3c'))
+        self.settings['LAUNCHER_ROUTE'] = launcher
+        self.routes['checkout'] = [launcher]
         store = self.paths['state-dir'][0] / 'mcp-approvals'
         self.routes['approval-records/mcp-approvals'] = [self.file(store / 'project')]
         self.routes['approval-records/claude-project'] = [self.file(store / 'claude-project' / 'project.json')]
@@ -605,7 +608,7 @@ realpath() {
         # 基点と元の場所が同じなら、同じパスを 2 つの表示名で扱う。知らせるのは、先に比べた名前の 1 行だけ。
         layout = copy.copy(self.layouts['plain'])
         layout.settings = {'HOME': layout.home, 'CLAUDE_CONFIG_DIR': layout.home,
-                           **{key: layout.settings[key] for key in ('WORKING_DIR', 'RUN_DIR', 'CC_STATE_DIR', 'GITCONFIG_FILE')}}
+                           **{key: layout.settings[key] for key in ('WORKING_DIR', 'RUN_DIR', 'LAUNCHER_ROUTE', 'CC_STATE_DIR', 'GITCONFIG_FILE')}}
         for name, slashes in (('.claude.json', '/'), ('.claude/hooks', '/'), ('.claude.json', '//'), ('.claude/hooks', '//')):
             with self.subTest(name=name, slashes=slashes):
                 path = layout.home / name
@@ -796,12 +799,12 @@ class StepTableTests(TableCase):
     def check_rows(self, steps, table):
         """途中の段の表の行・項目・列は、重なりの表のものと同じ（STEP_ONLY_ROWS を足し、書けるファイルの列を除く）。"""
         rows = {row for row, _ in steps.cells}
-        self.assertEqual(rows, {row for row, _ in table.cells} - NOT_YET | STEP_ONLY_ROWS, '2 つの表の行が違います')
+        self.assertEqual(rows, {row for row, _ in table.cells} | STEP_ONLY_ROWS, '2 つの表の行が違います')
         self.assertEqual(sorted(steps.cols), sorted(set(table.cols) - {'base-claude-json'}), '2 つの表の列が違います')
-        self.assertEqual(steps.items, {**{row: names for row, names in table.items.items() if row not in NOT_YET}, **STEP_ONLY_ITEMS},
+        self.assertEqual(steps.items, {**table.items, **STEP_ONLY_ITEMS},
                          '2 つの表の項目が違います')
         for name, source, target, _, identity, _ in BINDS:
-            if identity and identity not in NOT_YET:
+            if identity:
                 with self.subTest(file=name, source=source, target=target):
                     # 承認の記録の 2 つは、重なりの表では置き場の行に、途中の段の表では自分の行に当たる。
                     record = re.match(r'\$\{(MCP_APPROVAL_FILE|CLAUDE_PROJECT_APPROVAL_FILE):', source)

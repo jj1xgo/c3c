@@ -2091,16 +2091,16 @@ class RwLaunchCase(LaunchCase):
         settings = {'CODEX_DIR': self.codex_dir, **settings}
         (self.conf / 'env').write_text(''.join(f'{key}={value}\n' for key, value in settings.items() if value is not None))
 
-    def each_mode(self, settings, judge, env_extra=None, args=(), prefix=('bash',), target=None, cwd=None):
+    def each_mode(self, settings, judge, env_extra=None, args=(), prefix=('bash',), target=None, cwd=None, entry=None):
         """--check、起動の順に走らせ、モードごとの subTest の中で judge(モード, 結果, 出力) を呼ぶ。CODEX_DIR=None は書かない。
 
-        target は c3c に渡すディレクトリ（既定は self.proj）、cwd は c3c を呼ぶ場所。
+        target は c3c に渡すディレクトリ（既定は self.proj）、cwd は c3c を呼ぶ場所、entry は c3c を呼ぶパス（既定は self.c3c）。
         """
         self.write_env(**settings)
         target = str(target or self.proj)
         for mode, argv in (('check', ('--check', *(['--'] if '--' in args else []), target)), ('launch', (*args, target))):
             with self.subTest(mode=mode):
-                result = self.run_entry(self.c3c, *argv, env_extra=env_extra, command_prefix=prefix, cwd=cwd)
+                result = self.run_entry(entry or self.c3c, *argv, env_extra=env_extra, command_prefix=prefix, cwd=cwd)
                 judge(mode, result, result.stdout + result.stderr)
 
     def error_lines(self, out):
@@ -2937,7 +2937,7 @@ class MountSourceStepTests(RwLaunchCase):
         return (f'WARNING: {label}（{path}）を解決できず（symlink のループなど）、そこへ向かう途中の段が書ける場所の中にあるかを'
                 '調べられません。')
 
-    def assert_host_lines(self, expected, env_extra=None, **settings):
+    def assert_host_lines(self, expected, env_extra=None, entry=None, prefix=('bash',), cwd=None, target=None, **settings):
         """ERROR の行の全部と、途中の段・比べられない場所の WARNING の行の全部が、expected とこの順でちょうど同じ。
 
         expected は行の並びか、モードごとに違えば {モード: 行の並び}。ERROR があれば rc 1 でコンテナ 0、なければ rc 0。
@@ -2955,7 +2955,7 @@ class MountSourceStepTests(RwLaunchCase):
             elif mode == 'launch':
                 self.assertEqual(len(self.main_runs()), 1, out)
 
-        self.each_mode({'CODEX_DIR': None, **settings}, judge, env_extra)
+        self.each_mode({'CODEX_DIR': None, **settings}, judge, env_extra, prefix=prefix, target=target, cwd=cwd, entry=entry)
 
     def assert_silent(self, env_extra=None, target=None, cwd=None, args=(), **settings):
         def judge(mode, result, out):
@@ -3546,6 +3546,72 @@ class MountSourceStepTests(RwLaunchCase):
             with self.subTest(value=value):
                 self.assert_stops('ERROR: CODEX_DIR', env_extra={'CODEX_HOME': value})
 
+    # --- c3c の起動用の symlink ----------------------------------------------
+
+    def test_launcher_step_stops(self):
+        for where in ('.claude', 'CODEX_DIR', 'HOME_MOUNT'):
+            with self.subTest(where=where):
+                self.reset()
+                area, area_real, extra = self.place(where)
+                entry = self.home / 'bin' / 'c3c'
+                step = self.through(entry, area_real / 'step', self.c3c)
+                self.assert_host_lines([self.host_line('ERROR', 'c3c の起動用の symlink', step, area, area_real)], entry=entry, **extra)
+
+    def test_launcher_step_warns(self):
+        folder = self.home / 'bin'
+        path = {'PATH': f'{folder}:{self.env["PATH"]}'}
+        for case, options in (('absolute path', {'entry': folder / 'c3c'}), ('./c3c', {'entry': './c3c', 'cwd': folder}),
+                              ('PATH', {'entry': 'c3c', 'prefix': (), 'env_extra': path}),
+                              ('the directory is a symlink', {'entry': folder / 'c3c'})):
+            with self.subTest(case=case):
+                self.reset()
+                area, area_real, extra = self.place('EXTRA_MOUNT')
+                if case == 'the directory is a symlink':
+                    self.link(self.outside / 'dir' / 'c3c', self.c3c)
+                    step = self.through(folder, area_real / 'step', self.outside / 'dir')
+                else:
+                    step = self.through(folder / 'c3c', area_real / 'step', self.c3c)
+                self.assert_host_lines([self.host_line('WARNING', 'c3c の起動用の symlink', step, area, area_real)], **options, **extra)
+
+    def test_launcher_forms_without_steps_are_silent(self):
+        # c3c の checkout を作業ディレクトリにして、その中から呼ぶ。
+        shutil.copytree(self.conf, self.runner / '.c3c', dirs_exist_ok=True)
+        (self.runner / '.c3c' / 'env').write_text('')
+        self.directory(self.runner / 'sub')
+        for options in ({'entry': './c3c', 'cwd': self.runner}, {'entry': '../c3c', 'cwd': self.runner / 'sub'},
+                        {'entry': 'c3c', 'prefix': (), 'env_extra': {'PATH': f'{self.runner}:{self.env["PATH"]}'}}):
+            with self.subTest(entry=options['entry']):
+                self.assert_host_lines([], target=self.runner, **options)
+
+    def launcher_route(self, entry, cwd, before=''):
+        source = re.search(r'^launcher_route\(\) \{\n.*?^\}\n', self.c3c.read_text(), re.M | re.S)
+        self.assertTrue(source, 'c3c に launcher_route() がありません')
+        return subprocess.run(['bash', '-c', f'set -euo pipefail\n{source[0]}{before}\nlauncher_route "$1"', 'c3c', entry], cwd=cwd,
+                              env={**self.env, 'CDPATH': str(self.root)}, capture_output=True, text=True, timeout=60)
+
+    def test_launcher_route(self):
+        cwd = self.directory(self.outside / 't' / 'x')
+        newline = self.directory(self.outside / 'name\n')
+        link = self.link(self.home / 'cwd', cwd)
+        for entry, where, want in (
+                ('/a/c3c', cwd, '/a/c3c'), ('c3c', cwd, f'{cwd}/c3c'), ('./c3c', cwd, f'{cwd}/c3c'), ('.//./c3c', cwd, f'{cwd}/c3c'),
+                ('../c3c', cwd, f'{cwd.parent}/c3c'), ('..//../c3c', cwd, f'{self.outside}/c3c'),
+                ('sub/../c3c', cwd, f'{cwd}/sub/../c3c'), ('../c3c', link, f'{cwd.parent}/c3c'), ('./c3c', newline, f'{newline}/c3c'),
+                ('./c3c\n', cwd, f'{cwd}/c3c\n'), ('./c3c', '/', '/c3c')):
+            with self.subTest(entry=entry, cwd=where):
+                result = self.launcher_route(entry, where)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, f'{want}\n.', ''))
+        gone = self.directory(self.outside / 'gone')
+        result = self.launcher_route('./c3c', gone, before='rmdir "$PWD"')
+        self.assertEqual((result.returncode, result.stdout), (1, ''), result.stderr)
+
+    def test_unknown_launcher_route_warns(self):
+        text = self.c3c.read_text()
+        head = 'launcher_route() {\n'
+        self.assertEqual(text.count(head), 1, 'c3c に launcher_route() がありません')
+        self.c3c.write_text(text.replace(head, head + '  return 1\n'))
+        self.assert_host_lines([self.unknown_line('c3c の起動用の symlink', self.c3c)])
+
     # --- 起動の前から在る同じ名前の変数 ------------------------------------------
 
     def test_unusable_internal_name_does_not_pass(self):
@@ -3595,7 +3661,7 @@ class MountSourceStepTests(RwLaunchCase):
                 (run,) = self.main_runs()
                 self.assertEqual(run['env']['C3C_TEST_PARENT_EXPORT'], 'kept')
 
-        for name in ('EXTRA_MOUNT_SPELLED', 'WORKING_DIR_ROUTE', 'given_paths', 'rw_areas', 'rw_warn_areas'):
+        for name in ('EXTRA_MOUNT_SPELLED', 'WORKING_DIR_ROUTE', 'LAUNCHER_ROUTE', 'given_paths', 'rw_areas', 'rw_warn_areas'):
             startup.write_text(f'export C3C_TEST_PARENT_EXPORT=kept\ndeclare -n {name}=C3C_TEST_PARENT_EXPORT\n')
             with self.subTest(name=name):
                 self.each_mode({}, judge, env_extra={'BASH_ENV': str(startup)})

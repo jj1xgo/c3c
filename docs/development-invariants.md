@@ -230,4 +230,40 @@ c3c 本体を変更する開発者（AI エージェントを含む）向けに�
 - 比べる場所を解決できない（symlink のループなど）ときは、黙って飛ばさず、比べられないことを `WARNING:` で知らせて進む。元の `~/.claude` とその 13 項目は、まとめて 1 行にする。同じパスは、いくつもの比較で使っても、表示名が違っても、知らせるのは 1 回だけ。
 - 表の組は `home_mount_overlap()` で比べる。比べない判定（※ と、`original-items` で省く項目）には使わない（試験が、この関数の呼び出しを「比べた組」として記録するため）。
 
-この表と試験が確かめないもの: 場所へ向かう途中の段（README の「つなぐ場所へ向かう途中の段」）、別の起動が使う値との重なり、ハードリンクと bind mount の別名、検査の後につなぐまでの間の差し替え。
+この表と試験が確かめないもの: 別の起動が使う値との重なり、ハードリンクと bind mount の別名、検査の後につなぐまでの間の差し替え。
+
+## 途中の段の表（#369）
+
+場所へ向かう途中の段（解決の途中で通る symlink の位置と、`..` で出るディレクトリ）が、コンテナの書ける場所（と `HOME_MOUNT_RO`）の中にある（一致を含む）ときに、c3c が `ERROR:` で止まるか、`WARNING:` を出して進むかの正本。つなぐ場所か書ける場所を足したら、この表に足す。`tests/test_overlap_table.py` が、表を、c3c が実際に調べる場所・書ける場所の一覧と、段を実際に置いた配置での結果に照らす。行と列の名前は、重なりの表と同じ。
+
+- 自分の列（`work` の行の `work` の列など）は、つなぐ先そのものの中の段。
+- 基点の `.claude` は、`CLAUDE_CONFIG_DIR` を設定した起動では、基点までの道（その綴り）と、基点の実体からの `.claude` の 2 つの道を見る。設定しない起動では、`HOME` の綴りからの `.claude` を見る。
+- 基点の `.claude.json` は、書けるがファイルなので、中に段は無い（列に置かない）。
+
+<!-- step-table -->
+| 向かう場所 \ 段のある場所 | `work` 作業ディレクトリ | `extra-mount` `EXTRA_MOUNT` | `shared-mount` `SHARED_MOUNT` | `base-claude` 基点の `.claude` | `codex-dir` `CODEX_DIR` | `home-mount` `HOME_MOUNT` | `home-mount-ro` `HOME_MOUNT_RO` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `work` 作業ディレクトリ | 止める | 警告 | 警告 | 止める | 止める | 止める | -（e） |
+| `extra-mount` `EXTRA_MOUNT` | 警告 | 止める | 警告 | 止める | 止める | 止める | -（e） |
+| `shared-mount` `SHARED_MOUNT` | 警告 | 警告 | 止める | 止める | 止める | 止める | -（e） |
+| `codex-dir` `CODEX_DIR` | 警告 | 警告 | 警告 | 止める | 止める | 止める | 止める |
+| `home-mount` `HOME_MOUNT` | 警告 | 警告 | 警告 | 止める | 止める | 止める | -（e） |
+| `home-mount-ro` `HOME_MOUNT_RO` | 警告 | 警告 | 警告 | 止める | 止める | 止める | -（h） |
+| `base-claude` 基点の `.claude` | 警告 | 警告 | 警告 | 止める | 止める | 止める | 止める |
+| `base-items` 基点の `.claude` の `:ro` 13 項目。項目: `hooks`・`skills`・`plugins`・`commands`・`agents`・`workflows`・`rules`・`output-styles`・`dev-mods`・`.git`・`settings.json`・`CLAUDE.md`・`statusline.sh` | -（b） | -（b） | -（b） | -（b） | -（b） | -（b） | -（b） |
+| `base-claude-json` 基点の `.claude.json` | 警告 | 警告 | 警告 | 警告 | 止める | 止める | 止める |
+| `secrets-dir` `SECRETS_DIR` | 警告 | 警告 | 警告 | 止める | 止める | 止める | 止める |
+| `agents-dir` `AGENTS_DIR` | 警告 | 警告 | 警告 | 止める | 止める | 止める | -（e） |
+| `gitconfig-file` `GITCONFIG_FILE` | 警告 | 警告 | 警告 | 止める | 止める | 止める | -（e） |
+| `state-dir` `~/.local/state/c3c` | 警告 | 警告 | 警告 | 止める | 止める | 止める | -（e） |
+| `approval-records` 承認の記録（在るときだけ）。項目: `mcp-approvals`・`claude-project` | 警告 | 警告 | 警告 | 止める | 止める | 止める | -（e） |
+
+`-` は、段があっても、段としては知らせない。理由:
+
+- b: 基点の 13 項目が symlink なら、段がどこにあっても型の検査が `ERROR:` で止める。
+- e: 読むだけのマウントなので、コンテナから段を差し替えられない。秘密と認証の置き場（と基点の Claude の設定）へ向かう段だけは、置き場への道筋を見せないために止める。
+- h: 自分自身。
+
+`home-mount-ro` の列は、書ける場所の一覧（`collect_rw_areas()`）に入らず、`guard_home_mounts()` が見る。`HOME_MOUNT` と `CODEX_DIR` の列では、`guard_home_mounts()`・`guard_codex_dir_overlaps()` の重なりの検査が先に同じ段で止めることがある（`--check` は次の検査へ進むので、`CODEX_DIR` では `ERROR:` が 2 行出る）。
+
+この表と試験が確かめないもの: 場所の中の項目へ向かう段（この表に行のあるものを除く）、別の起動が書ける場所、検査の後につなぐまでの間の差し替え。

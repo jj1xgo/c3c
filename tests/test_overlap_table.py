@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""docs/development-invariants.md の重なりの表と、c3c・compose を照らす（#369）。
+"""docs/development-invariants.md の重なりの表・途中の段の表と、c3c・compose を照らす（#369）。
 
 c3c から関数を取り出し、2 つのパスを比べる home_mount_overlap() だけを「比べた組を記録し、指定した組のときだけ重なると答える」
 形に差し替えて、--check と同じ順に検査を呼ぶ。どの場所も重ならない配置なので、記録がそのまま「比べている組」になる。
+途中の段の表は、guard_path_mids() が受け取った場所と、そのときの書ける場所の一覧を記録して照らし、マスごとの結果は、段を実際に
+置いた配置で、比べ方を差し替えずに走らせて見る。
 """
 
 from collections import Counter, namedtuple
@@ -28,6 +30,8 @@ VERDICTS = {'止める': {'ERROR'}, '警告': {'WARNING'}, '警告と止める':
 # CLAUDE_CONFIG_DIR を設定した起動だけにある行と、CODEX_HOME を設定した起動だけにある行。
 CONFIG_DIR_ROWS = {'original-claude', 'original-items', 'original-claude-json'}
 CODEX_HOME_ROWS = {'codex-home', 'codex-home-items', 'codex-home-plugins'}
+# 値を指定できる設定の場所。bare の配置では、どれも設定しない。
+OPTIONAL_PLACES = {'extra-mount', 'shared-mount', 'codex-dir', 'agents-dir', 'secrets-dir', 'gitconfig-file', 'home-mount', 'home-mount-ro'}
 # HOME の 2 キーのマウント先（コンテナの中のパス）どうしの比較。ホストの場所の組ではないので、表でなくこの一覧と照らす。
 TARGET_PAIRS = {frozenset(pair) for pair in (
     ('home-mount-target', 'home-mount-ro-target'),
@@ -87,11 +91,43 @@ def source_id(source, table):
 
 GUARDS = ('guard_gitconfig_file', 'guard_secrets_dir', 'guard_codex_dir', 'guard_extra_mount', 'guard_shared_mount',
           'guard_shared_home_alias', 'guard_agents_dir', 'guard_home_mounts', 'guard_claude_json',
-          'guard_codex_dir_overlaps', 'prepare_claude_config_ro')
+          'guard_codex_dir_overlaps', 'guard_mount_source_mids', 'prepare_claude_config_ro')
+# check_one_project() が呼ぶ、場所どうしを比べない検査。検査を足したら、上か、理由を付けてここに足す。
+OTHER_GUARDS = {
+    'guard_env_gh_token': '.c3c/env のトークンの検査', 'guard_legacy_vars': '旧名の変数の検査', 'guard_legacy_env_keys': '旧名のキーの検査',
+    'guard_removed_codex_host_plugins': '廃止した設定の検査', 'guard_build_input_defaults': 'ビルドの入力の検査',
+    'guard_env_boundary_keys': '.c3c/env のキーの検査', 'guard_base_image': 'ベースイメージの名前の検査', 'guard_ipv6': 'C3C_IPV6 の値の検査',
+    'prepare_claude_json_mountpoint': '基点の .claude の中の .claude.json の型の検査',
+    'guard_plugins_alias': '読むだけの別名のマウント先を決めるだけ', 'guard_asset_drift': 'イメージの中身の古さの検査',
+    'guard_claude_project_image_support': 'イメージの対応の検査'}
+
+# 途中の段を見つけた行の、文に出る名前。行の ID → (途中の段の検査の名前の並び, CODEX_DIR と HOME の 2 キーの重なりの検査の名前,
+# その検査での扱い)。中にある別の行も段を通る state-dir は、名前が 2 つ。重なりの検査が見ない行は None。
+SECRET, GUARDED = '秘密か認証の置き場', 'c3c の守っている領域'
+STEP_LABELS = {
+    'work': (['作業ディレクトリ'], None, None), 'extra-mount': (['EXTRA_MOUNT'], None, None),
+    'shared-mount': (['SHARED_MOUNT'], None, None), 'approval-records': (['承認の記録'], None, None),
+    'codex-dir': (['CODEX_DIR'], 'CODEX_DIR', SECRET), 'home-mount': (['HOME_MOUNT'], None, None),
+    'home-mount-ro': (['HOME_MOUNT_RO'], 'HOME_MOUNT_RO', GUARDED),
+    'base-claude': (['基点の .claude'], 'CLAUDE_CONFIG_DIR', SECRET),
+    'base-claude-json': (['基点の .claude.json'], 'CLAUDE_CONFIG_DIR', SECRET),
+    'secrets-dir': (['SECRETS_DIR'], 'SECRETS_DIR', SECRET), 'agents-dir': (['AGENTS_DIR'], 'AGENTS_DIR', GUARDED),
+    'gitconfig-file': (['GITCONFIG_FILE'], 'GITCONFIG_FILE', GUARDED),
+    'state-dir': (['c3c の state directory', '承認の記録'], 'c3c の state directory', GUARDED)}
+AREA_NAMES = {'work': '作業ディレクトリ', 'extra-mount': 'EXTRA_MOUNT', 'shared-mount': 'SHARED_MOUNT', 'base-claude': '基点の .claude',
+              'codex-dir': 'CODEX_DIR', 'home-mount': 'HOME_MOUNT', 'home-mount-ro': 'HOME_MOUNT_RO'}
 
 Table = namedtuple('Table', 'cells items cols')          # {(行, 列): 判定}, {行: 項目の名前}, 列の並び
 Compared = namedtuple('Compared', 'function first second')  # 比べた関数と、直す前の 2 つのパス
-Result = namedtuple('Result', 'pairs targets kinds compared sources lines')
+Result = namedtuple('Result', 'pairs targets kinds compared sources lines steps areas')
+
+# 途中の段の表の判定。- は理由ごとに結果が違うので、分けて読む。
+STEP_VERDICTS = ('止める', '警告', '-（b）', '-（e）', '-（h）')
+# 重なりの表に無く、途中の段の表にだけある行。
+STEP_ONLY_ROWS = {'work', 'extra-mount', 'shared-mount', 'codex-dir', 'approval-records'}
+STEP_ONLY_ITEMS = {'approval-records': ['mcp-approvals', 'claude-project']}
+# 途中の段の表にまだ無い行。
+NOT_YET = CONFIG_DIR_ROWS | CODEX_HOME_ROWS | {'dot-codex', 'dot-codex-items', 'dot-codex-plugins', 'checkout'}
 
 
 def read_texts():
@@ -101,10 +137,10 @@ def read_texts():
 
 # --- 表 -------------------------------------------------------------------
 
-def parse_table(document):
-    """<!-- overlap-table --> の直後の表を読む。読めない所は AssertionError。"""
-    parts = document.split('<!-- overlap-table -->\n')
-    assert len(parts) == 2, '重なりの表の印（<!-- overlap-table -->）が、ちょうど 1 つではありません'
+def parse_table(document, mark='overlap-table'):
+    """<!-- mark --> の直後の表を読む。読めない所は AssertionError。step-table（途中の段の表）では、- の理由も判定に残す。"""
+    parts = document.split(f'<!-- {mark} -->\n')
+    assert len(parts) == 2, f'表の印（<!-- {mark} -->）が、ちょうど 1 つではありません'
     rows = []
     for line in parts[1].splitlines():
         if not line.strip().startswith('|'):
@@ -127,8 +163,8 @@ def parse_table(document):
         if '項目: ' in row[0]:
             items[name] = re.findall(r'`([^`]+)`', row[0].split('項目: ', 1)[1])
         for col, cell in zip(cols, row[1:]):
-            verdict = re.sub(r'^-（[a-z]）$', '-', cell)
-            assert verdict in VERDICTS, f'{name} と {col} のマスを読めません: {cell}'
+            verdict = cell if mark == 'step-table' else re.sub(r'^-（[a-z]）$', '-', cell)
+            assert verdict in (STEP_VERDICTS if mark == 'step-table' else VERDICTS), f'{name} と {col} のマスを読めません: {cell}'
             assert verdict != '-' or cell != '-', f'{name} と {col} のマスに理由がありません'
             cells[name, col] = verdict
     return Table(cells, items, cols)
@@ -136,16 +172,47 @@ def parse_table(document):
 
 def expected_pairs(table, layout):
     """表から、配置で比べるはずの {組: 判定}。同じ 2 つの場所の組が 2 回出て、判定が違えば AssertionError。"""
-    skipped = set() if layout.full else CONFIG_DIR_ROWS | CODEX_HOME_ROWS
     seen, expected = {}, {}
     for (row, col), verdict in table.cells.items():
         pair = frozenset((row, col))
         assert seen.setdefault(pair, verdict) == verdict, f'{row} と {col} の組の 2 つのマスの判定が違います'
-        if verdict == '-' or row in skipped:
+        if verdict == '-' or layout.unset & {row, col}:
             continue
         for item in table.items.get(row, [None]):
             expected[frozenset((f'{row}/{item}' if item else row, col))] = verdict
     return expected
+
+
+def expected_steps(table, layout):
+    """途中の段の表から、配置で調べるはずの {場所の ID（項目は 行/項目。道が 2 つある場所は番号付き）: パス}。型の検査が止める行（b）は除く。"""
+    expected = {}
+    for row in dict.fromkeys(row for row, _ in table.cells):
+        if row in layout.unset or all(table.cells[row, col] == '-（b）' for col in table.cols):
+            continue
+        for item in table.items.get(row, [None]):
+            name = f'{row}/{item}' if item else row
+            for number, path in enumerate(layout.routes.get(name, ['配置に無い場所'])):
+                expected[f'{name} の道 {number + 1}'] = str(path)
+    return expected
+
+
+def expected_lines(row, col, verdict, path, step, area):
+    """段 step を書ける場所 col（実体 area）の中に置いたときに出る行の、始まりの並び。path は、段を通る道のパス。"""
+    if verdict == '-（b）':
+        return [f'ERROR: {path} が symlink です']
+    if verdict.startswith('-'):
+        return []
+    labels, other, treated = STEP_LABELS[row]
+    # 先に走る guard_home_mounts() が止めた HOME の 2 キーは、書ける場所の一覧に入らない。
+    if col in ('home-mount', 'home-mount-ro') and other:
+        return [f'ERROR: {AREA_NAMES[col]}={area} の中に、{treated}（{other}）へ向かう解決の途中の段（{step}。']
+    place = 'つなぐ先そのもの' if row == col != 'base-claude' else AREA_NAMES[col]
+    kind = {'止める': 'ERROR', '警告': 'WARNING'}[verdict]
+    lines = [f'{kind}: {label} へ向かう解決の途中の段（{step}）が {place}（{area}）の中にあります' for label in labels]
+    # --check と同じく次の検査へ進むので、CODEX_DIR の重なりの検査と、途中の段の検査の両方が知らせる。
+    if col == 'codex-dir' and other and row not in ('codex-dir', 'home-mount-ro'):
+        lines.insert(0, f'ERROR: CODEX_DIR={area} が {other} へ向かう解決の途中の段（{step}）を含みます')
+    return lines
 
 
 # --- 配置 -----------------------------------------------------------------
@@ -153,11 +220,16 @@ def expected_pairs(table, layout):
 class Layout:
     """どの場所も重ならない配置。利用者が値を指定する場所は、どれも symlink の綴りで渡す（綴りと実体が違う）。
 
-    full なら全部の設定（元の 13 項目は ~/.claude の外への symlink）、そうでなければ CLAUDE_CONFIG_DIR と CODEX_HOME を使わない。
+    kind が full なら全部の設定（元の 13 項目は ~/.claude の外への symlink）、plain なら CLAUDE_CONFIG_DIR と CODEX_HOME を
+    使わない。bare は、値を指定できる設定を 1 つも使わない。
     """
 
-    def __init__(self, root, full):
-        self.full = full
+    def __init__(self, root, kind):
+        self.root, self.full = root, kind == 'full'
+        # この配置で設定していない場所の ID。
+        self.unset = {'full': set(), 'plain': CONFIG_DIR_ROWS | CODEX_HOME_ROWS,
+                      'bare': CONFIG_DIR_ROWS | CODEX_HOME_ROWS | OPTIONAL_PLACES}[kind]
+        full = self.full
         self.home = self.directory(root / 'home')
         self.home_link = self.link(root / 'home-link', self.home)
         self.paths = {}   # ID → (綴り, 実体)
@@ -167,10 +239,13 @@ class Layout:
                 'work': outer('work'), 'extra-mount': outer('extra'), 'codex-dir': outer('codex-dir'),
                 'agents-dir': outer('agents'), 'secrets-dir': outer('secrets'), 'checkout': outer('checkout'),
                 'shared-mount': inner('shared'), 'home-mount': inner('hm'), 'home-mount-ro': inner('hmro')}.items():
-            self.link(spelled, real)
-            self.paths[key] = (spelled, real)
-        gitconfig = self.file(root / 'real' / 'gitconfig')
-        self.paths['gitconfig-file'] = (self.link(root / 'links' / 'gitconfig', gitconfig), gitconfig)
+            if key not in self.unset:
+                self.link(spelled, real)
+                self.paths[key] = (spelled, real)
+        if 'gitconfig-file' not in self.unset:
+            gitconfig = self.file(root / 'real' / 'gitconfig')
+            self.paths['gitconfig-file'] = (self.link(root / 'links' / 'gitconfig', gitconfig), gitconfig)
+        self.file(self.paths['checkout'][1] / 'empty.gitconfig')
         self.in_home('state-dir', '.local/state/c3c')
         self.codex('dot-codex', self.home_link / '.codex', self.home / '.codex')
         if full:
@@ -194,20 +269,32 @@ class Layout:
             target = real / '.claude' / name
             (self.file if name in RO_FILES else self.directory)(target)
             self.paths[f'base-items/{name}'] = (spelled / '.claude' / name, target)
-        self.settings = {'HOME': self.home_link, 'SHARED_MOUNT_HOME_ALIAS': '1', **{
+        self.settings = {'HOME': self.home_link, **{
             key: self.paths[name][0] for key, name in {
                 'GITCONFIG_FILE': 'gitconfig-file', 'SECRETS_DIR': 'secrets-dir', 'CODEX_DIR': 'codex-dir',
                 'EXTRA_MOUNT': 'extra-mount', 'SHARED_MOUNT': 'shared-mount', 'AGENTS_DIR': 'agents-dir',
                 'HOME_MOUNT': 'home-mount', 'HOME_MOUNT_RO': 'home-mount-ro', 'WORKING_DIR': 'work', 'RUN_DIR': 'checkout',
-                'CC_STATE_DIR': 'state-dir'}.items()}}
+                'CC_STATE_DIR': 'state-dir'}.items() if name not in self.unset}}
         if full:
             self.settings.update(CLAUDE_CONFIG_DIR=spelled, CODEX_HOME=codex_link)
-        self.targets = {'/home/node/links/hm': 'home-mount-target', '/home/node/links/hmro': 'home-mount-ro-target',
-                        '/home/node/links/shared': 'shared-alias-home', str(self.paths['shared-mount'][0]): 'shared-alias-host'}
+        self.targets = {}
+        if kind != 'bare':
+            self.settings['SHARED_MOUNT_HOME_ALIAS'] = '1'
+            self.targets = {'/home/node/links/hm': 'home-mount-target', '/home/node/links/hmro': 'home-mount-ro-target',
+                            '/home/node/links/shared': 'shared-alias-home', str(self.paths['shared-mount'][0]): 'shared-alias-host'}
         self.ids = {}
         for key, both in self.paths.items():
             for path in map(str, both):
                 assert self.ids.setdefault(path, key) == key, f'{path} が 2 つの場所を指しています'
+        # 途中の段を調べる道: 表の ID（項目は 行/項目）→ パスの並び。CLAUDE_CONFIG_DIR の基点は 2 回に分けて解決するので、
+        # 基点までの道と、基点の実体からの .claude を、別の道として数える。
+        self.routes = {key: [spelled] for key, (spelled, _) in self.paths.items()}
+        if full:
+            self.routes.update({key: [real] for key, (_, real) in self.paths.items() if key.startswith('base-')})
+            self.routes['base-claude'].insert(0, spelled)
+        store = self.paths['state-dir'][0] / 'mcp-approvals'
+        self.routes['approval-records/mcp-approvals'] = [self.file(store / 'project')]
+        self.routes['approval-records/claude-project'] = [self.file(store / 'claude-project' / 'project.json')]
 
     @staticmethod
     def directory(path):
@@ -226,6 +313,24 @@ class Layout:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.symlink_to(target)
         return path
+
+    def put_step(self, path, col):
+        """場所へ向かう道 path（routes のパス）を、書ける場所 col の中の symlink を通る形に替え、(その段, col の実体) を返す。
+
+        path に実体があれば、外へ移す（移した先が col そのものなら、段はその中に置く。どちらも循環しない）。"""
+        if path.is_symlink():
+            target = Path(os.readlink(path))
+            path.unlink()
+        else:
+            target = self.root / 'moved' / path.name
+            target.parent.mkdir()
+            path.rename(target)
+        area = self.paths[col][1]
+        if area == path:
+            area = target
+        step = self.link(area / 'step', target)
+        self.link(path, step)
+        return step, area
 
     def in_home(self, key, name, file=False):
         real = (self.file if file else self.directory)(self.home / name)
@@ -252,14 +357,28 @@ def extract(c3c_text):
 
 
 # 記録は 1 件を「種類・関数・パス・パス」の NUL 区切りで足す。マウント先の組は、hit でも重なると答えない。
-RUNNER = r'''
-CHECK_MODE=1 CHECK_HAS_ERROR=0 CHECK_HAS_WARN=0 ENV_FILE=""
-CLAUDE_CONFIG_BASE_REAL="" CLAUDE_CONFIG_BASE_HOST="" CLAUDE_CONFIG_HOST_BASE=""
-COMPOSE_OVERRIDE_ARGS=()
+FAKE_OVERLAP = r'''
 home_mount_overlap() {
   printf 'pair\0%s\0%s\0%s\0' "${FUNCNAME[1]}" "$1" "$2" >> "$TABLE_RECORD"
   [[ "$1" != /home/node/* && "$2" != /home/node/* ]] || return 1
   [[ ( "$TABLE_HIT_A" == *"|$1|"* && "$TABLE_HIT_B" == *"|$2|"* ) || ( "$TABLE_HIT_A" == *"|$2|"* && "$TABLE_HIT_B" == *"|$1|"* ) ]]
+}
+'''
+# guard_path_mids() は、受け取った値と、そのときの書ける場所の一覧を記録してから、本物を呼ぶ。
+RUNNER = r'''
+CHECK_MODE=1 CHECK_HAS_ERROR=0 CHECK_HAS_WARN=0 ENV_FILE=""
+CLAUDE_CONFIG_BASE_REAL="" CLAUDE_CONFIG_BASE_HOST="" CLAUDE_CONFIG_HOST_BASE=""
+COMPOSE_OVERRIDE_ARGS=()
+MCP_APPROVAL_RECORD="$CC_STATE_DIR/mcp-approvals/project"
+CLAUDE_PROJECT_APPROVAL_RECORD="$CC_STATE_DIR/mcp-approvals/claude-project/project.json"
+WORKING_DIR_ROUTE=$(cd_route "$WORKING_DIR")
+WORKING_DIR_ROUTE=${WORKING_DIR_ROUTE%$'\n.'}
+eval "real_$(declare -f guard_path_mids)"
+guard_path_mids() {
+  local table_path
+  for table_path in "${@:4}"; do printf 'step\0%s\0%s\0\0' "$1" "$table_path" >> "$TABLE_RECORD"; done
+  for table_path in "${rw_areas[@]}" "${rw_warn_areas[@]}"; do printf 'area\0%s\0%s\0\0' "$1" "${table_path#*|}" >> "$TABLE_RECORD"; done
+  real_guard_path_mids "$@"
 }
 for guard in $TABLE_GUARDS; do "$guard" || true; done
 for key in "${RW_MOUNT_SOURCE_KEYS[@]}"; do
@@ -270,11 +389,12 @@ done
 '''
 
 
-def run_guards(c3c_text, layout, hit=(), prelude=''):
-    """検査を --check と同じ順に走らせる。hit は、重なると答える 2 つの場所の ID。prelude は、検査の前に読ませる bash の文。"""
+def run_guards(c3c_text, layout, hit=(), prelude='', real=False):
+    """検査を --check と同じ順に走らせる。hit は、重なると答える 2 つの場所の ID。prelude は、検査の前に読ませる bash の文。
+    real なら、比べ方を差し替えない（比べた組は記録しない）。"""
     with tempfile.TemporaryDirectory(prefix='cc-overlap-') as temp:
         script, record = Path(temp) / 'run.sh', Path(temp) / 'record'
-        script.write_text('set -euo pipefail\n' + extract(c3c_text) + '\n' + prelude + RUNNER)
+        script.write_text('set -euo pipefail\n' + extract(c3c_text) + '\n' + prelude + ('' if real else FAKE_OVERLAP) + RUNNER)
         record.write_text('')
         sides = [''.join(f'|{path}' for path in layout.paths[name]) + '|' for name in hit] or ['', '']
         env = {'PATH': os.environ['PATH'], 'LC_ALL': 'C.UTF-8', 'TABLE_RECORD': str(record), 'TABLE_GUARDS': ' '.join(GUARDS),
@@ -283,10 +403,16 @@ def run_guards(c3c_text, layout, hit=(), prelude=''):
                               timeout=60)
         fields = record.read_text().split('\0')[:-1]
     assert done.returncode == 0, f'検査が rc {done.returncode} で止まりました:\n{done.stderr}'
-    pairs, targets, compared, sources = set(), set(), [], {}
+    pairs, targets, compared, sources, steps, areas = set(), set(), [], {}, set(), {}
     for kind, name, first, second in zip(*[iter(fields)] * 4):
         if kind == 'source':
             sources.setdefault(name, set()).add(first)
+            continue
+        if kind == 'step':
+            steps.add(first)
+            continue
+        if kind == 'area':
+            areas.setdefault(name, set()).add(first)
             continue
         is_target = first.startswith('/home/node/') or second.startswith('/home/node/')
         ids = layout.targets if is_target else layout.ids
@@ -297,21 +423,47 @@ def run_guards(c3c_text, layout, hit=(), prelude=''):
     lines = done.stderr.splitlines()
     strange = [line for line in lines if not line.startswith(('ERROR:', 'WARNING:'))]
     assert not strange, f'想定外の標準エラー出力: {strange}'
-    return Result(pairs, targets, {line.split(':', 1)[0] for line in lines}, compared, sources, lines)
+    return Result(pairs, targets, {line.split(':', 1)[0] for line in lines}, compared, sources, lines, steps, areas)
 
 
-class OverlapTableTests(unittest.TestCase):
+class TableCase(unittest.TestCase):
+    """2 つの表の試験に共通の配置と補助。試験は持たない。"""
+
     maxDiff = None
 
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory(prefix='cc-overlap-layout-', dir='/tmp')
         cls.addClassCleanup(temp.cleanup)
-        cls.layouts = {name: Layout(Path(temp.name) / name, full) for name, full in (('full', True), ('plain', False))}
+        cls.layouts = {name: Layout(Path(temp.name) / name, name) for name in ('full', 'plain', 'bare')}
         # 直した写しを渡す試験が、同じ検査を何度も走らせないように覚える。
         cls.quiet = staticmethod(functools.lru_cache(maxsize=None)(
             lambda c3c_text, name: run_guards(c3c_text, cls.layouts[name])))
 
+    def assert_noticed(self, reason, check, *args):
+        """check の失敗の全部が reason を含むことを確かめる（写しが壊れて走らないだけの失敗を、気づいたと数えない）。
+
+        subTest の中の失敗も拾うよう、別の結果に集める。"""
+        case = type(self)(self._testMethodName)
+        case.run_check = lambda: check(case, *args)
+        case._testMethodName = 'run_check'
+        result = unittest.TestResult()
+        case.run(result)
+        self.assertEqual(result.skipped, [])
+        self.assertEqual(result.errors, [])
+        self.assertTrue(result.failures, '変えても落ちません')
+        for _, trace in result.failures:
+            self.assertIn(reason, trace)
+
+    def replaced(self, text, old, new):
+        self.assertEqual(text.count(old), 1, f'書き換える所がちょうど 1 つではありません: {old}')
+        return text.replace(old, new)
+
+    def shown(self, pairs):
+        return sorted(' + '.join(sorted(pair)) for pair in pairs)
+
+
+class OverlapTableTests(TableCase):
     # --- 照らす検査（直した写しでも走らせる） ---------------------------------
 
     def check_binds(self, composes):
@@ -343,7 +495,7 @@ class OverlapTableTests(unittest.TestCase):
         for name, layout in self.layouts.items():
             with self.subTest(layout=name):
                 result = self.quiet(c3c_text, name)
-                for found, expected in ((result.pairs, set(expected_pairs(table, layout))), (result.targets, TARGET_PAIRS)):
+                for found, expected in ((result.pairs, set(expected_pairs(table, layout))), (result.targets, TARGET_PAIRS if layout.targets else set())):
                     self.assertEqual({'比べていない組': self.shown(expected - found), '表に無い組': self.shown(found - expected)},
                                      {'比べていない組': [], '表に無い組': []})
 
@@ -354,7 +506,7 @@ class OverlapTableTests(unittest.TestCase):
             for (row, col), verdict in table.cells.items():
                 if verdict not in ('止める', '警告と止める') or col not in ('home-mount', 'home-mount-ro', 'codex-dir'):
                     continue
-                if not layout.full and row in CONFIG_DIR_ROWS | CODEX_HOME_ROWS:
+                if layout.unset & {row, col}:
                     continue
                 mine = layout.paths[col][1:] if col == 'codex-dir' else layout.paths[col]
                 for item in table.items.get(row, [None]):
@@ -386,16 +538,15 @@ class OverlapTableTests(unittest.TestCase):
         for name, layout in self.layouts.items():
             with self.subTest(layout=name):
                 result = self.quiet(c3c_text, name)
-                values = {'CONTEXT': layout.settings['WORKING_DIR'], 'EXTRA_MOUNT': layout.paths['extra-mount'][1],
-                          'SHARED_MOUNT': layout.paths['shared-mount'][1], 'CODEX_DIR': layout.paths['codex-dir'][1],
-                          'C3C_HOME_MOUNT_SOURCE': layout.paths['home-mount'][1],
-                          'CLAUDE_CONFIG_DIR': layout.paths['base-claude'][1].parent if layout.full else layout.home_link}
-                wanted = {re.sub(r'\$\{(\w+)[^}]*\}', lambda match: str(values[match.group(1)]), source)
-                          for text in composes.values() for source, _, read_only in compose_binds(text) if not read_only}
+                values = {'CONTEXT': layout.settings['WORKING_DIR'],
+                          'CLAUDE_CONFIG_DIR': layout.paths['base-claude'][1].parent if layout.full else layout.home_link,
+                          **{key: None if name in layout.unset else layout.paths[name][1] for key, name in {
+                              'EXTRA_MOUNT': 'extra-mount', 'SHARED_MOUNT': 'shared-mount', 'CODEX_DIR': 'codex-dir',
+                              'C3C_HOME_MOUNT_SOURCE': 'home-mount'}.items()}}
+                keys = [(re.search(r'\$\{(\w+)', source).group(1), source)
+                        for text in composes.values() for source, _, read_only in compose_binds(text) if not read_only]
+                wanted = {re.sub(r'\$\{\w+[^}]*\}', str(values[key]), source) for key, source in keys if values[key]}
                 self.assertEqual(set().union(*result.sources.values()), wanted)
-
-    def shown(self, pairs):
-        return sorted(' + '.join(sorted(pair)) for pair in pairs)
 
     # --- 今の版 -------------------------------------------------------------
 
@@ -479,21 +630,6 @@ pwd() {
         self.check_identity_sources(c3c_text, composes)
 
     # --- 変えたら落ちること -------------------------------------------------
-
-    def assert_noticed(self, reason, check, *args):
-        """check の失敗の全部が reason を含むことを確かめる（写しが壊れて走らないだけの失敗を、気づいたと数えない）。
-
-        subTest の中の失敗も拾うよう、別の結果に集める。"""
-        case = type(self)('test_layouts_are_quiet')
-        case.run_check = lambda: check(case, *args)
-        case._testMethodName = 'run_check'
-        result = unittest.TestResult()
-        case.run(result)
-        self.assertEqual(result.skipped, [])
-        self.assertEqual(result.errors, [])
-        self.assertTrue(result.failures, '変えても落ちません')
-        for _, trace in result.failures:
-            self.assertIn(reason, trace)
 
     def test_table_changes_are_noticed(self):
         c3c_text, document, _ = read_texts()
@@ -624,10 +760,6 @@ pwd() {
             with self.subTest(change=change):
                 self.assert_noticed(reason, check, self.replaced(c3c_text, old, new), *args)
 
-    def replaced(self, text, old, new):
-        self.assertEqual(text.count(old), 1, f'書き換える所がちょうど 1 つではありません: {old}')
-        return text.replace(old, new)
-
     # --- 差し替えた関数の本物 -------------------------------------------------
 
     def test_overlap_function(self):
@@ -643,6 +775,161 @@ done
                               input=script, capture_output=True, text=True, check=True)
         self.assertEqual(done.stdout.split(), [str(expected) for _, _, expected in cases])
         self.assertEqual(done.stderr, '')
+
+
+class StepTableTests(TableCase):
+    """途中の段の表と、c3c が調べる場所・書ける場所の一覧・マスごとの結果。"""
+
+    # --- 照らす検査（直した写しでも走らせる） ---------------------------------
+
+    def check_rows(self, steps, table):
+        """途中の段の表の行・項目・列は、重なりの表のものと同じ（STEP_ONLY_ROWS を足し、書けるファイルの列を除く）。"""
+        rows = {row for row, _ in steps.cells}
+        self.assertEqual(rows, {row for row, _ in table.cells} - NOT_YET | STEP_ONLY_ROWS, '2 つの表の行が違います')
+        self.assertEqual(sorted(steps.cols), sorted(set(table.cols) - {'base-claude-json'}), '2 つの表の列が違います')
+        self.assertEqual(steps.items, {**{row: names for row, names in table.items.items() if row not in NOT_YET}, **STEP_ONLY_ITEMS},
+                         '2 つの表の項目が違います')
+        for name, source, target, _, identity, _ in BINDS:
+            if identity and identity not in NOT_YET:
+                with self.subTest(file=name, source=source, target=target):
+                    # 承認の記録の 2 つは、重なりの表では置き場の行に、途中の段の表では自分の行に当たる。
+                    record = re.match(r'\$\{(MCP_APPROVAL_FILE|CLAUDE_PROJECT_APPROVAL_FILE):', source)
+                    self.assertIn('approval-records' if record else identity, rows, 'bind の行が、途中の段の表にありません')
+
+    def check_steps(self, c3c_text, steps):
+        """guard_path_mids() が調べた場所と、そのときの書ける場所の一覧（どちらもパスの文字列）が、表とちょうど同じ。"""
+        for name, layout in self.layouts.items():
+            with self.subTest(layout=name):
+                result = self.quiet(c3c_text, name)
+                expected = expected_steps(steps, layout)
+                self.assertEqual({'調べていない場所': sorted(key for key, path in expected.items() if path not in result.steps),
+                                  '表に無い場所': sorted(result.steps - set(expected.values()))},
+                                 {'調べていない場所': [], '表に無い場所': []})
+                # HOME_MOUNT_RO は書ける場所ではないので、この一覧に入らない（重なりの検査が見る。マスごとの結果で照らす）。
+                areas = {col: str(layout.paths[col][1]) for col in steps.cols if col not in layout.unset | {'home-mount-ro'}}
+                self.assertTrue(result.areas)
+                for label, found in result.areas.items():
+                    self.assertEqual({'一覧に無い列': sorted(col for col, path in areas.items() if path not in found),
+                                      '表に無い書ける場所': sorted(found - set(areas.values()))},
+                                     {'一覧に無い列': [], '表に無い書ける場所': []}, label)
+
+    def check_cells(self, c3c_text, steps, rows=None, only=None):
+        """マスごとに、段を実際に置いた配置を作り、比べ方を差し替えずに走らせる。rows は見る行、only は見る 1 マス。"""
+        jobs = [(row, item, number, col, verdict) for (row, col), verdict in steps.cells.items()
+                if (rows is None or row in rows) and only in (None, (row, col))
+                for item in steps.items.get(row, [None])
+                for number in range(len(self.layouts['full'].routes[f'{row}/{item}' if item else row]))]
+        self.assertTrue(jobs)
+
+        def run(job):
+            row, item, number, col, verdict = job
+            with tempfile.TemporaryDirectory(prefix='cc-step-', dir='/tmp') as temp:
+                layout = Layout(Path(temp), 'full')
+                path = layout.routes[f'{row}/{item}' if item else row][number]
+                step, area = layout.put_step(path, col)
+                return run_guards(c3c_text, layout, real=True).lines, expected_lines(row, col, verdict, path, step, area)
+
+        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            results = list(pool.map(run, jobs))
+        for (row, item, number, col, verdict), (lines, starts) in zip(jobs, results):
+            with self.subTest(row=row, item=item, route=number + 1, col=col, verdict=verdict):
+                self.assertTrue(len(lines) == len(starts) and all(map(str.startswith, lines, starts)),
+                                'マスの結果が違います\n出た行:\n' + '\n'.join(lines) + '\n求める始まり:\n' + '\n'.join(starts))
+
+    def check_guards(self, c3c_text):
+        body = re.search(r'^check_one_project\(\) \{\n(.*?)^\}$', c3c_text, re.M | re.S).group(1)
+        code = '\n'.join(line for line in body.splitlines() if not line.lstrip().startswith('#'))
+        called = [name for name in re.findall(r'\b(?:guard|prepare)_\w+', code) if name not in ('guard_fail', 'guard_warn')]
+        self.assertEqual([name for name in called if name not in OTHER_GUARDS], list(GUARDS), 'check_one_project() の検査の並びと、GUARDS が違います')
+        self.assertEqual(set(OTHER_GUARDS) - set(called), set(), 'check_one_project() が呼ばない検査です')
+
+    def read(self):
+        c3c_text, document, _ = read_texts()
+        return c3c_text, parse_table(document, 'step-table'), parse_table(document)
+
+    # --- 今の版 -------------------------------------------------------------
+
+    def test_layouts_without_steps_are_quiet(self):
+        c3c_text, _, _ = read_texts()
+        for name, layout in self.layouts.items():
+            with self.subTest(layout=name):
+                self.assertEqual(run_guards(c3c_text, layout, real=True).lines, [])
+
+    def test_guards_are_in_order(self):
+        self.check_guards(read_texts()[0])
+
+    def test_rows_match_overlap_table(self):
+        _, steps, table = self.read()
+        self.check_rows(steps, table)
+
+    def test_examined_places_match_table(self):
+        c3c_text, steps, _ = self.read()
+        self.check_steps(c3c_text, steps)
+
+    def test_result_of_base_items_matches_table(self):
+        c3c_text, steps, _ = self.read()
+        self.check_cells(c3c_text, steps, rows={'base-items'})
+
+    def test_result_of_each_cell_matches_table(self):
+        c3c_text, steps, _ = self.read()
+        self.check_cells(c3c_text, steps, rows={row for row, _ in steps.cells} - {'base-items'})
+
+    # --- 変えたら落ちること -------------------------------------------------
+
+    def test_table_changes_are_noticed(self):
+        c3c_text, steps, table = self.read()
+        cls = type(self)
+
+        def without(drop):
+            return Table({key: value for key, value in steps.cells.items() if not drop(*key)}, steps.items,
+                         [col for col in steps.cols if not drop(None, col)])
+
+        with self.subTest(change='row'):
+            changed = without(lambda row, col: row == 'secrets-dir')
+            self.assert_noticed('表に無い場所', cls.check_steps, c3c_text, changed)
+            self.assert_noticed('2 つの表の行が違います', cls.check_rows, changed, table)
+        with self.subTest(change='column of HOME_MOUNT_RO'):
+            self.assert_noticed('2 つの表の列が違います', cls.check_rows, without(lambda row, col: col == 'home-mount-ro'), table)
+        with self.subTest(change='cell'):
+            changed = steps._replace(cells={**steps.cells, ('secrets-dir', 'work'): '止める'})
+            self.assert_noticed('マスの結果が違います', cls.check_cells, c3c_text, changed, None, ('secrets-dir', 'work'))
+        with self.subTest(change='row only in the overlap table'):
+            changed = table._replace(cells={**table.cells, **{('new-place', col): '止める' for col in table.cols}})
+            self.assert_noticed('2 つの表の行が違います', cls.check_rows, steps, changed)
+        with self.subTest(change='item only in the overlap table'):
+            changed = table._replace(items={**table.items, 'base-items': [*table.items['base-items'], 'themes']})
+            self.assert_noticed('2 つの表の項目が違います', cls.check_rows, steps, changed)
+
+    def test_c3c_changes_are_noticed(self):
+        c3c_text, steps, table = self.read()
+        cls = type(self)
+        start = '  # 設定名|段を調べる綴りの変数|書き込みでつなぐ場所なら、つなぐ先の実体の変数\n'
+        shared = '${GUARD_PASSED[SHARED_MOUNT]:+SHARED_MOUNT|$SHARED_MOUNT}"; do\n    [[ -n "$item" ]] || continue\n    _hm_forms=()\n'
+        extra = '"${GUARD_PASSED[EXTRA_MOUNT]:+EXTRA_MOUNT|$EXTRA_MOUNT}"'
+        for change, reason, old, new in (
+                ('SECRETS_DIR is not examined', "['secrets-dir の道 1']", '"SECRETS_DIR|SECRETS_DIR_SPELLED|" "AGENTS_DIR', '"AGENTS_DIR'),
+                ('one record is not examined', "['approval-records/mcp-approvals の道 1']",
+                 'for path in "$MCP_APPROVAL_RECORD" "$CLAUDE_PROJECT_APPROVAL_RECORD"; do\n    if [[ -f',
+                 'for path in "$CLAUDE_PROJECT_APPROVAL_RECORD"; do\n    if [[ -f'),
+                ('the way to the base is not examined', "['base-claude の道 1']", '      check_paths=(${base:+"$base"} "${check_paths[@]}")\n', ''),
+                ('one more place', "'表に無い場所': ['/srv/new']", start, '  guard_path_mids new "" "" /srv/new || rc=1\n' + start),
+                ('SHARED_MOUNT is not in the areas', "'一覧に無い列': ['shared-mount']", shared, shared.replace('SHARED_MOUNT|$SHARED_MOUNT', '')),
+                ('AGENTS_DIR is in the areas', '/real/agents', extra, extra + ' "${GUARD_PASSED[AGENTS_DIR]:+AGENTS_DIR|$AGENTS_DIR}"'),
+                ('another default of EXTRA_MOUNT', "'表に無い書ける場所': ['/srv/data']", extra, '"EXTRA_MOUNT|${EXTRA_MOUNT:-/srv/data}"'),
+                ('spelled EXTRA_MOUNT is in the areas', "'一覧に無い列': ['extra-mount']", shared,
+                 shared + '    if [[ "$item" == EXTRA_MOUNT* ]]; then rw_warn_areas+=("EXTRA_MOUNT|$EXTRA_MOUNT_SPELLED"); continue; fi\n')):
+            with self.subTest(change=change):
+                self.assert_noticed(reason, cls.check_steps, self.replaced(c3c_text, old, new), steps)
+        item = '"${item#*|}/config.toml" "${item#*|}/plugins/cache"; do'
+        pair = '  if [[ -n "${SECRETS_DIR:-}" ]]; then home_mount_overlap "$SECRETS_DIR" "$WORKING_DIR" || true; fi\n'
+        for change, reason, old, new in (
+                ('one more item of CODEX_DIR', '知らないパスを比べました', item, item.replace('; do', ' "${item#*|}/skills"; do')),
+                ('one more pair', 'secrets-dir + work', start, pair + start)):
+            with self.subTest(change=change):
+                self.assert_noticed(reason, OverlapTableTests.check_compared, self.replaced(c3c_text, old, new), table)
+        with self.subTest(change='one more guard'):
+            self.assert_noticed('検査の並びと、GUARDS が違います', cls.check_guards,
+                                self.replaced(c3c_text, '  guard_mount_source_mids || true\n', '  guard_mount_source_mids || true\n  guard_new || true\n'))
 
 
 if __name__ == '__main__':

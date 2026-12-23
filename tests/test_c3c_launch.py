@@ -3651,6 +3651,22 @@ class MountSourceStepTests(RwLaunchCase):
             with self.subTest(name=name, case='no step in the area'):
                 self.assert_silent(env_extra={'BASH_ENV': str(startup)}, CODEX_DIR=None)
 
+    def test_empty_readonly_what_does_not_stop(self):
+        # what は .claude.json の型の検査も使う名前で、空の読み取り専用なら、そこは診断を出すだけで通る。段の検査も、
+        # 比べられるので止めない（警告した印にも使わない）。止める段があれば止まる。
+        startup = self.root / 'startup.sh'
+        startup.write_text("readonly what=''\n")
+        env = {'BASH_ENV': str(startup)}
+        self.assert_silent(env_extra=env, CODEX_DIR=None)
+        codex = self.directory(self.home / '.codex')
+        for name in ('auth.json', 'config.toml'):
+            self.link(codex / name, codex / name)
+        self.assert_host_lines([self.unknown_line('HOME の .codex/auth.json', codex / 'auth.json')], env_extra=env)
+        shutil.rmtree(codex)
+        base = self.home / '.claude'
+        self.through(self.home / '.codex', base / 'step', self.directory(self.outside / 'dir'))
+        self.assert_host_lines([self.host_line('ERROR', 'ホストの Codex の設定', base / 'step', '基点の .claude', base)], env_extra=env)
+
     def test_name_reference_keeps_export(self):
         startup = self.root / 'startup.sh'
 

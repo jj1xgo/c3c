@@ -1005,7 +1005,7 @@ home_mount_forms() {
             with self.subTest(change=change):
                 self.assert_noticed(reason, OverlapTableTests.check_compared, self.replaced(c3c_text, old, new), table)
         with self.subTest(change='a warning is not counted'):
-            warn = 'guard_warn "WARNING: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、$what。'
+            warn = 'guard_warn "WARNING: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、$4。'
             changed = self.replaced(c3c_text, warn, warn.replace('guard_warn', 'print_guard_lines >&2'))
             self.assert_noticed('--check の集計の印', cls.check_cells, changed, steps, None, ('dot-codex', 'work'))
         with self.subTest(change='one more guard'):

@@ -2872,12 +2872,12 @@ warn_claude_config_overlaps() {
 # $5 以降 = 段を調べるパス。先に collect_rw_areas() で rw_areas・rw_warn_areas を作っておく。
 guard_path_mids() {
   # 値を受け取れなければ、比べずに進まない（呼び出しが || の左なので、set -e では止まらない）。
-  local label="$1" source="$2" warn="$3" what="$4" path item mid ||
+  # $4 は変数に移さない（変数を足すと、起動の前に同じ名前が読み取り専用のとき、止まる起動が増える）。
+  local label="$1" source="$2" warn="$3" path item mid ||
     guard_fail "ERROR: $1 へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
   local -a _hm_forms=() _hm_mids=() dir_mids=() own=() ||
     guard_fail "ERROR: $1 へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
-  shift 4
-  for path in ${source:+"$source"} "$@"; do
+  for path in ${source:+"$source"} "${@:5}"; do
     _hm_forms=()
     _hm_mids=()
     if ! home_mount_forms "$path"; then
@@ -2901,7 +2901,7 @@ guard_path_mids() {
   for mid in "${dir_mids[@]}"; do
     for item in "${own[@]}"; do
       if home_mount_contains "${item#*|}" "$mid"; then
-        guard_fail "ERROR: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、${what:-次の起動で別の場所をつなげます}。起動を中止します。" || return 1
+        guard_fail "ERROR: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、${4:-次の起動で別の場所をつなげます}。起動を中止します。" || return 1
       fi
     done
   done
@@ -2912,8 +2912,8 @@ guard_path_mids() {
   for mid in "${dir_mids[@]}"; do
     for item in "${own[@]}"; do
       home_mount_contains "${item#*|}" "$mid" || continue
-      if [[ -n "$what" ]]; then
-        guard_warn "WARNING: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、$what。途中の symlink をその外に置いてください。"
+      if [[ -n "$4" ]]; then
+        guard_warn "WARNING: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、$4。途中の symlink をその外に置いてください。"
       else
         guard_warn "WARNING: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、次の起動で別の場所をつなげます。途中の symlink をその外に置くか、設定に実体のパスを書いてください。"
       fi
@@ -3027,12 +3027,12 @@ guard_host_read_mids() {
 # 最初の 1 つだけを知らせて残りを見る。warn_uncompared() は、パスだけで重複を除くので使わない（後の重なりの警告が消える）。
 # ほかの失敗は止める。$1 = 表示名、$2 = 親のパス、$3 以降 = 中の項目。
 add_resolvable_paths() {
-  local label="$1" base="$2" item path what="" rc ||
+  local label="$1" base="$2" item path rc ||
     guard_fail "ERROR: $1 へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
   local -a _hm_forms=() _hm_mids=() ||
     guard_fail "ERROR: $1 へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
-  shift 2
-  for item in "" "$@"; do
+  # 位置引数は、解決できない項目を知らせたら空にする（$# が 0 なら知らせた後）。for の並びは、入る前に決まっている。
+  for item in "" "${@:3}"; do
     path="$base${item:+/$item}"
     _hm_forms=()
     _hm_mids=()
@@ -3044,9 +3044,9 @@ add_resolvable_paths() {
         guard_warn "WARNING: $label（$path）は相対パスなので、ホストの Codex が読む設定へ向かう途中の段を調べられません。絶対パスか ~/ 始まりで指定してください。"
         return 0 ;;
       3)
-        if [[ -z "$what" ]]; then
+        if [[ $# -gt 0 ]]; then
           guard_warn "WARNING: $label${item:+/$item}（$path）を解決できず（symlink のループなど）、そこへ向かう途中の段が書ける場所の中にあるかを調べられません。"
-          what=1
+          set --
         fi
         [[ -n "$item" ]] || return 0 ;;
       *) guard_fail "ERROR: $label へ向かう途中の symlink を調べられません。起動を中止します。" || return 1 ;;

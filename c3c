@@ -2402,9 +2402,9 @@ home_mount_resolve() {
 # 一致しなければ失敗にする（自前の辿り方が標準の解決とずれたら、比べずに通さない）。
 # 未作成のパスと、途中が通常ファイルか入れないディレクトリでたどれないパスは、失敗にしない。たどれない段も名前として扱い、
 # . と .. を処理しながら解決を続けた位置を返す（realpath -m と同じ。.. で出る段は _hm_mids に入る。#286）。
-# 空なら何もしない。失敗は rc で返し、表示は呼び出し側がする: 2 = 相対パス、3 = 解決できない。
+# 空なら何もしない。失敗は rc で返し、表示は呼び出し側がする: 2 = 相対パス、3 = 解決できない、4 = 変数を用意できない。
 home_mount_forms() {
-  local path="$1" spelled real resolved="" rest part link target hops=0
+  local path="$1" spelled real resolved="" rest part link target hops=0 || return 4
   [[ -n "$path" ]] || return 0
   [[ "$path" == "~" ]] && path="$HOME"
   expand_home_prefix path
@@ -2843,14 +2843,15 @@ warn_claude_config_overlaps() {
 # 最初に当たったところで止める（ERROR は 1 行だけ。警告は出さない）。無ければ、rw_warn_areas に当たる段と場所の組ごとに
 # 警告する。「中」には一致を含める。
 # $1 = 表示名、$2 = つなぐ先の実体（書き込みでつなぐ場所だけ。ほかは空）、$3 = 空でなければ、基点の .claude の中の段を警告に
-# 下げる、$4 以降 = 段を調べるパス。先に collect_rw_areas() で rw_areas・rw_warn_areas を作っておく。
+# 下げる、$4 = コンテナから書き換えると起きること（空なら、次の起動で別の場所をつなげること。つながない場所だけが渡す）、
+# $5 以降 = 段を調べるパス。先に collect_rw_areas() で rw_areas・rw_warn_areas を作っておく。
 guard_path_mids() {
   # 値を受け取れなければ、比べずに進まない（呼び出しが || の左なので、set -e では止まらない）。
-  local label="$1" source="$2" warn="$3" path item mid ||
+  local label="$1" source="$2" warn="$3" what="$4" path item mid ||
     guard_fail "ERROR: $1 へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
   local -a _hm_forms=() _hm_mids=() dir_mids=() own=() ||
     guard_fail "ERROR: $1 へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
-  shift 3
+  shift 4
   for path in ${source:+"$source"} "$@"; do
     _hm_forms=()
     _hm_mids=()
@@ -2875,7 +2876,7 @@ guard_path_mids() {
   for mid in "${dir_mids[@]}"; do
     for item in "${own[@]}"; do
       if home_mount_contains "${item#*|}" "$mid"; then
-        guard_fail "ERROR: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、次の起動で別の場所をつなげます。起動を中止します。" || return 1
+        guard_fail "ERROR: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、${what:-次の起動で別の場所をつなげます}。起動を中止します。" || return 1
       fi
     done
   done
@@ -2885,7 +2886,10 @@ guard_path_mids() {
   done
   for mid in "${dir_mids[@]}"; do
     for item in "${own[@]}"; do
-      if home_mount_contains "${item#*|}" "$mid"; then
+      home_mount_contains "${item#*|}" "$mid" || continue
+      if [[ -n "$what" ]]; then
+        guard_warn "WARNING: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、$what。途中の symlink をその外に置いてください。"
+      else
         guard_warn "WARNING: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、次の起動で別の場所をつなげます。途中の symlink をその外に置くか、設定に実体のパスを書いてください。"
       fi
     done
@@ -2907,11 +2911,11 @@ guard_mount_source_mids() {
               "SHARED_MOUNT|SHARED_MOUNT_SPELLED|SHARED_MOUNT"; do
     key="${item%%|*}"; source="${item##*|}"; path="${item#*|}"; path="${path%|*}"
     [[ -n "${GUARD_PASSED[$key]:-}" ]] || continue
-    guard_path_mids "$key" "${source:+${!source}}" "" "${!path}" || rc=1
+    guard_path_mids "$key" "${source:+${!source}}" "" "" "${!path}" || rc=1
   done
   # WORKING_DIR は cd が入り直したときに実体になるので、cd が通った道のほうを調べる。
   if [[ -n "$WORKING_DIR_ROUTE" ]]; then
-    guard_path_mids "作業ディレクトリ" "$WORKING_DIR" "" "$WORKING_DIR_ROUTE" || rc=1
+    guard_path_mids "作業ディレクトリ" "$WORKING_DIR" "" "" "$WORKING_DIR_ROUTE" || rc=1
   else
     guard_fail "ERROR: 作業ディレクトリ（$WORKING_DIR）へ向かう途中の symlink を調べられません（CDPATH を使う相対パスで、CDPATH かパスに .. か ~- などがあるときなど）。絶対パスで指定してください。起動を中止します。" || rc=1
   fi
@@ -2928,13 +2932,13 @@ guard_mount_source_mids() {
       fi
       check_paths=(${base:+"$base"} "${check_paths[@]}")
     fi
-    guard_path_mids "基点の .claude" "" "" "${check_paths[@]}" || rc=1
+    guard_path_mids "基点の .claude" "" "" "" "${check_paths[@]}" || rc=1
   fi
   if [[ -n "${GUARD_PASSED[CLAUDE_JSON]:-}" ]]; then
-    guard_path_mids "基点の .claude.json" "" 1 "$CLAUDE_CONFIG_BASE_REAL/.claude.json" || rc=1
+    guard_path_mids "基点の .claude.json" "" 1 "" "$CLAUDE_CONFIG_BASE_REAL/.claude.json" || rc=1
   fi
   if dir_or_absent "$CC_STATE_DIR"; then
-    guard_path_mids "c3c の state directory" "" "" "$CC_STATE_DIR" || rc=1
+    guard_path_mids "c3c の state directory" "" "" "" "$CC_STATE_DIR" || rc=1
   fi
   # 承認の記録は、この起動で使わなくても、在れば見る。
   check_paths=()
@@ -2942,9 +2946,77 @@ guard_mount_source_mids() {
     if [[ -f "$path" ]]; then check_paths+=("$path"); fi
   done
   if [[ ${#check_paths[@]} -gt 0 ]]; then
-    guard_path_mids "承認の記録" "" "" "${check_paths[@]}" || rc=1
+    guard_path_mids "承認の記録" "" "" "" "${check_paths[@]}" || rc=1
+  fi
+  guard_host_read_mids || rc=1
+  return "$rc"
+}
+
+# コンテナにはつながないが、ホストだけが読む場所へ向かう途中の段を見る（#369）。コンテナが段を差し替えると、ホストの
+# Claude Code や Codex が別の設定を読むため。ホストだけが読む場所を足したら、ここと docs/development-invariants.md の
+# 途中の段の表に足す。guard_mount_source_mids() の終わりで呼び、その rw_areas・rw_warn_areas を使う。止まる場所が
+# あっても（--check）、残りの場所を続けて見る。
+guard_host_read_mids() {
+  local base="$CLAUDE_CONFIG_BASE_HOST" home="$HOME" rc=0 ||
+    guard_fail "ERROR: ホストだけが読む設定へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
+  local -a check_paths=() ||
+    guard_fail "ERROR: ホストだけが読む設定へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
+  # 元の ~/.claude は、基点の綴りが HOME と同じなら、基点の行と同じ道なので見ない。実体だけが同じなら、道が違うので見る。
+  while [[ "$base" == */ ]]; do base="${base%/}"; done
+  while [[ "$home" == */ ]]; do home="${home%/}"; done
+  if [[ -n "${CLAUDE_CONFIG_DIR:-}" && "$base" != "$home" ]]; then
+    add_resolvable_paths "元の ~/.claude" "$HOME/.claude" "${CLAUDE_CONFIG_RO_DIRS[@]}" "${CLAUDE_CONFIG_RO_FILES[@]}" || return 1
+    if [[ ${#check_paths[@]} -gt 0 ]]; then
+      guard_path_mids "元の ~/.claude" "" "" "ホストの Claude Code が読む設定を変えられます" "${check_paths[@]}" || rc=1
+    fi
+    check_paths=()
+    add_resolvable_paths "元の ~/.claude.json" "$HOME/.claude.json" || return 1
+    if [[ ${#check_paths[@]} -gt 0 ]]; then
+      guard_path_mids "元の ~/.claude.json" "" 1 "ホストの Claude Code が読む設定を変えられます" "${check_paths[@]}" || rc=1
+    fi
+  fi
+  check_paths=()
+  add_resolvable_paths "HOME の .codex" "$HOME/.codex" auth.json config.toml plugins/cache || return 1
+  if [[ -n "${CODEX_HOME:-}" ]]; then
+    add_resolvable_paths "シェル環境の CODEX_HOME" "$CODEX_HOME" auth.json config.toml plugins/cache || return 1
+  fi
+  if [[ ${#check_paths[@]} -gt 0 ]]; then
+    guard_path_mids "ホストの Codex の設定" "" "" "ホストの Codex が読む設定を変えられます" "${check_paths[@]}" || rc=1
   fi
   return "$rc"
+}
+
+# 解決できるパスだけを、呼び出し側の check_paths に足す（空にするのは呼び出し側）。解決できないか相対パスなら、警告して進む
+# （つながない場所なので、起動は止めない。段を調べなかったことは必ず知らせる）。親がそうなら中の項目は見ず、項目なら
+# 最初の 1 つだけを知らせて残りを見る。warn_uncompared() は、パスだけで重複を除くので使わない（後の重なりの警告が消える）。
+# ほかの失敗は止める。$1 = 表示名、$2 = 親のパス、$3 以降 = 中の項目。
+add_resolvable_paths() {
+  local label="$1" base="$2" item path what="" rc ||
+    guard_fail "ERROR: $1 へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
+  local -a _hm_forms=() _hm_mids=() ||
+    guard_fail "ERROR: $1 へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
+  shift 2
+  for item in "" "$@"; do
+    path="$base${item:+/$item}"
+    _hm_forms=()
+    _hm_mids=()
+    rc=0
+    home_mount_forms "$path" 2>/dev/null || rc=$?
+    case "$rc" in
+      0) check_paths+=("$path") ;;
+      2)
+        guard_warn "WARNING: $label（$path）は相対パスなので、ホストの Codex が読む設定へ向かう途中の段を調べられません。絶対パスか ~/ 始まりで指定してください。"
+        return 0 ;;
+      3)
+        if [[ -z "$what" ]]; then
+          guard_warn "WARNING: $label${item:+/$item}（$path）を解決できず（symlink のループなど）、そこへ向かう途中の段が書ける場所の中にあるかを調べられません。"
+          what=1
+        fi
+        [[ -n "$item" ]] || return 0 ;;
+      *) guard_fail "ERROR: $label へ向かう途中の symlink を調べられません。起動を中止します。" || return 1 ;;
+    esac
+  done
+  return 0
 }
 
 guard_home_mounts() {
@@ -3035,8 +3107,8 @@ guard_home_mounts() {
 
   # つなぐ場所へ向かう途中の段が、コンテナの書ける場所の中にあるかを見る（ほかのつなぐ場所の分は guard_mount_source_mids()）。
   collect_rw_areas "$rw_source" || return 1
-  if [[ -n "$rw_source" ]]; then guard_path_mids HOME_MOUNT "$rw_source" "" "$rw_spelled" || return 1; fi
-  if [[ -n "$ro_source" ]]; then guard_path_mids HOME_MOUNT_RO "" "" "$ro_spelled" || return 1; fi
+  if [[ -n "$rw_source" ]]; then guard_path_mids HOME_MOUNT "$rw_source" "" "" "$rw_spelled" || return 1; fi
+  if [[ -n "$ro_source" ]]; then guard_path_mids HOME_MOUNT_RO "" "" "" "$ro_spelled" || return 1; fi
 
   if [[ -n "$rw_source" ]]; then
     export C3C_HOME_MOUNT_SOURCE="$rw_source" C3C_HOME_MOUNT_TARGET="$rw_target"

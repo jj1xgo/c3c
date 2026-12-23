@@ -2907,7 +2907,7 @@ class MountSourceStepTests(RwLaunchCase):
                 lines = [line for line in out.splitlines() if line.startswith(f'{kind}: {label}{found}')]
                 self.assertEqual(len(lines), count, out)
 
-    def assert_warns(self, needles, target=None, cwd=None, **settings):
+    def assert_warns(self, needles, env_extra=None, target=None, cwd=None, **settings):
         def judge(mode, result, out):
             self.assertEqual(result.returncode, 0, out)
             self.assertEqual(self.error_lines(out), [])
@@ -2920,7 +2920,42 @@ class MountSourceStepTests(RwLaunchCase):
             else:
                 self.assertIn('→ 結果: WARN', out)
 
-        self.each_mode(settings, judge, target=target, cwd=cwd)
+        self.each_mode(settings, judge, env_extra, target=target, cwd=cwd)
+
+    # ホストだけが読む場所（つながない場所）へ向かう段の行。表示名 → コンテナから書き換えると起きること。
+    HOST_EFFECTS = {
+        '元の ~/.claude': 'ホストの Claude Code が読む設定を変えられます',
+        '元の ~/.claude.json': 'ホストの Claude Code が読む設定を変えられます',
+        'ホストの Codex の設定': 'ホストの Codex が読む設定を変えられます',
+        'c3c の起動用の symlink': '次に c3c として走るファイルを変えられます'}
+
+    def host_line(self, kind, label, step, area, area_real):
+        end = '起動を中止します。' if kind == 'ERROR' else '途中の symlink をその外に置いてください。'
+        return f'{self.step_text(kind, label, step, area, area_real)}。コンテナから書き換えると、{self.HOST_EFFECTS[label]}。{end}'
+
+    def unknown_line(self, label, path):
+        return (f'WARNING: {label}（{path}）を解決できず（symlink のループなど）、そこへ向かう途中の段が書ける場所の中にあるかを'
+                '調べられません。')
+
+    def assert_host_lines(self, expected, env_extra=None, **settings):
+        """ERROR の行の全部と、途中の段・比べられない場所の WARNING の行の全部が、expected とこの順でちょうど同じ。
+
+        expected は行の並びか、モードごとに違えば {モード: 行の並び}。ERROR があれば rc 1 でコンテナ 0、なければ rc 0。
+        「…」で終わる行は、始まりだけを比べる。"""
+        def judge(mode, result, out):
+            wanted = expected[mode] if isinstance(expected, dict) else expected
+            lines = [line for line in out.splitlines() if line.startswith('ERROR:')
+                     or line.startswith('WARNING:') and ('途中の段' in line or '比べられません' in line)]
+            shown = [line[:len(want) - 1] + '…' if want.endswith('…') else line for line, want in zip(lines, wanted)]
+            self.assertEqual(shown + lines[len(shown):], wanted, out)
+            stops = any(line.startswith('ERROR:') for line in wanted)
+            self.assertEqual(result.returncode, 1 if stops else 0, out)
+            if stops:
+                self.assert_no_containers()
+            elif mode == 'launch':
+                self.assertEqual(len(self.main_runs()), 1, out)
+
+        self.each_mode({'CODEX_DIR': None, **settings}, judge, env_extra)
 
     def assert_silent(self, env_extra=None, target=None, cwd=None, args=(), **settings):
         def judge(mode, result, out):
@@ -2968,6 +3003,10 @@ class MountSourceStepTests(RwLaunchCase):
             self.reset()
             settings = {}
             target = self.home / 'linkwork'
+            # つながないが、ホストの Codex が読む場所。
+            for entry in (self.home / '.codex', self.home / 'linkhome'):
+                real = self.directory(self.outside / f'real{entry.name}')
+                self.link(entry, self.link(self.home / 'other' / f'to{entry.name}', real))
             for name, key in (('codex', 'CODEX_DIR'), ('secrets', 'SECRETS_DIR'), ('agents', 'AGENTS_DIR'),
                               ('git', 'GITCONFIG_FILE'), ('extra', 'EXTRA_MOUNT'), ('shared', 'SHARED_MOUNT'),
                               ('rw', 'HOME_MOUNT'), ('ro', 'HOME_MOUNT_RO'), ('claude', '~/.claude'),
@@ -2977,11 +3016,11 @@ class MountSourceStepTests(RwLaunchCase):
 
         with self.subTest(case='HOME is a directory'):
             settings, target = fixture()
-            self.assert_silent(target=target, **settings)
+            self.assert_silent(env_extra={'CODEX_HOME': f'{self.home}/linkhome'}, target=target, **settings)
         with self.subTest(case='HOME is a symlink'):
             settings, target = fixture()
             home = self.link(self.outside / 'homelink', self.home)
-            self.assert_silent(env_extra={'HOME': str(home)}, target=target, **settings)
+            self.assert_silent(env_extra={'HOME': str(home), 'CODEX_HOME': '~/linkhome'}, target=target, **settings)
 
     # --- 段の見つけ方 ---------------------------------------------------------
 
@@ -3310,6 +3349,203 @@ class MountSourceStepTests(RwLaunchCase):
 
         self.each_mode({'CODEX_DIR': None, **settings}, judge)
 
+    # --- つながないが、ホストの Claude Code と Codex が読む場所 --------------------
+
+    def file(self, path, text='{}'):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def loop(self, path):
+        return self.link(path, path)
+
+    def through(self, entry, step, target):
+        """entry → step → target の道を作り、段 step を返す。"""
+        self.link(entry, self.link(step, target))
+        return step
+
+    def test_step_to_host_config_stops(self):
+        home, codex_home = self.home, self.outside / 'ch'
+        for entry, target, label, env, settings in (
+                (home / '.claude', self.outside / 'dir', '元の ~/.claude', None, {'CLAUDE_CONFIG_DIR': self.cfg}),
+                (home / '.claude/settings.json', self.outside / 'f.json', '元の ~/.claude', None, {'CLAUDE_CONFIG_DIR': self.cfg}),
+                (home / '.codex', self.outside / 'dir', 'ホストの Codex の設定', None, {}),
+                (codex_home / 'config.toml', self.outside / 'f.json', 'ホストの Codex の設定', {'CODEX_HOME': str(codex_home)}, {})):
+            with self.subTest(entry=entry.name):
+                self.reset()
+                self.directory(self.outside / 'dir')
+                self.file(self.outside / 'f.json')
+                area = (self.cfg if settings else home) / '.claude'
+                step = self.through(entry, area / 'step', target)
+                self.assert_host_lines([self.host_line('ERROR', label, step, '基点の .claude', area)], env, **settings)
+
+    def test_step_to_host_config_warns(self):
+        home, codex_home = self.home, self.outside / 'ch'
+        config = {'CLAUDE_CONFIG_DIR': self.cfg}
+        for entry, target, label, where, env, settings in (
+                (home / '.claude/hooks', 'dir', '元の ~/.claude', 'EXTRA_MOUNT', None, config),
+                (home / '.claude.json', 'f.json', '元の ~/.claude.json', '.claude', None, config),
+                (home / '.codex/auth.json', 'f.json', 'ホストの Codex の設定', 'WORK', None, {}),
+                (codex_home / 'plugins/cache', 'dir', 'ホストの Codex の設定', 'SHARED_MOUNT', {'CODEX_HOME': str(codex_home)}, {})):
+            with self.subTest(entry=entry.name):
+                self.reset()
+                self.directory(self.outside / 'dir')
+                self.file(self.outside / 'f.json')
+                area, area_real, extra = self.place(where)
+                if where == '.claude':
+                    area_real = self.cfg / '.claude'
+                step = self.through(entry, area_real / 'step', self.outside / target)
+                self.assert_host_lines([self.host_line('WARNING', label, step, area, area_real)], env, **settings, **extra)
+
+    def test_dotdot_step_to_host_config(self):
+        area = self.home / 'ex'
+        self.directory(area / 'sub')
+        self.directory(self.home / 'real')
+        self.link(self.home / '.codex', f'{area}/sub/../../real')
+        self.assert_host_lines([self.host_line('WARNING', 'ホストの Codex の設定', step, 'EXTRA_MOUNT', area)
+                                for step in (area / 'sub', area)], EXTRA_MOUNT='~/ex')
+
+    def test_same_end_different_route(self):
+        # 着く実体が基点と同じでも、道が違えば段も違う。
+        area, area_real, extra = self.place('EXTRA_MOUNT')
+        step = self.through(self.home / '.claude', area_real / 'step', self.cfg / '.claude')
+        self.assert_host_lines([self.host_line('WARNING', '元の ~/.claude', step, area, area_real)],
+                               CLAUDE_CONFIG_DIR=self.cfg, **extra)
+
+    def test_config_dir_same_as_home_warns_once(self):
+        # 綴りが HOME と同じ基点へ向かう道は、元の ~/.claude への道と同じなので、2 回知らせない。
+        area, area_real, extra = self.place('EXTRA_MOUNT')
+        step = self.through(self.home / '.claude', area_real / 'step', self.directory(self.outside / 'dir'))
+        for value in (str(self.home), f'{self.home}/', f'{self.home}//', '~', '~/'):
+            with self.subTest(value=value):
+                self.assert_host_lines([self.step_text('WARNING', '基点の .claude', step, area, area_real) + '…'],
+                                       CLAUDE_CONFIG_DIR=value, **extra)
+
+    def test_codex_home_same_as_default_warns_once(self):
+        step = self.through(self.home / '.codex', self.proj / 'step', self.directory(self.outside / 'dir'))
+        for value in (str(self.home / '.codex'), '~/.codex'):
+            with self.subTest(value=value):
+                self.assert_host_lines([self.host_line('WARNING', 'ホストの Codex の設定', step, '作業ディレクトリ', self.proj)],
+                                       {'CODEX_HOME': value})
+
+    def test_host_place_error_hides_its_warning(self):
+        base = self.cfg / '.claude'
+        stop = self.link(base / 'step', self.directory(self.outside / 'dir'))
+        self.through(self.home / '.codex', self.proj / 'step', stop)
+        step = self.through(self.home / '.claude.json', self.proj / 'data', self.file(self.outside / 'f.json'))
+        self.assert_host_lines([self.host_line('WARNING', '元の ~/.claude.json', step, '作業ディレクトリ', self.proj),
+                                self.host_line('ERROR', 'ホストの Codex の設定', stop, '基点の .claude', base)],
+                               CLAUDE_CONFIG_DIR=self.cfg)
+
+    def test_unresolvable_host_place_warns(self):
+        codex, codex_home = self.home / '.codex', self.outside / 'ch'
+        claude, base = self.home / '.claude', self.cfg / '.claude'
+        env = {'CODEX_HOME': str(codex_home)}
+
+        def stop(label, entry, area):
+            step = self.through(entry, area / 'step', self.file(self.outside / 'f.json'))
+            return self.host_line('ERROR', label, step, '基点の .claude', area)
+
+        with self.subTest(case='loop'):
+            self.loop(codex)
+            self.assert_host_lines([self.unknown_line('HOME の .codex', codex)])
+        with self.subTest(case='loop, and a step to CODEX_HOME'):
+            found = stop('ホストの Codex の設定', codex_home / 'auth.json', claude)
+            self.assert_host_lines([self.unknown_line('HOME の .codex', codex), found], env)
+        with self.subTest(case='relative CODEX_HOME'):
+            self.reset()
+            self.assert_host_lines(['WARNING: シェル環境の CODEX_HOME（rel）は相対パスなので、ホストの Codex が読む設定へ向かう途中の段を'
+                                    '調べられません。絶対パスか ~/ 始まりで指定してください。'], {'CODEX_HOME': 'rel'})
+        with self.subTest(case='CODEX_HOME is a loop, and a step to ~/.codex'):
+            self.reset()
+            self.loop(codex_home)
+            found = stop('ホストの Codex の設定', codex / 'auth.json', claude)
+            self.assert_host_lines([self.unknown_line('シェル環境の CODEX_HOME', codex_home), found], env)
+        with self.subTest(case='two items'):
+            self.reset()
+            for name in ('auth.json', 'config.toml'):
+                self.loop(codex / name)
+            self.assert_host_lines([self.unknown_line('HOME の .codex/auth.json', codex / 'auth.json')])
+        with self.subTest(case='one item, and a step to another'):
+            self.reset()
+            self.loop(codex / 'auth.json')
+            found = stop('ホストの Codex の設定', codex / 'config.toml', claude)
+            self.assert_host_lines([self.unknown_line('HOME の .codex/auth.json', codex / 'auth.json'), found])
+        with self.subTest(case='one original item, and a step to another'):
+            self.reset()
+            self.loop(claude / 'hooks')
+            self.directory(self.outside / 'dir')
+            step = self.through(claude / 'skills', base / 'step', self.outside / 'dir')
+            lines = [self.unknown_line('元の ~/.claude/hooks', claude / 'hooks'),
+                     self.host_line('ERROR', '元の ~/.claude', step, '基点の .claude', base)]
+            # --check は後の検査へ進み、場所そのものの重なりを比べられないことも知らせる。
+            self.assert_host_lines({'launch': lines, 'check': [*lines, f'WARNING: 元の ~/.claude/hooks（{claude}/hooks）を解決できず…']},
+                                   CLAUDE_CONFIG_DIR=self.cfg)
+
+    def test_original_step_in_codex_dir_lines(self):
+        for name, label, target in (('.claude', '元の ~/.claude', 'dir'), ('.claude/hooks', '元の ~/.claude', 'dir'),
+                                    ('.claude.json', '元の ~/.claude.json', 'f.json')):
+            with self.subTest(name=name):
+                self.reset()
+                self.directory(self.outside / 'dir')
+                self.file(self.outside / 'f.json')
+                area = self.directory(self.home / 'cx')
+                step = self.through(self.home / name, area / 'step', self.outside / target)
+                first = f'ERROR: CODEX_DIR={area} が 元の ~/{name[:7]}…'
+                self.assert_host_lines({'launch': [first], 'check': [first, self.host_line('ERROR', label, step, 'CODEX_DIR', area)]},
+                                       CODEX_DIR='~/cx', CLAUDE_CONFIG_DIR=self.cfg)
+
+    def test_same_unresolvable_path_keeps_old_warning(self):
+        claude = self.loop(self.home / '.claude')
+        self.assert_host_lines([self.unknown_line('元の ~/.claude', claude), self.unknown_line('シェル環境の CODEX_HOME', claude),
+                                f'WARNING: 元の ~/.claude（{claude}）を解決できず（symlink のループなど）、書ける場所と重なるかを'
+                                '比べられません。'], {'CODEX_HOME': str(claude)}, CLAUDE_CONFIG_DIR=self.cfg)
+
+    def test_unresolvable_original_warns(self):
+        for name, extra in (('.claude', {}), ('.claude/hooks', {}), ('.claude/hooks', {'HOME_MOUNT_RO': '~/data'}), ('.claude.json', {})):
+            with self.subTest(name=name, extra=extra):
+                self.reset()
+                self.directory(self.home / 'data')
+                path = self.loop(self.home / name)
+                self.assert_host_lines([self.unknown_line(f'元の ~/{name}', path),
+                                        f'WARNING: 元の ~/{name}（{path}）を解決できず（symlink のループなど）、書ける場所と重なるかを'
+                                        '比べられません。'], CLAUDE_CONFIG_DIR=self.cfg, **extra)
+
+    def test_clean_missing_check_sees_host_steps(self):
+        area = self.home / '.claude'
+        step = self.through(self.home / '.codex', area / 'step', self.directory(self.outside / 'dir'))
+        self.write_env(CODEX_DIR=None)
+        result = self.run_c3c('--check', '--clean-missing', str(self.proj))
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, out)
+        self.assertEqual(self.error_lines(out), [self.host_line('ERROR', 'ホストの Codex の設定', step, '基点の .claude', area)])
+        self.assert_no_containers()
+
+    def test_dotfiles_layout_is_silent(self):
+        # dotfiles の symlink で置いた ~/.codex。段（~/.codex）は、作業ディレクトリにした dotfiles の外。
+        dotfiles = self.home / 'dotfiles'
+        self.directory(dotfiles / 'codex')
+        self.link(self.home / '.codex', dotfiles / 'codex')
+        shutil.copytree(self.conf, dotfiles / '.c3c')
+        (dotfiles / '.c3c' / 'env').write_text('')
+        self.assert_silent(target=dotfiles)
+
+    def test_home_mount_ro_with_relative_codex_home_stops(self):
+        self.directory(self.home / 'data')
+        self.assert_stops('ERROR: HOME_MOUNT か HOME_MOUNT_RO を使うときは、シェル環境の CODEX_HOME（rel）を絶対パスか ~/ 始まりで',
+                          env_extra={'CODEX_HOME': 'rel'}, CODEX_DIR=None, HOME_MOUNT_RO='~/data')
+
+    def test_codex_home_spellings_are_silent(self):
+        real = self.directory(self.outside / 'ch')
+        for value in ('', '~', '~/', '/', f'{real}//'):
+            with self.subTest(value=value):
+                self.assert_host_lines([], {'CODEX_HOME': value})
+
+    def test_codex_home_spellings_with_codex_dir(self):
+        for value in ('~', '/'):
+            with self.subTest(value=value):
+                self.assert_stops('ERROR: CODEX_DIR', env_extra={'CODEX_HOME': value})
+
     # --- 起動の前から在る同じ名前の変数 ------------------------------------------
 
     def test_unusable_internal_name_does_not_pass(self):
@@ -3321,13 +3557,24 @@ class MountSourceStepTests(RwLaunchCase):
             self.assertEqual(result.returncode, 1, out)
             self.assert_no_containers()
 
-        for name in ('warn', 'label', 'path', 'item', 'mid', 'own', 'source', 'a', 'b', 'outer', 'inner'):
+        for name in ('warn', 'label', 'path', 'item', 'mid', 'own', 'source', 'what', 'base', 'rc', 'check_paths', 'a', 'b', 'outer', 'inner'):
             startup.write_text(f'readonly {name}=/x\n')
             for settings in ({'CODEX_DIR': None, 'EXTRA_MOUNT': '~/.claude/../data'},
                              {'CODEX_DIR': '~/data', 'SECRETS_DIR': '~/data/sec'},
                              {'CODEX_DIR': None, 'HOME_MOUNT': '~/data', 'SECRETS_DIR': '~/data/sec'}):
                 with self.subTest(name=name, settings=settings):
                     self.each_mode(settings, judge, env_extra={'BASH_ENV': str(startup)})
+        # 段を 1 つずつたどる数え方が使えなければ、段が無くても進まない。
+        startup.write_text('readonly hops=1\n')
+        with self.subTest(name='hops'):
+            self.each_mode({'CODEX_DIR': None}, judge, env_extra={'BASH_ENV': str(startup)})
+        # つながないが、ホストの Codex が読む場所への段。
+        self.through(self.home / '.codex', self.home / '.claude' / 'step', self.directory(self.outside / 'dir'))
+        for name in ('warn', 'label', 'path', 'item', 'mid', 'own', 'source', 'what', 'base', 'rc', 'check_paths'):
+            startup.write_text(f'readonly {name}=/x\n')
+            with self.subTest(name=name, case='step to ~/.codex'):
+                self.each_mode({'CODEX_DIR': None}, judge, env_extra={'BASH_ENV': str(startup)})
+        (self.home / '.codex').unlink()
         # 比べ方の関数は変数を使わないので、段が無ければ何も出ない（警告だけの相手でも、比べられたことにならない）。
         real = self.outside / 'real.json'
         real.write_text('{}')

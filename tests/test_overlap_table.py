@@ -113,7 +113,13 @@ STEP_LABELS = {
     'base-claude-json': (['基点の .claude.json'], 'CLAUDE_CONFIG_DIR', SECRET),
     'secrets-dir': (['SECRETS_DIR'], 'SECRETS_DIR', SECRET), 'agents-dir': (['AGENTS_DIR'], 'AGENTS_DIR', GUARDED),
     'gitconfig-file': (['GITCONFIG_FILE'], 'GITCONFIG_FILE', GUARDED),
-    'state-dir': (['c3c の state directory', '承認の記録'], 'c3c の state directory', GUARDED)}
+    'state-dir': (['c3c の state directory', '承認の記録'], 'c3c の state directory', GUARDED),
+    'original-claude': (['元の ~/.claude'], '元の ~/.claude', SECRET),
+    'original-items': (['元の ~/.claude'], '元の ~/.claude の 13 項目', GUARDED),
+    'original-claude-json': (['元の ~/.claude.json'], '元の ~/.claude.json', SECRET),
+    **{f'{place}{part}': (['ホストの Codex の設定'], label, GUARDED if part == '-plugins' else SECRET)
+       for place, label in (('dot-codex', 'HOME の .codex'), ('codex-home', 'シェル環境の CODEX_HOME'))
+       for part in ('', '-items', '-plugins')}}
 AREA_NAMES = {'work': '作業ディレクトリ', 'extra-mount': 'EXTRA_MOUNT', 'shared-mount': 'SHARED_MOUNT', 'base-claude': '基点の .claude',
               'codex-dir': 'CODEX_DIR', 'home-mount': 'HOME_MOUNT', 'home-mount-ro': 'HOME_MOUNT_RO'}
 
@@ -127,7 +133,7 @@ STEP_VERDICTS = ('止める', '警告', '-（b）', '-（e）', '-（h）')
 STEP_ONLY_ROWS = {'work', 'extra-mount', 'shared-mount', 'codex-dir', 'approval-records'}
 STEP_ONLY_ITEMS = {'approval-records': ['mcp-approvals', 'claude-project']}
 # 途中の段の表にまだ無い行。
-NOT_YET = CONFIG_DIR_ROWS | CODEX_HOME_ROWS | {'dot-codex', 'dot-codex-items', 'dot-codex-plugins', 'checkout'}
+NOT_YET = {'checkout'}
 
 
 def read_texts():
@@ -196,8 +202,9 @@ def expected_steps(table, layout):
     return expected
 
 
-def expected_lines(row, col, verdict, path, step, area):
-    """段 step を書ける場所 col（実体 area）の中に置いたときに出る行の、始まりの並び。path は、段を通る道のパス。"""
+def expected_lines(row, col, verdict, path, step, area, codex_home):
+    """段 step を書ける場所 col（実体 area）の中に置いたときに出る行の、始まりの並び。path は、段を通る道のパス。codex_home は
+    CODEX_HOME の値。"""
     if verdict == '-（b）':
         return [f'ERROR: {path} が symlink です']
     if verdict.startswith('-'):
@@ -206,6 +213,10 @@ def expected_lines(row, col, verdict, path, step, area):
     # 先に走る guard_home_mounts() が止めた HOME の 2 キーは、書ける場所の一覧に入らない。
     if col in ('home-mount', 'home-mount-ro') and other:
         return [f'ERROR: {AREA_NAMES[col]}={area} の中に、{treated}（{other}）へ向かう解決の途中の段（{step}。']
+    # ホストの Codex の設定への段は、guard_codex_dir() が止める。検査を通らない CODEX_DIR は、書ける場所の一覧に入らない。
+    if col == 'codex-dir' and labels == ['ホストの Codex の設定']:
+        shown = other if row.startswith('dot-codex') else f'CODEX_HOME={codex_home}'
+        return [f'ERROR: CODEX_DIR={area} の中に、ホストの Codex の設定（{shown} の {path}）へ向かう解決の途中の段（{step}。']
     place = 'つなぐ先そのもの' if row == col != 'base-claude' else AREA_NAMES[col]
     kind = {'止める': 'ERROR', '警告': 'WARNING'}[verdict]
     lines = [f'{kind}: {label} へ向かう解決の途中の段（{step}）が {place}（{area}）の中にあります' for label in labels]
@@ -376,7 +387,7 @@ WORKING_DIR_ROUTE=${WORKING_DIR_ROUTE%$'\n.'}
 eval "real_$(declare -f guard_path_mids)"
 guard_path_mids() {
   local table_path
-  for table_path in "${@:4}"; do printf 'step\0%s\0%s\0\0' "$1" "$table_path" >> "$TABLE_RECORD"; done
+  for table_path in "${@:5}"; do printf 'step\0%s\0%s\0\0' "$1" "$table_path" >> "$TABLE_RECORD"; done
   for table_path in "${rw_areas[@]}" "${rw_warn_areas[@]}"; do printf 'area\0%s\0%s\0\0' "$1" "${table_path#*|}" >> "$TABLE_RECORD"; done
   real_guard_path_mids "$@"
 }
@@ -827,7 +838,8 @@ class StepTableTests(TableCase):
                 layout = Layout(Path(temp), 'full')
                 path = layout.routes[f'{row}/{item}' if item else row][number]
                 step, area = layout.put_step(path, col)
-                return run_guards(c3c_text, layout, real=True).lines, expected_lines(row, col, verdict, path, step, area)
+                starts = expected_lines(row, col, verdict, path, step, area, layout.settings['CODEX_HOME'])
+                return run_guards(c3c_text, layout, real=True).lines, starts
 
         with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
             results = list(pool.map(run, jobs))
@@ -874,6 +886,29 @@ class StepTableTests(TableCase):
         c3c_text, steps, _ = self.read()
         self.check_cells(c3c_text, steps, rows={row for row, _ in steps.cells} - {'base-items'})
 
+    def test_failure_inside_new_check(self):
+        # ホストだけが読む場所の解決が、そのときだけ失敗したとき。後の検査の解決が成功しても、知らせが消えない。
+        layout, c3c_text = self.layouts['full'], read_texts()[0]
+        home, codex_home = layout.home_link, layout.settings['CODEX_HOME']
+        for path, label in ((home / '.claude', '元の ~/.claude'), (home / '.claude/hooks', '元の ~/.claude/hooks'),
+                            (home / '.claude.json', '元の ~/.claude.json'), (home / '.codex', 'HOME の .codex'),
+                            (codex_home, 'シェル環境の CODEX_HOME')):
+            for rc in (3, 4):
+                with self.subTest(path=label, rc=rc):
+                    lines = run_guards(c3c_text, layout, real=True, prelude='''
+eval "real_$(declare -f home_mount_forms)"
+home_mount_forms() {
+  if [[ "${FUNCNAME[1]}" == add_resolvable_paths && "$1" == %s ]]; then return %d; fi
+  real_home_mount_forms "$@"
+}
+''' % (shlex.quote(str(path)), rc)).lines
+                    self.assertEqual(len(lines), 1, lines)
+                    if rc == 3:
+                        self.assertEqual(lines[0], f'WARNING: {label}（{path}）を解決できず（symlink のループなど）、そこへ向かう途中の段が'
+                                                   '書ける場所の中にあるかを調べられません。')
+                    else:
+                        self.assertRegex(lines[0], r'^ERROR: .*調べられません。起動を中止します。$')
+
     # --- 変えたら落ちること -------------------------------------------------
 
     def test_table_changes_are_noticed(self):
@@ -912,7 +947,8 @@ class StepTableTests(TableCase):
                  'for path in "$MCP_APPROVAL_RECORD" "$CLAUDE_PROJECT_APPROVAL_RECORD"; do\n    if [[ -f',
                  'for path in "$CLAUDE_PROJECT_APPROVAL_RECORD"; do\n    if [[ -f'),
                 ('the way to the base is not examined', "['base-claude の道 1']", '      check_paths=(${base:+"$base"} "${check_paths[@]}")\n', ''),
-                ('one more place', "'表に無い場所': ['/srv/new']", start, '  guard_path_mids new "" "" /srv/new || rc=1\n' + start),
+                ('one more place', "'表に無い場所': ['/srv/new']", start, '  guard_path_mids new "" "" "" /srv/new || rc=1\n' + start),
+                ('the places only the host reads are not examined', "'dot-codex の道 1'", '  guard_host_read_mids || rc=1\n', ''),
                 ('SHARED_MOUNT is not in the areas', "'一覧に無い列': ['shared-mount']", shared, shared.replace('SHARED_MOUNT|$SHARED_MOUNT', '')),
                 ('AGENTS_DIR is in the areas', '/real/agents', extra, extra + ' "${GUARD_PASSED[AGENTS_DIR]:+AGENTS_DIR|$AGENTS_DIR}"'),
                 ('another default of EXTRA_MOUNT', "'表に無い書ける場所': ['/srv/data']", extra, '"EXTRA_MOUNT|${EXTRA_MOUNT:-/srv/data}"'),

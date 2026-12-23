@@ -896,6 +896,18 @@ class StepTableTests(TableCase):
         c3c_text, steps, _ = self.read()
         self.check_cells(c3c_text, steps, rows={row for row, _ in steps.cells} - {'base-items'})
 
+    def test_relative_codex_home_is_counted(self):
+        # 相対パスの CODEX_HOME の警告だけが出る配置。集計の印は、run_guards() が行と照らす。
+        layout, c3c_text = self.layouts['bare'], read_texts()[0]
+        with mock.patch.dict(layout.settings, CODEX_HOME='relative'):
+            self.assertEqual(run_guards(c3c_text, layout, real=True).lines, [
+                'WARNING: シェル環境の CODEX_HOME（relative）は相対パスなので、ホストの Codex が読む設定へ向かう途中の段を調べられません。'
+                '絶対パスか ~/ 始まりで指定してください。'])
+            warn = 'guard_warn "WARNING: $label（$path）は相対パスなので'
+            changed = self.replaced(c3c_text, warn, warn.replace('guard_warn', 'print_guard_lines >&2'))
+            with self.assertRaisesRegex(AssertionError, '--check の集計の印'):
+                run_guards(changed, layout, real=True)
+
     def test_readonly_home_does_not_stop(self):
         # 起動の前（BASH_ENV など）に home が読み取り専用でも、ホストだけが読む場所の検査は止まらない。
         c3c_text = read_texts()[0]

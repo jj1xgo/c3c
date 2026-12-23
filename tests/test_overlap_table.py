@@ -209,19 +209,20 @@ def expected_lines(row, col, verdict, path, step, area, codex_home):
     if verdict.startswith('-'):
         return []
     labels, other, treated = STEP_LABELS[row]
+    # 診断の種類は、どの検査が出す行でも表の判定から決める（ここで ERROR と決めると、表が違っても気づけない）。
+    kind = {'止める': 'ERROR', '警告': 'WARNING'}[verdict]
     # 先に走る guard_home_mounts() が止めた HOME の 2 キーは、書ける場所の一覧に入らない。
     if col in ('home-mount', 'home-mount-ro') and other:
-        return [f'ERROR: {AREA_NAMES[col]}={area} の中に、{treated}（{other}）へ向かう解決の途中の段（{step}。']
+        return [f'{kind}: {AREA_NAMES[col]}={area} の中に、{treated}（{other}）へ向かう解決の途中の段（{step}。']
     # ホストの Codex の設定への段は、guard_codex_dir() が止める。検査を通らない CODEX_DIR は、書ける場所の一覧に入らない。
     if col == 'codex-dir' and labels == ['ホストの Codex の設定']:
         shown = other if row.startswith('dot-codex') else f'CODEX_HOME={codex_home}'
-        return [f'ERROR: CODEX_DIR={area} の中に、ホストの Codex の設定（{shown} の {path}）へ向かう解決の途中の段（{step}。']
+        return [f'{kind}: CODEX_DIR={area} の中に、ホストの Codex の設定（{shown} の {path}）へ向かう解決の途中の段（{step}。']
     place = 'つなぐ先そのもの' if row == col != 'base-claude' else AREA_NAMES[col]
-    kind = {'止める': 'ERROR', '警告': 'WARNING'}[verdict]
     lines = [f'{kind}: {label} へ向かう解決の途中の段（{step}）が {place}（{area}）の中にあります' for label in labels]
     # --check と同じく次の検査へ進むので、CODEX_DIR の重なりの検査と、途中の段の検査の両方が知らせる。
     if col == 'codex-dir' and other and row not in ('codex-dir', 'home-mount-ro'):
-        lines.insert(0, f'ERROR: CODEX_DIR={area} が {other} へ向かう解決の途中の段（{step}）を含みます')
+        lines.insert(0, f'{kind}: CODEX_DIR={area} が {other} へ向かう解決の途中の段（{step}）を含みます')
     return lines
 
 
@@ -395,6 +396,7 @@ guard_path_mids() {
   real_guard_path_mids "$@"
 }
 for guard in $TABLE_GUARDS; do "$guard" || true; done
+printf 'flags\0\0%s\0%s\0' "$CHECK_HAS_ERROR" "$CHECK_HAS_WARN" >> "$TABLE_RECORD"
 for key in "${RW_MOUNT_SOURCE_KEYS[@]}"; do
   _li_sources=()
   launch_identity_rw_sources "$key"
@@ -417,13 +419,16 @@ def run_guards(c3c_text, layout, hit=(), prelude='', real=False):
                               timeout=60)
         fields = record.read_text().split('\0')[:-1]
     assert done.returncode == 0, f'検査が rc {done.returncode} で止まりました:\n{done.stderr}'
-    pairs, targets, compared, sources, steps, areas = set(), set(), [], {}, set(), {}
+    pairs, targets, compared, sources, steps, areas, flags = set(), set(), [], {}, set(), {}, None
     for kind, name, first, second in zip(*[iter(fields)] * 4):
         if kind == 'source':
             sources.setdefault(name, set()).add(first)
             continue
         if kind == 'step':
             steps.add(first)
+            continue
+        if kind == 'flags':
+            flags = (first, second)
             continue
         if kind == 'area':
             areas.setdefault(name, set()).add(first)
@@ -437,6 +442,8 @@ def run_guards(c3c_text, layout, hit=(), prelude='', real=False):
     lines = done.stderr.splitlines()
     strange = [line for line in lines if not line.startswith(('ERROR:', 'WARNING:'))]
     assert not strange, f'想定外の標準エラー出力: {strange}'
+    shown = tuple('1' if any(line.startswith(f'{kind}:') for line in lines) else '0' for kind in ('ERROR', 'WARNING'))
+    assert flags == shown, f'出た行と、--check の集計の印（ERROR・WARNING）が違います: {flags} と {shown}'
     return Result(pairs, targets, {line.split(':', 1)[0] for line in lines}, compared, sources, lines, steps, areas)
 
 
@@ -889,6 +896,13 @@ class StepTableTests(TableCase):
         c3c_text, steps, _ = self.read()
         self.check_cells(c3c_text, steps, rows={row for row, _ in steps.cells} - {'base-items'})
 
+    def test_readonly_home_does_not_stop(self):
+        # 起動の前（BASH_ENV など）に home が読み取り専用でも、ホストだけが読む場所の検査は止まらない。
+        c3c_text = read_texts()[0]
+        for name, layout in self.layouts.items():
+            with self.subTest(layout=name):
+                self.assertEqual(run_guards(c3c_text, layout, real=True, prelude='readonly home="$HOME"\n').lines, [])
+
     def test_failure_inside_new_check(self):
         # ホストだけが読む場所の解決が、そのときだけ失敗したとき。後の検査の解決が成功しても、知らせが消えない。
         layout, c3c_text = self.layouts['full'], read_texts()[0]
@@ -931,6 +945,18 @@ home_mount_forms() {
         with self.subTest(change='cell'):
             changed = steps._replace(cells={**steps.cells, ('secrets-dir', 'work'): '止める'})
             self.assert_noticed('マスの結果が違います', cls.check_cells, c3c_text, changed, None, ('secrets-dir', 'work'))
+        # 途中の段の検査より先に、重なりの検査が止めるマス。
+        for cell in (('dot-codex-items', 'home-mount-ro'), ('dot-codex', 'home-mount'), ('codex-home', 'codex-dir')):
+            with self.subTest(change='cell of an earlier guard', cell=cell):
+                self.assertEqual(steps.cells[cell], '止める')
+                changed = steps._replace(cells={**steps.cells, cell: '警告'})
+                self.assert_noticed('マスの結果が違います', cls.check_cells, c3c_text, changed, None, cell)
+        with self.subTest(change='verdict of any cell'):
+            # どのマスも、判定を書き換えると、求める行が変わる（変わらないマスは、表と実装が食い違っても気づけない）。
+            same = [cell for cell, now in steps.cells.items()
+                    if now != '-（b）' and len({tuple(expected_lines(*cell, verdict, '/path', '/step', '/area', '/codex-home'))
+                            for verdict in ('止める', '警告', '-（b）', '-（e）')}) != 4]
+            self.assertEqual(same, [], '判定を変えても、求める行が変わらないマスです')
         with self.subTest(change='row only in the overlap table'):
             changed = table._replace(cells={**table.cells, **{('new-place', col): '止める' for col in table.cols}})
             self.assert_noticed('2 つの表の行が違います', cls.check_rows, steps, changed)
@@ -966,6 +992,10 @@ home_mount_forms() {
                 ('one more pair', 'secrets-dir + work', start, pair + start)):
             with self.subTest(change=change):
                 self.assert_noticed(reason, OverlapTableTests.check_compared, self.replaced(c3c_text, old, new), table)
+        with self.subTest(change='a warning is not counted'):
+            warn = 'guard_warn "WARNING: $label へ向かう解決の途中の段（$mid）が ${item%%|*}（${item#*|}）の中にあります。コンテナから書き換えると、$what。'
+            changed = self.replaced(c3c_text, warn, warn.replace('guard_warn', 'print_guard_lines >&2'))
+            self.assert_noticed('--check の集計の印', cls.check_cells, changed, steps, None, ('dot-codex', 'work'))
         with self.subTest(change='one more guard'):
             self.assert_noticed('検査の並びと、GUARDS が違います', cls.check_guards,
                                 self.replaced(c3c_text, '  guard_mount_source_mids || true\n', '  guard_mount_source_mids || true\n  guard_new || true\n'))

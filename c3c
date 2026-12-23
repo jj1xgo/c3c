@@ -2982,14 +2982,16 @@ guard_mount_source_mids() {
 # ここと docs/development-invariants.md の途中の段の表に足す。guard_mount_source_mids() の終わりで呼び、その rw_areas・rw_warn_areas を使う。止まる場所が
 # あっても（--check）、残りの場所を続けて見る。
 guard_host_read_mids() {
-  local base="$CLAUDE_CONFIG_BASE_HOST" home="$HOME" rc=0 ||
+  local rc=0 ||
     guard_fail "ERROR: ホストだけが読む場所へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
   local -a check_paths=() ||
     guard_fail "ERROR: ホストだけが読む場所へ向かう途中の symlink を調べられません。起動を中止します。" || return 1
   # 元の ~/.claude は、基点の綴りが HOME と同じなら、基点の行と同じ道なので見ない。実体だけが同じなら、道が違うので見る。
-  while [[ "$base" == */ ]]; do base="${base%/}"; done
-  while [[ "$home" == */ ]]; do home="${home%/}"; done
-  if [[ -n "${CLAUDE_CONFIG_DIR:-}" && "$base" != "$home" ]]; then
+  # 位置引数（$1 = 基点、$2 = HOME）で比べる（変数を足すと、起動の前に同じ名前が読み取り専用のとき、止まる起動が増える）。
+  set -- "$CLAUDE_CONFIG_BASE_HOST" "$HOME"
+  while [[ "$1" == */ ]]; do set -- "${1%/}" "$2"; done
+  while [[ "$2" == */ ]]; do set -- "$1" "${2%/}"; done
+  if [[ -n "${CLAUDE_CONFIG_DIR:-}" && "$1" != "$2" ]]; then
     add_resolvable_paths "元の ~/.claude" "$HOME/.claude" "${CLAUDE_CONFIG_RO_DIRS[@]}" "${CLAUDE_CONFIG_RO_FILES[@]}" || return 1
     if [[ ${#check_paths[@]} -gt 0 ]]; then
       guard_path_mids "元の ~/.claude" "" "" "ホストの Claude Code が読む設定を変えられます" "${check_paths[@]}" || rc=1

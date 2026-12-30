@@ -4054,6 +4054,7 @@ stage_build_context() {
   for name in node-version.txt codex-version.txt allowed-ports.txt apt-sources.txt; do
     resolve_asset_source "$name"
     if [[ "$ASSET_ORIGIN" == "missing" ]]; then
+      rm -f -- "$BUILD_CONTEXT_DIR/$name" # 前の写しの許可によらず作る
       : > "$BUILD_CONTEXT_DIR/$name"
     else
       if [[ "$ASSET_PATH" -ef "$BUILD_CONTEXT_DIR/$name" ]] || ! rm -f -- "$BUILD_CONTEXT_DIR/$name" \

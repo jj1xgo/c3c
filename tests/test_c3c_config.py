@@ -562,6 +562,23 @@ class LinkedInputTests(ConfigCase):
         self.state = {'image_exists': False}
         self.assert_single_run(self.run_c3c(str(self.proj)))
 
+    def test_linked_input_stops_before_the_conf_dir_is_read(self):
+        # 設定ディレクトリの指紋の計算は、その中へ移って find を走らせる。
+        fake, seen = self.root / 'fake-find', self.root / 'find-dirs'
+        fake.mkdir()
+        (fake / 'find').write_text(f'#!/bin/sh\npwd -P >> "$FIND_DIRS"\nexec {shutil.which("find")} "$@"\n')
+        (fake / 'find').chmod(0o755)
+        path = self.new / 'packages.txt'
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                self.remove_entry(path)
+                path.symlink_to(self.target) if linked else path.write_text('')
+                seen.write_text('')
+                self.state = {'image_exists': True}
+                result = self.run_c3c(str(self.proj), env_extra={'PATH': f'{fake}:{self.env["PATH"]}', 'FIND_DIRS': str(seen)})
+                self.assertEqual(result.returncode, int(linked), result.stdout + result.stderr)
+                self.assertEqual(str(self.new.resolve()) in seen.read_text().splitlines(), not linked)
+
     def write_inputs(self):
         """材料へ写す 7 つの入力を、空でない通常のファイルとして置き、名前と中身を返す。"""
         bodies = {name: b'# in the project\n' for name in self.input_names() if name != 'base-image.txt'}
@@ -665,17 +682,31 @@ class LinkedInputTests(ConfigCase):
         staged = self.build_context / self.project_name()
         (self.root / 'umask').write_text('')
         mode = (self.root / 'umask').stat().st_mode
+        source_mode, old_mode = [m for m in (0o600, 0o640, 0o644) if m != mode & 0o777][:2]
         for old in (False, True):
             with self.subTest(old_copies=old):
                 for name in bodies:
-                    (self.new / name).chmod(0o600)
+                    (self.new / name).chmod(source_mode)
                     if old:
                         (staged / name).write_text('old\n' * 100)
-                        (staged / name).chmod(0o640)
+                        (staged / name).chmod(old_mode)
                 self.state = {'image_exists': False}
                 self.assert_single_run(self.run_c3c('-b', str(self.proj)))
                 self.assertEqual({name: (staged / name).read_bytes() for name in bodies}, bodies)
                 self.assertEqual({(staged / name).stat().st_mode for name in bodies}, {mode})
+
+    def test_removed_optional_input_is_staged_empty_whatever_the_old_copy_mode_is(self):
+        self.write_inputs()
+        staged = self.build_context / self.project_name()
+        self.state = {'image_exists': False}
+        self.assert_single_run(self.run_c3c('-b', str(self.proj)))
+        for name in ('allowed-ports.txt', 'apt-sources.txt'):
+            with self.subTest(name=name):
+                (self.new / name).unlink()
+                (staged / name).chmod(0o444)
+                self.state = {'image_exists': False}
+                self.assert_single_run(self.run_c3c('-b', str(self.proj)))
+                self.assertEqual((staged / name).read_bytes(), b'')
 
     def test_input_that_is_the_staged_file_itself_is_not_emptied(self):
         staged = self.build_context / self.project_name()
@@ -688,6 +719,7 @@ class LinkedInputTests(ConfigCase):
                 try:
                     self.assert_not_staged(self.run_c3c('-b', str(self.proj)), self.new / name)
                     self.assertEqual((self.new / name).read_bytes(), body)
+                    self.assertTrue((staged / name).exists() and (staged / name).samefile(self.new / name), '消す前に止まる')
                 finally:
                     self.remove_entry(staged / name)
                     (self.new / name).write_bytes(body)

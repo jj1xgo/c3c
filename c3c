@@ -4054,8 +4054,11 @@ stage_build_context() {
   for name in node-version.txt codex-version.txt allowed-ports.txt apt-sources.txt; do
     resolve_asset_source "$name"
     if [[ "$ASSET_ORIGIN" == "missing" ]]; then
-      rm -f -- "$BUILD_CONTEXT_DIR/$name" # 前の写しの許可によらず作る
-      : > "$BUILD_CONTEXT_DIR/$name"
+      # 前の写しは、許可によらず作れるように消す。その後に在るものは、開かずに止まる。
+      if ! rm -f -- "$BUILD_CONTEXT_DIR/$name" || ! dd if=/dev/null of="$BUILD_CONTEXT_DIR/$name" conv=excl status=none; then
+        echo "ERROR: $BUILD_CONTEXT_DIR/$name に空のファイルを作れません（同じプロジェクトを同時にビルドしているなら、終わってからやり直してください）。起動を中止します。" >&2
+        exit 1
+      fi
     else
       if [[ "$ASSET_PATH" -ef "$BUILD_CONTEXT_DIR/$name" ]] || ! rm -f -- "$BUILD_CONTEXT_DIR/$name" \
         || ! dd if="$ASSET_PATH" of="$BUILD_CONTEXT_DIR/$name" iflag=nofollow conv=excl status=none; then

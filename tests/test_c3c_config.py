@@ -23,6 +23,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import unittest
 
@@ -566,7 +567,7 @@ class LinkedInputTests(ConfigCase):
         # 設定ディレクトリの指紋の計算は、その中へ移って find を走らせる。
         fake, seen = self.root / 'fake-find', self.root / 'find-dirs'
         fake.mkdir()
-        (fake / 'find').write_text(f'#!/bin/sh\npwd -P >> "$FIND_DIRS"\nexec {shutil.which("find")} "$@"\n')
+        (fake / 'find').write_text(f'#!/bin/sh\npwd -P >> "$FIND_DIRS"\nexec {shlex.quote(shutil.which("find"))} "$@"\n')
         (fake / 'find').chmod(0o755)
         path = self.new / 'packages.txt'
         for linked in (False, True):
@@ -599,7 +600,7 @@ class LinkedInputTests(ConfigCase):
         commands = {'dd': f'case " $* " in *" if=$SWAP "*) {swap} ;; esac', 'cp': f'[ "$1" != "$SWAP" ] || {swap}'} \
             if selected else {'mkdir': f'case "$*" in *.build-context/*) {swap} ;; esac'}
         for command, line in commands.items():
-            (fake / command).write_text(f'#!/bin/sh\n{line}\nexec {shutil.which(command)} "$@"\n')
+            (fake / command).write_text(f'#!/bin/sh\n{line}\nexec {shlex.quote(shutil.which(command))} "$@"\n')
             (fake / command).chmod(0o755)
         body = path.read_bytes()
         self.state = {'image_exists': False}
@@ -663,7 +664,7 @@ class LinkedInputTests(ConfigCase):
                 with self.subTest(name=name, form=form):
                     shutil.rmtree(self.build_context, ignore_errors=True)
                     (fake / 'dd').write_text(f'#!/bin/sh\ncase " $* " in *" if=$FROM "*) {command} ;; esac\n'
-                                             f'exec {shutil.which("dd")} "$@"\n')
+                                             f'exec {shlex.quote(shutil.which("dd"))} "$@"\n')
                     (fake / 'dd').chmod(0o755)
                     self.state = {'image_exists': False}
                     self.assert_not_staged(self.run_c3c('-b', str(self.proj), env_extra={
@@ -671,6 +672,31 @@ class LinkedInputTests(ConfigCase):
                         'OTHER': str(self.target)}), self.new / name)
                     self.assertTrue(os.path.lexists(staged), '宛先の差し替えが起きている')
                     self.assertEqual((self.new / name).read_bytes(), bodies[name])
+                    self.assertEqual(self.target.read_text(), self.BODY)
+                    self.assertFalse(Path(f'{self.target}.none').exists())
+
+    def test_staged_name_taken_before_the_empty_file_is_made_stops(self):
+        # 無い任意の入力の、古い写しを消した直後に、宛先の名前を別のものにする。開かずに止まり、中身も、つながった先も変えない。
+        forms = {'file': 'echo other > "$TO"', 'link to another file': 'ln -s "$OTHER" "$TO"',
+                 'link to nothing': 'ln -s "$OTHER.none" "$TO"', 'directory': 'mkdir "$TO"'}
+        fake, real = self.root / 'fake-taken-empty', shlex.quote(shutil.which('rm'))
+        fake.mkdir()
+        for name in ('allowed-ports.txt', 'apt-sources.txt'):
+            staged = self.build_context / self.project_name() / name
+            for form, command in forms.items():
+                with self.subTest(name=name, form=form):
+                    shutil.rmtree(self.build_context, ignore_errors=True)
+                    (fake / 'rm').write_text(f'#!/bin/sh\n{real} "$@" || exit\ncase " $* " in *" $TO "*) {command} ;; esac\n')
+                    (fake / 'rm').chmod(0o755)
+                    self.state = {'image_exists': False}
+                    result = self.run_c3c('-b', str(self.proj), env_extra={
+                        'PATH': f'{fake}:{self.env["PATH"]}', 'TO': str(staged), 'OTHER': str(self.target)})
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(f'ERROR: {staged} に空のファイルを作れません', result.stderr)
+                    self.assertEqual(self.compose_calls(), [], 'ビルドに進まない')
+                    self.assertTrue(os.path.lexists(staged), '宛先の差し替えが起きている')
+                    if form == 'file':
+                        self.assertEqual(staged.read_text(), 'other\n')
                     self.assertEqual(self.target.read_text(), self.BODY)
                     self.assertFalse(Path(f'{self.target}.none').exists())
                     if staged.is_dir():
@@ -696,17 +722,21 @@ class LinkedInputTests(ConfigCase):
                 self.assertEqual({(staged / name).stat().st_mode for name in bodies}, {mode})
 
     def test_removed_optional_input_is_staged_empty_whatever_the_old_copy_mode_is(self):
-        self.write_inputs()
+        (self.root / 'umask').write_text('')
+        mode = (self.root / 'umask').stat().st_mode
         staged = self.build_context / self.project_name()
-        self.state = {'image_exists': False}
-        self.assert_single_run(self.run_c3c('-b', str(self.proj)))
         for name in ('allowed-ports.txt', 'apt-sources.txt'):
             with self.subTest(name=name):
+                shutil.rmtree(self.build_context, ignore_errors=True)
+                self.write_inputs()
+                self.state = {'image_exists': False}
+                self.assert_single_run(self.run_c3c('-b', str(self.proj)))
                 (self.new / name).unlink()
                 (staged / name).chmod(0o444)
                 self.state = {'image_exists': False}
                 self.assert_single_run(self.run_c3c('-b', str(self.proj)))
                 self.assertEqual((staged / name).read_bytes(), b'')
+                self.assertEqual((staged / name).stat().st_mode, mode)
 
     def test_input_that_is_the_staged_file_itself_is_not_emptied(self):
         staged = self.build_context / self.project_name()

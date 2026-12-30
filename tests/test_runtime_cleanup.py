@@ -202,7 +202,8 @@ with state() as data:
 MOUNTS = RUN + '-mounts'
 ALIAS = 'localhost/' + MOUNTS + '_claude-auth-workspace:latest'
 call = {'prog': PROG, 'args': ARGS, 'checkout': CHECKOUT, 'env': {
-    key: os.environ[key] for key in ('CONTAINER_HOST', 'TMPDIR', 'TEST_IMAGE', 'TEST_LOG_DIR', 'TEST_COMPOSE_PROJECT')
+    key: os.environ[key] for key in ('CONTAINER_HOST', 'TMPDIR', 'TEST_IMAGE', 'TEST_LOG_DIR', 'TEST_COMPOSE_PROJECT',
+                                'PODMAN_COMPOSE_NAME_SEPARATOR_COMPAT')
     if key in os.environ}}
 for item in ARGS:
     if item.endswith('/compose.runtime.json'):
@@ -578,6 +579,11 @@ class FlowTests(RuntimeCase):
                 self.assertEqual([call['args'] for call in builds], [['--build-only'], ['--config-ro-only']])
                 for call in builds:
                     self.assertTrue(call['env']['TMPDIR'].startswith(f'{world.root}/'), call)
+                runs = [call for call in world.calls if call['args'][:1] == ['compose'] and 'run' in call['args']]
+                self.assertEqual(len(runs), 3)
+                for call in runs:  # 名前の区切りを変える設定（.env など）を読ませない（#442）
+                    self.assertIn('--env-file /dev/null', ' '.join(call['args']))
+                    self.assertEqual(call['env'].get('PODMAN_COMPOSE_NAME_SEPARATOR_COMPAT'), 'false')
                 self.assertEqual((world.results / 'cleanup.log').read_text(encoding='utf-8').splitlines()[-1],
                                  '後始末の終わり')
 
@@ -977,6 +983,33 @@ resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))''', last=1)
                 self.assertRegex(world.summary, '(?m)^- 後始末の終了コード: 1$')
                 self.assertEqual(len(world.podman('network', 'rm')), 2)
                 self.assert_gone(world)
+
+    def test_cleanup_log_failure_does_not_stop_podman(self):
+        # 書けなくなった後も出力を読み続ける。読む側が居なくなると、消している途中の podman も、後始末をしている
+        # スクリプトも、出力を書く所で SIGPIPE で終わる（#445）
+        world = World(self)
+        world.rule('network rm', f'''
+with open(2, 'wb', closefd=False) as err:
+    for _ in range({FILE_LIMIT // 512}):
+        err.write(b'x' * 1023 + b'\\n')''', last=1)
+        world.go()
+        self.assert_result(world, 1, 1)
+        self.assertEqual(len(world.podman('network', 'rm')), 2)
+        self.assertNotIn('残った', world.summary)
+        self.assert_gone(world)
+
+    def test_cleanup_log_end_is_not_forged(self):
+        # 終わりの行と同じ字が podman の出力に在り、その後に書けなくなり、出力をつかんだ子孫が残る（#445）
+        world = World(self)
+        world.rule('network rm', f'''
+os.write(2, '後始末の終わり'.encode() + b'\\n')
+os.write(2, b'x' * {FILE_LIMIT + 4096} + b'\\n')
+hold()''', last=1)
+        world.go()
+        self.assertEqual(len(world.children('hold')), 1)
+        self.assertIn('後始末の終わり\n', (world.results / 'cleanup.log').read_text(encoding='utf-8'))
+        self.assert_result(world, 1, 1)
+        self.assert_gone(world)
 
 
 class UnstartedPhaseTests(RuntimeCase):

@@ -82,7 +82,8 @@ leftovers=()    # 後始末で残ったもの
 compose=()
 # C3C_CLAUDE_PROJECT_DIR_NAME: launcher が PROJECT_NAME から渡す記録の置き場の名前の代わり（#241。entrypoint が検証する）
 clean_env=(env -i "HOME=$HOME" "PATH=$PATH" "TMPDIR=/tmp"
-  "PODMAN_COMPOSE_PROVIDER=${PODMAN_COMPOSE_PROVIDER:-podman-compose}" "C3C_CLAUDE_PROJECT_DIR_NAME=c3c-runtime-test")
+  "PODMAN_COMPOSE_PROVIDER=${PODMAN_COMPOSE_PROVIDER:-podman-compose}" PODMAN_COMPOSE_NAME_SEPARATOR_COMPAT=false
+  "C3C_CLAUDE_PROJECT_DIR_NAME=c3c-runtime-test")
 if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then clean_env+=("XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"); fi
 
 # 待つ時間は /proc/uptime で数える（SECONDS と EPOCHREALTIME は、機械の時計が直されると飛ぶ）。
@@ -248,18 +249,24 @@ remove_root() {
   fi
 }
 
-# 後始末のログ $1 を書く側。途中で 1 度でも書けなければ、そこで書くのをやめ、残りを読み捨てて（消す側を止めない）、
-# rc 1 で終わる。消す側が直接ファイルに書くと、途中の podman だけが書けなかったことに気づけない（#445）。
+# 後始末のログ $1 を書く側。終わりの印 $2 まで全部書けたときだけ rc 0。1 度でも書けなければ、そこで書くのをやめ、
+# 残りを読み捨てて（消す側を止めない）、rc 1 で終わる。消す側が直接ファイルに書くと、途中の podman だけが書けなかった
+# ことに気づけない（#445）。出力をつかんだ子孫が残ると、読む側に終わりが来ないので、印で終わる。
 # shellcheck disable=SC2317,SC2329 # finish() から呼ぶ。
-write_log() { exec > /dev/null; cat > "$1" || { cat; return 1; }; }
-# 書く側（PID $1）が、終わりの行までログ $2 に書いたことを確かめる。書けなかったか、確かめられなければ rc 1。
-# 順に書くので、終わりの行が在れば、その前も全部在る。出力をつかんだ子孫が残ると書く側は終わらないので、終わりは待たない。
+write_log() {
+  local rc=0
+  exec > /dev/null
+  LC_ALL=C sed -u "/$2\$/{s//$LOG_END/;q5}" > "$1" || rc=$?
+  if [[ "$rc" == 5 ]]; then return 0; fi
+  LC_ALL=C sed -n -u "/$2\$/q"
+  return 1
+}
+# 書く側（PID $1）が、終わりの印まで書いて終わったことを、終了コードで確かめる。確かめられなければ rc 1。
 # shellcheck disable=SC2317,SC2329 # finish() から呼ぶ。
 log_written() {
   local n
   for ((n = 0; n < 25; n++)); do
     if ! kill -0 "$1" 2>/dev/null; then wait "$1"; return; fi
-    if [[ -f "$2" ]] && grep -aqxF -- "$LOG_END" "$2"; then return 0; fi
     sleep 0.2
   done
   return 1
@@ -286,7 +293,7 @@ summary_text() {
 # $1 はスクリプトの終了コード。呼ぶ前に INT・TERM・HUP を無視にしておく。
 # shellcheck disable=SC2317,SC2329 # EXIT trap から間接的に呼び出す。
 finish() {
-  local rc=$1 cleanup='not run（何も作っていない）' log_rc=0 name summary writer
+  local rc=$1 cleanup='not run（何も作っていない）' log_rc=0 name summary writer end_mark
   trap - EXIT
   set +e
   if [[ "$first_rc" != 0 ]]; then rc=$first_rc; fi
@@ -296,7 +303,9 @@ finish() {
   fi
   if [[ -n "$root" ]]; then
     # ログを書けなくても、後始末は最後まで行う。
-    exec 3> >(write_log "$results/cleanup.log")
+    # 終わりの印には、この実行の乱数を足す。決まった字だけだと、同じ字が podman の出力に在るとき、途中で終わったとみなす。
+    end_mark="$LOG_END $nonce"
+    exec 3> >(write_log "$results/cleanup.log" "$end_mark")
     writer=$!
     if [[ "$lingering" == 1 ]]; then
       leftovers+=("段のプロセス（終わったと確かめられない）。動いている間は消せないので、名前が $run_id で始まるコンテナ・ネットワーク・イメージと、$root も消していない")
@@ -305,9 +314,9 @@ finish() {
       remove_root >&3 2>&3
     fi
     for name in "${leftovers[@]}"; do printf '残った: %s\n' "$name" >&3 || log_rc=1; done
-    printf '%s\n' "$LOG_END" >&3 || log_rc=1
+    printf '%s\n' "$end_mark" >&3 || log_rc=1
     exec 3>&-
-    log_written "$writer" "$results/cleanup.log" || log_rc=1
+    log_written "$writer" || log_rc=1
     cleanup=0
     if [[ "${#leftovers[@]}" != 0 || "$log_rc" != 0 ]]; then
       cleanup=1
@@ -523,8 +532,9 @@ config = {"services": {"claude-auth-workspace": {
 }}}
 Path(root, "compose.runtime.json").write_text(json.dumps(config))
 PYTHON
+# .env は環境変数より優先され、compose が作る名前を変えうるので、読ませない（後始末は、決まった名前を見る。#442）。
 compose=("${clean_env[@]}" podman compose -f "$SCRIPT_DIR/compose.yml" -f "$SCRIPT_DIR/tests/compose.runtime-userns.yml"
-  -f "$root/compose.runtime.json" -p "$run_id" --in-pod false)
+  -f "$root/compose.runtime.json" -p "$run_id" --in-pod false --env-file /dev/null)
 run_phase control-before 2m "${compose[@]}" run --rm -T --name "$run_id-control-before" \
   claude-auth-workspace python3 /runtime-probe/bin/claude --control-before
 protected_rc=0

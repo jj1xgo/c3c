@@ -898,12 +898,13 @@ config_ro_ask() {
 
 # 設定の保護の試験が使う名前（compose の project $1 のコンテナとネットワーク、別名 $2）が空いていることを見る。
 # podman-compose の down は、project の印の付いたネットワークを名前によらず全部と、compose.yml のサービスから作る名前の
-# コンテナを印を見ずに消すので、この試験が作らない名前でも、在れば空いていないとする（#442）。
+# コンテナを印を見ずに消すので、この試験が作らない名前でも、在れば空いていないとする（#442）。名前の区切りは、provider の
+# 設定で _ か - になるので、両方を見る。
 # 始める前と、片付けた後に使う。podman-compose の down は、中の podman が失敗しても終了コード 0 で終わるので、
 # 残っていないことは、ここで見る（#377）。在るものと、確かめられないものを出し、1 つでもあれば rc 1。
 config_ro_names_free() {
   local failed=0 rc ids_only=$'^[0-9a-f]{64}(\n[0-9a-f]{64})*$'
-  local name='[a-zA-Z0-9][a-zA-Z0-9_.-]*' by_name="${1}_claude-auth-workspace_1"
+  local name='[a-zA-Z0-9][a-zA-Z0-9_.-]*' by_name
   local names_only="^${name}("$'\n'"${name})*\$"
   if ! config_ro_ask ps -aq --no-trunc --filter "label=io.podman.compose.project=$1"; then
     echo "project $1 のコンテナの一覧を取れません。"; failed=1
@@ -913,12 +914,14 @@ config_ro_names_free() {
   elif [[ -n "$config_ro_answer" ]]; then
     echo "project $1 のコンテナが在ります: ${config_ro_answer//$'\n'/ }"; failed=1
   fi
-  podman container exists "$by_name" && rc=0 || rc=$?
-  if [[ "$rc" -eq 0 ]]; then
-    echo "コンテナ ${by_name} が在ります。"; failed=1
-  elif [[ "$rc" -ne 1 ]]; then
-    echo "コンテナ ${by_name} が在るか、確かめられません（podman container exists の終了コード ${rc}）。"; failed=1
-  fi
+  for by_name in "${1}_claude-auth-workspace_1" "${1}-claude-auth-workspace-1"; do
+    podman container exists "$by_name" && rc=0 || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      echo "コンテナ ${by_name} が在ります。"; failed=1
+    elif [[ "$rc" -ne 1 ]]; then
+      echo "コンテナ ${by_name} が在るか、確かめられません（podman container exists の終了コード ${rc}）。"; failed=1
+    fi
+  done
   if ! config_ro_ask network ls -q --filter "label=io.podman.compose.project=$1"; then
     echo "project $1 のネットワークの一覧を取れません。"; failed=1
   elif [[ -n "$config_ro_answer" && ! "$config_ro_answer" =~ $names_only ]]; then
@@ -989,7 +992,16 @@ run_config_ro_tests() {
     fi
     proj="claude-test-config-ro-${project_hash:0:16}"
   fi
-  local compose_args=(-f "${SCRIPT_DIR}/compose.yml")
+  # 空きを確かめる名前と、compose が作る・消す名前がずれないように、名前を変えうる podman-compose の設定を渡さない（#442）。
+  # 設定は、PODMAN_COMPOSE_ で始まる環境変数（provider の指定と警告の表示のほか）と .env から入り、.env のほうが勝つ。
+  # 区切りは、containers.conf の [engine] env からも入らないように、値を決めて渡す。外した環境変数は、全体実行で後に続く
+  # ランチャーの試験にも渡らない（使わないので、戻さない）。
+  local setting
+  for setting in "${!PODMAN_COMPOSE_@}"; do
+    case "$setting" in PODMAN_COMPOSE_PROVIDER | PODMAN_COMPOSE_WARNING_LOGS) ;; *) unset "$setting" ;; esac
+  done
+  local -x PODMAN_COMPOSE_NAME_SEPARATOR_COMPAT=false
+  local compose_args=(--env-file /dev/null -f "${SCRIPT_DIR}/compose.yml")
   if [[ "${TEST_RUNTIME_USERNS:-}" == 1 ]]; then
     compose_args+=(-f "${SCRIPT_DIR}/tests/compose.runtime-userns.yml")
   fi

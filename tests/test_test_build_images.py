@@ -755,6 +755,7 @@ if [[ -e "${DOWN_STATE:-}" ]]; then
   if [[ -n "${AFTER_NET_RC+x}" ]]; then NET_RC=$AFTER_NET_RC; fi
   if [[ -n "${AFTER_NETS+x}" ]]; then NETS=$AFTER_NETS; fi
   if [[ -n "${AFTER_NAMED_RC+x}" ]]; then NAMED_RC=$AFTER_NAMED_RC; fi
+  if [[ -n "${AFTER_DASHED_RC+x}" ]]; then DASHED_RC=$AFTER_DASHED_RC; fi
 fi
 case "$1 ${2:-}" in
   "image exists")
@@ -779,8 +780,11 @@ case "$1 ${2:-}" in
     if [[ -n "${NETS_RAW+x}" ]]; then printf '%b' "$NETS_RAW"; else say "${NETS:-}"; fi
     exit "${NETS_RC:-0}" ;;
   "container exists")
-    [[ "$3" == *_claude-auth-workspace_1 ]] || exit 99
-    exit "${NAMED_RC:-1}" ;;
+    case "$3" in
+      *_claude-auth-workspace_1) exit "${NAMED_RC:-1}" ;;
+      *-claude-auth-workspace-1) exit "${DASHED_RC:-1}" ;;
+    esac
+    exit 99 ;;
   tag\ *)
     [[ "${TAG_RC:-1}" != 0 ]] || : >"$ALIAS_STATE"
     exit "${TAG_RC:-1}" ;;
@@ -788,6 +792,8 @@ case "$1 ${2:-}" in
     [[ "${UNTAG_RC:-0}" != 0 ]] || rm -f -- "$ALIAS_STATE"
     exit "${UNTAG_RC:-0}" ;;
   compose\ *)
+    for name in $(compgen -e PODMAN_COMPOSE_); do printf '%s=%s ' "$name" "${!name}"; done >>"$COMPOSE_ENV"
+    printf '\n' >>"$COMPOSE_ENV"
     [[ "${*: -1}" == down ]] || exit 0
     : >"$DOWN_STATE"
     exit "${DOWN_RC:-0}" ;;
@@ -811,13 +817,14 @@ class ConfigRoCase(FakePodmanCase):
         self.check_args = self.work / 'check-args'
         self.alias = self.work / 'alias'
         self.down = self.work / 'down'
+        self.compose_env = self.work / 'compose-env'
         self.log_out = self.work / 'log'
         self.tmp = self.work / 't'
         self.tmp.mkdir()
 
     def reset(self, alias=False):
         """記録を空にし、別名が先に在るかを決める。"""
-        for path in (self.checks, self.check_args, self.log_out, self.calls_file):
+        for path in (self.checks, self.check_args, self.log_out, self.calls_file, self.compose_env):
             path.write_text('', encoding='utf-8')
         self.down.unlink(missing_ok=True)
         self.alias.unlink(missing_ok=True)
@@ -827,7 +834,8 @@ class ConfigRoCase(FakePodmanCase):
     def run_script(self, script, *argv, **extra):
         extra = dict({'TMPDIR': self.tmp}, **extra)
         return self.run_bash('-c', script, '_', *argv, LOG_OUT=self.log_out, CHECKS=self.checks,
-                             CHECK_ARGS=self.check_args, ALIAS_STATE=self.alias, DOWN_STATE=self.down, **extra)
+                             CHECK_ARGS=self.check_args, ALIAS_STATE=self.alias, DOWN_STATE=self.down,
+                             COMPOSE_ENV=self.compose_env, **extra)
 
     def run_tests(self, own=OWN, image_name='localhost/x:a', override='', alias=False, **extra):
         self.reset(alias)
@@ -903,7 +911,9 @@ class ConfigRoProjectTests(ConfigRoCase):
                       ({'NETS_RAW': 'one'}, 'ネットワークの一覧を取れません'),
                       ({'NETS_RC': 125}, 'ネットワークの一覧を取れません'),
                       ({'NAMED_RC': 0}, f'{name}_claude-auth-workspace_1'),
-                      ({'NAMED_RC': 125}, f'{name}_claude-auth-workspace_1 が在るか、確かめられません')]
+                      ({'NAMED_RC': 125}, f'{name}_claude-auth-workspace_1 が在るか、確かめられません'),
+                      ({'DASHED_RC': 0}, f'{name}-claude-auth-workspace-1'),
+                      ({'DASHED_RC': 125}, f'{name}-claude-auth-workspace-1 が在るか、確かめられません')]
             for case, shown in cases:
                 with self.subTest(project=project, case=case):
                     self.run_tests(TAG_RC=0, **extra, **case)
@@ -1020,7 +1030,7 @@ class ConfigRoProjectTests(ConfigRoCase):
         for case, failed in (({}, []), ({'DOWN_RC': 1}, [down]), ({'UNTAG_RC': 125}, [alias, names]),
                              ({'AFTER_LEFT': A64}, [names]), ({'AFTER_LEFT_RAW': r'\n'}, [names]),
                              ({'AFTER_NET_RC': 0}, [names]), ({'AFTER_NETS': 'p1_archive'}, [names]),
-                             ({'AFTER_NAMED_RC': 0}, [names])):
+                             ({'AFTER_NAMED_RC': 0}, [names]), ({'AFTER_DASHED_RC': 0}, [names])):
             with self.subTest(case=case):
                 count, results = self.run_with_real_check(**case)
                 self.assertEqual(count, base_count + len(failed))
@@ -1030,6 +1040,18 @@ class ConfigRoProjectTests(ConfigRoCase):
                 for pattern in (r'tag ', r'compose .* run ', r'compose .* down$', r'untag ', r'ps -aq ',
                                 r'network exists ', r'image exists '):
                     self.assertTrue(any(re.match(pattern, line) for line in rest), (pattern, calls))
+
+    def test_compose_names_are_fixed(self):
+        # 名前の区切りを変える設定（環境変数と .env）が compose に届くと、空きを見た名前と、作る・消す名前がずれる（#442）
+        self.run_with_real_check(PODMAN_COMPOSE_NAME_SEPARATOR_COMPAT='true', PODMAN_COMPOSE_PROVIDER='p',
+                                 PODMAN_COMPOSE_DOCKER_COMPOSE_COMPAT='true', PODMAN_COMPOSE_default_net_name_compat='1')
+        calls = [line for line in self.calls_file.read_text(encoding='utf-8').splitlines()
+                 if line.startswith('compose ')]
+        self.assertTrue(any(' run ' in line for line in calls) and calls[-1].endswith(' down'), calls)
+        for line in calls:
+            self.assertIn(' --env-file /dev/null ', line)
+        self.assertEqual([set(line.split()) for line in self.compose_env.read_text(encoding='utf-8').splitlines()],
+                         [{'PODMAN_COMPOSE_NAME_SEPARATOR_COMPAT=false', 'PODMAN_COMPOSE_PROVIDER=p'}] * len(calls))
 
     def test_project_override(self):
         self.run_tests(TEST_COMPOSE_PROJECT='p1')

@@ -10,7 +10,9 @@ import re
 import shlex
 import shutil
 import stat
+import subprocess
 import unittest
+from pathlib import Path
 
 from test_c3c_launch import REPO, RwLaunchCase
 
@@ -450,6 +452,30 @@ class BuildContextTests(OwnPlacesCase):
                     for name in ('real-dir', 'newline-name', 'snapshot.json'):
                         self.assertNotIn(name, out)
                     self.assertEqual(self.shape(self.outside), before)
+
+    def test_snapshots_keep_ls_order(self):
+        # 新しい順。同じ時刻なら、親の名前でなく、ファイルのパスの順（ls -t と同じ）。C では '-' が '/' より前なので、2 つの順が逆になる
+        result, out = self.run_out('-b', str(self.proj))
+        self.assertEqual(result.returncode, 0, out)
+        valid = (self.stage / 'github-meta.json').read_bytes()
+        (self.bin / 'curl').write_text('#!/bin/sh\nexit 22\n')
+        short, long = 'demo-12345678', 'demo-12345678-fedcba98'
+        for age, first in ((0, long), (100, short)):    # long が、short と同じ時刻か、short より古い
+            with self.subTest(age=age):
+                self.reset()
+                bodies = {}
+                for count, (name, when) in enumerate(((short, 2_000_000_000), (long, 2_000_000_000 - age)), 1):
+                    path = self.stages / name / 'github-meta.json'
+                    path.parent.mkdir(parents=True)
+                    bodies[path] = valid + b'\n' * count
+                    path.write_bytes(bodies[path])
+                    os.utime(path, (when, when))
+                listed = subprocess.run(['ls', '-t', *map(str, bodies)], env={**os.environ, 'LC_ALL': 'C'},
+                                        capture_output=True, text=True, check=True).stdout.splitlines()
+                self.assertEqual(Path(listed[0]).parent.name, first)
+                result, out = self.run_out('-b', str(self.proj), env_extra={'LC_ALL': 'C'})
+                self.assertEqual(result.returncode, 0, out)
+                self.assertEqual((self.stage / 'github-meta.json').read_bytes(), bodies[Path(listed[0])])
 
 
 GUARD_BODY = re.compile(r'^guard_checkout_files\(\) \{\n.*?^\}\n', re.M | re.S)

@@ -4101,9 +4101,9 @@ stage_build_context() {
     fi
     path+=/github-meta.json
     [[ -f "$path" ]] || continue
-    # 新しい順に差し込む。同じ時刻なら、名前の順のまま
+    # 新しい順に差し込む。同じ時刻なら、ファイルのパスの順（ls -t と同じ。親の名前の順とは逆になることがある）
     for i in "${!candidates[@]}"; do
-      [[ "$path" -nt "${candidates[i]}" ]] || continue
+      [[ "$path" -nt "${candidates[i]}" || ( ! "$path" -ot "${candidates[i]}" && "$path" < "${candidates[i]}" ) ]] || continue
       candidates=("${candidates[@]:0:i}" "$path" "${candidates[@]:i}")
       continue 2
     done

@@ -335,6 +335,25 @@ class BuildContextTests(OwnPlacesCase):
             shim.chmod(0o755)
             self.each_operation(judge)
 
+    def test_place_without_search_permission_stops(self):
+        # 入れないディレクトリの中の名前は、-L も -e も偽になる。「まだ無い」と読まずに止める。
+        if os.geteuid() == 0:
+            self.skipTest('root は許可によらず入れる')
+        for name, path, fail in (('root', self.stages, OWN_FAIL), ('project', self.stage, '→ 結果: FAIL')):
+            for exists in ((False, True) if name == 'root' else (True,)):
+                with self.subTest(place=name, exists=exists):
+                    self.reset()
+                    (self.stage if exists else self.stages).mkdir(parents=True)
+                    path.chmod(0o600)
+
+                    def judge(args, result, out):
+                        self.judge_stop(f'{PLACE}（{path}）の中を確かめられません', fail)(args, result, out)
+                        self.assertEqual(out.count('の中を確かめられません'), 1, out)
+                    try:
+                        self.each_operation(judge)
+                    finally:
+                        path.chmod(0o700)
+
     def test_ordinary_place_passes(self):
         def judge(_args, result, out):
             self.assertEqual(result.returncode, 0, out)
@@ -398,6 +417,7 @@ class BuildContextTests(OwnPlacesCase):
         snapshot(self.outside / 'dir' / 'github-meta.json', new)
         (self.stages / 'dir-link').symlink_to(self.outside / 'dir')
         (self.stages / 'dir-dangling').symlink_to(self.outside / 'nowhere')
+        (self.stages / 'control-\x1bname').symlink_to(self.outside / 'dir')    # 制御文字は ? に替えて出す
         snapshot(self.outside / 'snapshots' / 'snapshot.json', new)
         snapshot(self.proj / 'snapshot.json', new)
         (self.stages / 'dir-target').mkdir()
@@ -425,7 +445,7 @@ class BuildContextTests(OwnPlacesCase):
                     else:
                         self.assertEqual(result.returncode, 1, out)
                         self.assertFalse(os.path.lexists(own))
-                    for name in ('file-link', 'file-dangling', 'dir-link', 'dir-dangling', 'dir-target'):
+                    for name in ('file-link', 'file-dangling', 'dir-link', 'dir-dangling', 'dir-target', 'control-?name'):
                         self.assertIn(SKIP_SNAPSHOT.format(self.stages / name), out)
                     for name in ('real-dir', 'newline-name', 'snapshot.json'):
                         self.assertNotIn(name, out)

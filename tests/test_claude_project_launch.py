@@ -1229,7 +1229,7 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
                             if part == 'claude-project':
                                 stores = {'mcp': self.store}
                                 if kind == 'link':
-                                    self.put_record(outside / f'{self.project_name()}.json', 'file', texts['claude'], outside)
+                                    stores['claude'] = self.store
                             else:
                                 stores = {'mcp': outside, 'claude': outside} if kind == 'link' else {}
                                 if kind == 'link':
@@ -1248,6 +1248,32 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
                                 self.assertNotIn(self.LEFTOVER, out)
                             self.assertEqual(self.outside_tree(outside), before)
 
+    def test_store_without_search_permission_stops(self):
+        # 入れないディレクトリの中の名前は、-L も -e も偽になる。「まだ無い」と読まずに止める。
+        if os.geteuid() == 0:
+            self.skipTest('root は許可によらず入れる')
+        self.quiet_check()
+        self.use_project()
+        needle = f"ERROR: 承認の記録の置き場（{self.store / 'claude-project'}）の中を確かめられません。"
+        for part in ('state', 'mcp-approvals', 'claude-project'):
+            for args in ((), ('-b',), ('--check', str(self.proj)), ('--check',)):
+                if part == 'state' and args[:1] != ('--check',):
+                    continue    # 起動は、台帳に書く前に、置き場の許可を 700 に直す
+                with self.subTest(part=part, args=args):
+                    self.reset_store()
+                    (self.store / 'claude-project').mkdir(parents=True)
+                    place = {'state': self.store.parent, 'mcp-approvals': self.store}.get(part, self.store / part)
+                    place.chmod(0o600)
+                    try:
+                        result, out = self.run_out(*(args if '--check' in args else (*args, str(self.proj))))
+                    finally:
+                        place.chmod(0o700)
+                    self.assertEqual(result.returncode, 1, out)
+                    self.assertEqual(out.count(needle), 1, out)
+                    self.assertEqual(self.main_runs(), [])
+                    if '--check' in args:
+                        self.assertIn('c3c が自分で使う場所: FAIL', out)
+
     def test_check_reports_leftover_codex_record(self):
         # mcp-approvals が実体のディレクトリなら、v21 までの codex は、種類によらず 1 行で知らせる。
         for claude_step in (None, 'file'):
@@ -1264,8 +1290,10 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
                         codex.mkdir()
                     else:
                         codex.symlink_to(outside if kind == 'link' else self.root / 'nowhere')
-                    _result, out = self.run_out('--check')
+                    result, out = self.run_out('--check')
                     self.assertEqual(out.count(self.LEFTOVER), 1, out)
+                    if claude_step:
+                        self.assertEqual(result.returncode, 1, out)
 
 
 class CheckTests(ClaudeProjectLaunchCase):

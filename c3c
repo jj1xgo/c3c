@@ -3621,7 +3621,18 @@ real_dir_or_absent() {
   [[ ! -L "$1" ]] && dir_or_absent "$1"
 }
 
+# ディレクトリ $1 の中の名前の種類を確かめられるか。$1（無ければ、在る所まで遡った親）が、入る権限（x）の無いディレクトリなら
+# rc 1。その中の名前は、在っても -L・-e・-d が全部偽になり、「まだ無い」と区別できないため。
+names_visible() {
+  local path="$1"
+  while [[ "$path" == /?* && ! -e "$path" && ! -L "$path" ]]; do
+    path="${path%/*}"
+  done
+  [[ ! -d "${path:-/}" || -x "${path:-/}" ]]
+}
+
 # 承認の記録の置き場の途中の 2 段（mcp-approvals、その下の claude-project）が、symlink か、ディレクトリでなければ止める。
+# 入る権限が無くて、2 段か記録の種類を確かめられないときも止める。
 # 先がどこか、先が在るかは比べない。どのプロジェクトにも共通の場所なので、この設定を使わないプロジェクトでも止める。
 # 起動では確認の画面より前、--check では run_check_mode() の初めに 1 回呼ぶ（check_one_project() では呼ばない）。
 # 確かめた後、記録を読み書きするまでの間の差し替えは見つけない。
@@ -3632,6 +3643,9 @@ guard_approval_store() {
     guard_fail "ERROR: 承認の記録の置き場の途中（$path）が symlink か、ディレクトリではありません。取り除いてください（記録は、次の起動で確認してから作り直します。残すなら、symlink の先のディレクトリをこの場所へ移します）。起動を中止します。"
     return 1
   done
+  names_visible "$path" && return 0
+  guard_fail "ERROR: 承認の記録の置き場（$path）の中を確かめられません。このディレクトリと、そこまでの途中のディレクトリに入る権限（x）が在るかを確かめてください。起動を中止します。"
+  return 1
 }
 
 # このプロジェクトの承認の記録が symlink なら、使わないと知らせる（止めない。使わないのは approval_record_usable()）。設定を
@@ -3681,17 +3695,23 @@ guard_checkout_files() {
 }
 
 # ビルドの材料の置き場の親（.build-context）が、symlink か、ディレクトリでなければ止める。先がどこか、先が在るかは比べない。
+# 入る権限が無くて、中の名前の種類を確かめられないときも止める。
 # 全プロジェクトに共通の場所なので、guard_approval_store() と同じく、--check では run_check_mode() の初めに 1 回呼ぶ
 # （check_one_project() では呼ばない）。
 guard_build_context_root() {
-  real_dir_or_absent "$RUN_DIR/.build-context" && return 0
-  guard_fail "ERROR: ビルドの材料の置き場（$RUN_DIR/.build-context）が symlink か、ディレクトリではありません。取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
+  if ! real_dir_or_absent "$RUN_DIR/.build-context"; then
+    guard_fail "ERROR: ビルドの材料の置き場（$RUN_DIR/.build-context）が symlink か、ディレクトリではありません。取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
+    return 1
+  fi
+  names_visible "$RUN_DIR/.build-context" && return 0
+  guard_fail "ERROR: ビルドの材料の置き場（$RUN_DIR/.build-context）の中を確かめられません。このディレクトリに入る権限（x）が在るかを確かめてください。起動を中止します。"
   return 1
 }
 
 # このプロジェクトのビルドの材料の置き場と、その直下を見る。c3c が直下に置くのは通常ファイルだけなので、ほかの種類
 # （symlink・ディレクトリ・FIFO など）が在れば止める。-ignore_readdir_race は、同じプロジェクトの別の起動が、読んでいる間に
-# 一時ファイルを消しても失敗にしないため。親が symlink なら、先の中は見ない（guard_build_context_root() が知らせる）。両モードで呼ぶ。
+# 一時ファイルを消しても失敗にしないため。親が symlink なら、先の中は見ない（guard_build_context_root() が知らせる）。
+# 親に入る権限が無いときも、-d が偽になって何も見ない（同じ）。両モードで呼ぶ。
 guard_build_context_dir() {
   local path
   [[ ! -L "$RUN_DIR/.build-context" ]] || return 0
@@ -3700,7 +3720,7 @@ guard_build_context_dir() {
     return 1
   fi
   [[ -d "$BUILD_CONTEXT_DIR" ]] || return 0
-  if ! path=$(find "$BUILD_CONTEXT_DIR" -ignore_readdir_race -mindepth 1 -maxdepth 1 ! -type f -print -quit 2>/dev/null); then
+  if ! names_visible "$BUILD_CONTEXT_DIR" || ! path=$(find "$BUILD_CONTEXT_DIR" -ignore_readdir_race -mindepth 1 -maxdepth 1 ! -type f -print -quit 2>/dev/null); then
     guard_fail "ERROR: ビルドの材料の置き場（$BUILD_CONTEXT_DIR）の中を確かめられません。権限と、PATH の find が GNU findutils のものかを確かめてください。起動を中止します。"
     return 1
   fi
@@ -4069,7 +4089,7 @@ stage_build_context() {
   for path in "$RUN_DIR"/.build-context/*; do
     [[ "$path" != "$BUILD_CONTEXT_DIR" && "$path" != *$'\n'* ]] || continue
     if [[ -L "$path" || ( -d "$path" && -L "$path/github-meta.json" ) ]]; then
-      echo "WARNING: GitHub meta スナップショット $path/github-meta.json は、symlink を通るので使いません。symlink を取り除いてください（そのプロジェクトの次のビルドで作り直します）" >&2
+      guard_warn "WARNING: GitHub meta スナップショット $path/github-meta.json は、symlink を通るので使いません。symlink を取り除いてください（そのプロジェクトの次のビルドで作り直します）"
       continue
     fi
     path+=/github-meta.json

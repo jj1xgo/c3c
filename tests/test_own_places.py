@@ -6,12 +6,13 @@
 """
 
 import os
+import re
 import shlex
 import shutil
 import stat
 import unittest
 
-from test_c3c_launch import RwLaunchCase
+from test_c3c_launch import REPO, RwLaunchCase
 
 NOTICE = '起動台帳 {} が symlink か、通常ファイルではありません。'
 OWN_FAIL = 'c3c が自分で使う場所: FAIL'
@@ -429,6 +430,113 @@ class BuildContextTests(OwnPlacesCase):
                     for name in ('real-dir', 'newline-name', 'snapshot.json'):
                         self.assertNotIn(name, out)
                     self.assertEqual(self.shape(self.outside), before)
+
+
+GUARD_BODY = re.compile(r'^guard_checkout_files\(\) \{\n.*?^\}\n', re.M | re.S)
+
+
+def read_sources():
+    """(c3c の本文, compose*.yml の本文をつないだもの)。"""
+    return (REPO / 'c3c').read_text(), ''.join(path.read_text() for path in sorted(REPO.glob('compose*.yml')))
+
+
+def listed_names(c3c_text):
+    """guard_checkout_files() が見る名前の並び。"""
+    body = ''.join(GUARD_BODY.findall(c3c_text))
+    found = re.search(r'\bfor name in (.*?); do\n', body, re.S)
+    return found.group(1).replace('\\\n', ' ').split() if found else []
+
+
+def used_names(c3c_text, compose_text):
+    """c3c と compose*.yml が使う、checkout 直下の固定のファイルの名前。guard_checkout_files() の一覧は見ない。
+
+    empty.gitconfig は guard_gitconfig_file() が種類を見るので除く。"""
+    text = re.sub(r'^[ \t]*#.*\n', '', GUARD_BODY.sub('', c3c_text), flags=re.M)
+    names = set(re.findall(r'\$\{?RUN_DIR\}?"?/([A-Za-z0-9][\w.-]*)', text))
+    arms = re.search(r'^resolve_asset_source\(\) \{\n.*?^  case "\$name" in\n(.*?)^  esac\n', text, re.M | re.S).group(1)
+    elsewhere = set()
+    for pattern, body in re.findall(r'^    ([^\n]*?)\)\n(.*?)^      ;;\n', arms, re.M | re.S):
+        (names if '"$RUN_DIR/$name"' in body else elsewhere).update(re.findall(r'[\w.-]+', pattern))
+    targets = re.search(r'^ASSET_HASH_TARGETS=\(\n(.*?)^\)\n', text, re.M | re.S).group(1).split()
+    names.update(name for name in targets if name not in elsewhere)
+    names.update(re.findall(r'\$\{C3C_DIR\}/([\w.-]+)', compose_text))
+    return names - {'empty.gitconfig'}
+
+
+class CheckoutFileTests(OwnPlacesCase):
+    """checkout の固定のファイルが symlink なら、使う前に止める。"""
+
+    NEEDLE = '固定のファイルが symlink です'
+
+    def test_list_covers_every_name_used(self):
+        c3c_text, compose_text = read_sources()
+        self.assertEqual(sorted(listed_names(c3c_text)), sorted(used_names(c3c_text, compose_text)))
+
+    def test_used_names_sees_each_route(self):
+        c3c_text, compose_text = read_sources()
+        self.assertNotIn('new.x', used_names(c3c_text, compose_text))
+        for case, old, new in (('RUN_DIR', None, 'cat "$RUN_DIR/new.x"\n'),
+                               ('resolve_asset_source', '    entrypoint.sh | init-firewall.sh |', '    new.x | entrypoint.sh | init-firewall.sh |'),
+                               ('ASSET_HASH_TARGETS', 'ASSET_HASH_TARGETS=(\n', 'ASSET_HASH_TARGETS=(\n  new.x\n')):
+            with self.subTest(case=case):
+                if old is None:
+                    changed = c3c_text + new
+                else:
+                    self.assertEqual(c3c_text.count(old), 1)
+                    changed = c3c_text.replace(old, new)
+                self.assertIn('new.x', used_names(changed, compose_text))
+        with self.subTest(case='compose'):
+            self.assertIn('new.x', used_names(c3c_text, compose_text + '      dockerfile: ${C3C_DIR}/new.x\n'))
+        with self.subTest(case='the list itself'):
+            changed = c3c_text + 'guard_checkout_files() {\n  [[ ! -L "$RUN_DIR/only-listed.x" ]]\n}\n'
+            self.assertNotIn('only-listed.x', used_names(changed, compose_text))
+
+    def test_symlinked_file_stops_before_use(self):
+        (self.proj / '.claude').mkdir()
+        (self.proj / '.claude' / 'settings.json').write_text('{"hooks": {}}')
+        marker = self.root / 'marker'
+        proj = str(self.proj)
+        for name in ('compose.yml', 'Dockerfile.claude', 'packages.txt', 'project-images.py', 'claude-project-audit.py'):
+            path = self.runner / name
+            body = path.read_bytes()
+            for kind in ('link', 'dangling'):
+                target = self.put(path, kind)
+                if target is not None:
+                    target.write_bytes(f'open({str(marker)!r}, "w").close()\n'.encode() if name.endswith('.py') else body)
+                before = self.shape(self.outside)
+                for args in ((proj,), ('-b', proj), ('--check',), ('--check', proj), ('--check', '--clean-missing')):
+                    with self.subTest(name=name, kind=kind, args=[arg for arg in args if arg != proj], targets=args.count(proj)):
+                        result, out = self.run_out(*args)
+                        self.assertEqual(result.returncode, 1, out)
+                        self.assertTrue(any(self.NEEDLE in line and str(path) in line for line in self.error_lines(out)), out)
+                        self.assertEqual(self.calls, [])
+                        self.assertFalse(marker.exists())
+                        self.assertNotIn('=== ', out)
+                        self.assertEqual(self.shape(self.outside), before)
+                marker.unlink(missing_ok=True)
+            self.remove(path)
+            path.write_bytes(body)
+
+    def test_all_symlinked_files_are_named_at_once(self):
+        paths = [self.runner / name for name in sorted(used_names(*read_sources()))]
+        self.assertEqual(len(paths), 27)
+        for path in paths:
+            self.put(path, 'dangling')
+        result, out = self.run_out('--check')
+        self.assertEqual(result.returncode, 1, out)
+        lines = [line for line in self.error_lines(out) if '固定のファイル' in line]
+        self.assertEqual(len(lines), 1, out)
+        named = re.search(r'（(.*?)）', lines[0]).group(1).split('、')
+        self.assertEqual(sorted(named), sorted(map(str, paths)))
+
+    def test_clean_ignores_symlinked_file(self):
+        for name in ('compose.yml', 'project-images.py'):
+            self.put(self.runner / name, 'dangling')
+        for args in ((str(self.proj),), ()):
+            with self.subTest(targets=len(args)):
+                result, out = self.run_out('--clean', *args)
+                self.assertEqual(result.returncode, 0, out)
+                self.assertNotIn(self.NEEDLE, out)
 
 
 if __name__ == '__main__':

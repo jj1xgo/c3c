@@ -173,7 +173,10 @@ clean_test_images() {
     if [ "$mark" = "$CHECKOUT_HASH" ]; then
       [[ "${#tags[@]}" -gt 0 ]] || tags=("$id")
       for tag in "${tags[@]}"; do
-        if remove_test_image "$tag" "$mark"; then removed=1; else status=1; fi
+        remove_test_image "$tag" "$mark" && rc=0 || rc=$?
+        if [[ "$rc" -eq 0 ]]; then removed=1; else status=1; fi
+        # 印を読めないか、変わったイメージは、ほかの名前も消さない（#443）。
+        if [[ "$rc" -eq 2 ]]; then break; fi
       done
       continue
     fi

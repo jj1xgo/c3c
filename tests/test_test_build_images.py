@@ -629,6 +629,22 @@ class CleanTests(FakePodmanCase):
                 self.assertEqual([args for args in self.calls() if args[0] == 'rmi'], [])
                 self.assertEqual(self.images(), images)
 
+    def test_clean_stops_after_one_broken_mark_in_list(self):
+        # 一覧の側でも、名前の 1 つで「消しません」と出したイメージの、ほかの名前を消さない。別のイメージは続けて消す（#443）
+        own = sha256(self.a)
+        for answer in (own + '\n\n', OTHER + '\n'):
+            with self.subTest(answer=answer):
+                self.calls_file.write_text('', encoding='utf-8')
+                # 1 回目は一覧の ID の印、2 回目が 1 つ目の名前の印
+                self.set_state({'1' * 64: made_by(self.a, 'localhost/one:latest', 'localhost/two:latest'),
+                                '2' * 64: made_by(self.a, 'localhost/more:latest')},
+                               raw_mark=answer, raw_mark_from=2, raw_mark_until=2)
+                result = self.run_clean(self.a)
+                self.assert_rc(result, 1)
+                self.assertIn('イメージ localhost/one:latest の印', result.stderr)
+                self.assertEqual([args[-1] for args in self.calls() if args[0] == 'rmi'], ['localhost/more:latest'])
+                self.assertEqual(sorted(self.images()), ['1' * 64])
+
     def test_clean_reports_rmi_failure(self):
         busy = self.name + '-neg1:latest'
         self.set_state({'1': made_by(self.a, self.name + ':latest'), '2': made_by(self.a, busy),

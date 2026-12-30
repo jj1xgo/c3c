@@ -23,7 +23,8 @@ MARK_PATH = 'io.c3c.test-checkout-path'
 OTHER = 'f' * 64
 
 # 状態は $FAKE_STATE の JSON、呼び出しは $FAKE_CALLS に 1 行 1 JSON。知らない形は rc 99 で落とす。
-# raw_mark があれば、印の照会の raw_mark_from 回目（既定は 1）から、その値を、改行を足さずにそのまま答える。
+# raw_mark があれば、印の照会の raw_mark_from 回目（既定は 1）から raw_mark_until 回目（既定は終わりまで）まで、その値を、
+# 改行を足さずにそのまま答える。
 FAKE_PODMAN = '#!' + sys.executable + r'''
 import json, os, sys
 args = sys.argv[1:]
@@ -92,7 +93,7 @@ if args[:3] == ['image', 'inspect', '--format'] and len(args) == 5:
             if key == 'io.c3c.test-checkout' and 'raw_mark' in state:
                 state['mark_calls'] = state.get('mark_calls', 0) + 1
                 save()
-                if state['mark_calls'] >= state.get('raw_mark_from', 1):
+                if state.get('raw_mark_from', 1) <= state['mark_calls'] <= state.get('raw_mark_until', 10 ** 9):
                     sys.stdout.write(state['raw_mark'])
                     sys.exit(0)
             print(images[image]['labels'].get(key, ''))
@@ -613,6 +614,21 @@ class CleanTests(FakePodmanCase):
                     self.assertEqual(self.images(), images)
                     self.assertRegex(result.stderr, '印を読めないので消しません|印か名前を読めません')
 
+    def test_clean_stops_after_one_broken_mark(self):
+        # 「消しません」と出したイメージを、続きの一覧で読み直せたからといって消さない（#443）
+        own = sha256(self.a)
+        for answer, call in ((own + '\n\n', 1), (own + '\n\n', 2), (OTHER + '\n', 2)):
+            with self.subTest(answer=answer, call=call):
+                self.calls_file.write_text('', encoding='utf-8')
+                images = {'1' * 64: made_by(self.a, self.name + ':latest', 'localhost/again:latest'),
+                          '2' * 64: made_by(self.a, 'localhost/more:latest')}
+                self.set_state(images, raw_mark=answer, raw_mark_from=call, raw_mark_until=call)
+                result = self.run_clean(self.a)
+                self.assert_rc(result, 1)
+                self.assertIn('消しません', result.stderr)
+                self.assertEqual([args for args in self.calls() if args[0] == 'rmi'], [])
+                self.assertEqual(self.images(), images)
+
     def test_clean_reports_rmi_failure(self):
         busy = self.name + '-neg1:latest'
         self.set_state({'1': made_by(self.a, self.name + ':latest'), '2': made_by(self.a, busy),
@@ -721,6 +737,8 @@ if [[ -e "${DOWN_STATE:-}" ]]; then
   if [[ -n "${AFTER_LEFT+x}" ]]; then LEFT=$AFTER_LEFT; fi
   if [[ -n "${AFTER_LEFT_RAW+x}" ]]; then LEFT_RAW=$AFTER_LEFT_RAW; fi
   if [[ -n "${AFTER_NET_RC+x}" ]]; then NET_RC=$AFTER_NET_RC; fi
+  if [[ -n "${AFTER_NETS+x}" ]]; then NETS=$AFTER_NETS; fi
+  if [[ -n "${AFTER_NAMED_RC+x}" ]]; then NAMED_RC=$AFTER_NAMED_RC; fi
 fi
 case "$1 ${2:-}" in
   "image exists")
@@ -740,6 +758,13 @@ case "$1 ${2:-}" in
     if [[ -n "${LEFT_RAW+x}" ]]; then printf '%b' "$LEFT_RAW"; else say "${LEFT:-}"; fi
     exit "${PS_RC:-0}" ;;
   "network exists") exit "${NET_RC:-1}" ;;
+  "network ls")
+    [[ "$*" == "network ls -q --filter label=io.podman.compose.project="* ]] || exit 99
+    if [[ -n "${NETS_RAW+x}" ]]; then printf '%b' "$NETS_RAW"; else say "${NETS:-}"; fi
+    exit "${NETS_RC:-0}" ;;
+  "container exists")
+    [[ "$3" == *_claude-auth-workspace_1 ]] || exit 99
+    exit "${NAMED_RC:-1}" ;;
   tag\ *)
     [[ "${TAG_RC:-1}" != 0 ]] || : >"$ALIAS_STATE"
     exit "${TAG_RC:-1}" ;;
@@ -808,9 +833,10 @@ class ConfigRoCase(FakePodmanCase):
         return self.run_script(extract_functions(self, *CONFIG_RO_FUNCTIONS) + f'{name} "$@"', *argv, **extra)
 
     def podman_calls(self):
-        """照会（image exists / inspect、ps -aq、network exists）を除いた呼び出し。"""
+        """照会（image exists / inspect、ps -aq、network exists / ls、container exists）を除いた呼び出し。"""
         return [line for line in self.calls_file.read_text(encoding='utf-8').splitlines()
-                if not line.startswith(('image exists ', 'image inspect ', 'ps -aq ', 'network exists '))]
+                if not line.startswith(('image exists ', 'image inspect ', 'ps -aq ', 'network exists ',
+                                        'network ls ', 'container exists '))]
 
     def failed_checks(self):
         lines = self.checks.read_text(encoding='utf-8').splitlines()
@@ -854,6 +880,14 @@ class ConfigRoProjectTests(ConfigRoCase):
                       ({'NET_RC': 0}, f'{name}_default'), ({'PS_RC': 125}, '一覧を取れません'),
                       ({'NET_RC': 125}, f'{name}_default が在るか、確かめられません'),
                       ({'DEST_EXISTS_RC': 125}, f'{alias} が在るか、確かめられません')]
+            # compose の down が、印か名前だけを見て消すもの（#442）
+            cases += [({'NETS': f'{name}_archive'}, f'{name}_archive'),
+                      ({'NETS': 'one\ntwo'}, 'one two'),
+                      ({'NETS_RAW': r'\n'}, 'ネットワークの一覧を取れません'),
+                      ({'NETS_RAW': 'one'}, 'ネットワークの一覧を取れません'),
+                      ({'NETS_RC': 125}, 'ネットワークの一覧を取れません'),
+                      ({'NAMED_RC': 0}, f'{name}_claude-auth-workspace_1'),
+                      ({'NAMED_RC': 125}, f'{name}_claude-auth-workspace_1 が在るか、確かめられません')]
             for case, shown in cases:
                 with self.subTest(project=project, case=case):
                     self.run_tests(TAG_RC=0, **extra, **case)
@@ -861,7 +895,8 @@ class ConfigRoProjectTests(ConfigRoCase):
                     lines = [line.strip() for line in log.splitlines()]
                     commands = [i for i, line in enumerate(lines) if line.startswith('podman ')]
                     self.assertEqual([lines[i] for i in commands],
-                                     ['podman rm -f <上に出たコンテナの ID>', f'podman network rm {name}_default',
+                                     ['podman rm -f <上に出たコンテナの ID か名前>',
+                                      'podman network rm <上に出たネットワークの名前>',
                                       f'podman untag {alias} {alias}'])
                     before = '\n'.join(lines[:commands[0]])
                     for text in (shown, '同じ podman の環境', '打たないでください'):
@@ -943,6 +978,16 @@ class ConfigRoProjectTests(ConfigRoCase):
         for text in (one, two):
             self.assertIn(text, log)
 
+    def test_odd_network_list_is_not_shown(self):
+        # 消すコマンドの案内と一緒に出すので、名前の形でない答えの中身は出さない
+        for raw in ('--force', 'one two', r'one\n\ntwo', r'one\0two', r'one\n--all'):
+            with self.subTest(raw=raw):
+                self.run_tests(TAG_RC=0, NETS_RAW=raw + r'\n')
+                log = self.assert_refused_before_use()
+                self.assertIn('ネットワークの一覧に、名前でない行が在ります', log)
+                for text in ('--force', 'one', '--all'):
+                    self.assertNotIn(text, log)
+
     def run_with_real_check(self, **extra):
         """本物の check と log で走らせ、(FAIL の数, 検査の名前 → 結果) を返す。"""
         result = self.run_tests(override=extract_functions(self, 'log', 'check'), LOG_FILE=self.log_out,
@@ -958,7 +1003,8 @@ class ConfigRoProjectTests(ConfigRoCase):
         down, alias, names = teardown
         for case, failed in (({}, []), ({'DOWN_RC': 1}, [down]), ({'UNTAG_RC': 125}, [alias, names]),
                              ({'AFTER_LEFT': A64}, [names]), ({'AFTER_LEFT_RAW': r'\n'}, [names]),
-                             ({'AFTER_NET_RC': 0}, [names])):
+                             ({'AFTER_NET_RC': 0}, [names]), ({'AFTER_NETS': 'p1_archive'}, [names]),
+                             ({'AFTER_NAMED_RC': 0}, [names])):
             with self.subTest(case=case):
                 count, results = self.run_with_real_check(**case)
                 self.assertEqual(count, base_count + len(failed))

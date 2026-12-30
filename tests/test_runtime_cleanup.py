@@ -353,6 +353,8 @@ class World:
         self.results = self.base / 'results'
         self.nonce = secrets.token_hex(8)
         self.root = Path('/tmp/claude-runtime.' + self.nonce)
+        # 先に在るものは、この試験のものではないので、終わりに消すものに入れない
+        case.assertFalse(os.path.lexists(self.root), self.root)
         case.addCleanup(self.remove, self.root)
         self.rules = []
         self.state = {'run': '', 'counts': {}, 'containers': {}, 'networks': {}, 'images': {},
@@ -401,12 +403,12 @@ class World:
     def container(self, id, name, project='', image=''):
         self.state['containers'][id] = {'name': name, 'project': project, 'image': image}
 
-    def start(self, *argv, stdout=None):
+    def start(self, *argv, stdout=None, stderr=None, env=()):
         for name, value in (('state.json', self.state), ('rules.json', self.rules)):
             (self.home / name).write_text(json.dumps(value), encoding='utf-8')
         (self.home / 'calls').touch()
         env = {'HOME': str(self.home), 'PATH': f'{self.bin}:/usr/local/bin:/usr/bin:/bin', 'LC_ALL': 'C.UTF-8',
-               'CONTAINER_HOST': 'unix:///nonexistent', 'RUNTIME_RESULTS_DIR': str(self.results)}
+               'CONTAINER_HOST': 'unix:///nonexistent', 'RUNTIME_RESULTS_DIR': str(self.results), **dict(env)}
 
         def prepare():
             # /dev/full を読み続けるような退行で、仮の置き場を埋めない
@@ -420,7 +422,8 @@ class World:
         with open(self.base / 'screen', 'wb') as screen:
             self.process = subprocess.Popen(
                 ['bash', 'tests/test-runtime.sh', *argv], cwd=self.checkout, env=env, start_new_session=True,
-                stdin=subprocess.DEVNULL, stdout=screen if stdout is None else stdout, stderr=screen,
+                stdin=subprocess.DEVNULL, stdout=screen if stdout is None else stdout,
+                stderr=screen if stderr is None else stderr,
                 preexec_fn=prepare)
         self.case.addCleanup(self.stop)
         return self
@@ -666,6 +669,38 @@ class FlowTests(RuntimeCase):
         self.assert_left(world, '段のプロセス')
         self.assertEqual(world.tags(), {BUILT: [f'localhost/{world.run}:latest']})
 
+    def test_leftover_child_with_odd_settings(self):
+        # 呼び出し元のファイル名の展開の設定で、残った子を見落とさない（#444）
+        for env in ({'SHELLOPTS': 'noglob'}, {'GLOBIGNORE': '/proc/*'}, {'BASHOPTS': 'failglob'}):
+            with self.subTest(env=env):
+                world = World(self)
+                world.rule('compose .* run .*-protected',
+                           'linger(option("--name"), RUN, wait=0.5, ready="ready", leader_gone=True); quit(6)')
+                world.start(env=env).finish()
+                self.assert_result(world, 6, 0)
+                self.assert_gone(world)
+
+    def test_group_alive(self):
+        text = (TESTS / 'test-runtime.sh').read_text(encoding='utf-8')
+        function = re.search(r'^group_alive\(\) \{\n.*?^\}$', text, re.M | re.S).group()
+        waiting = subprocess.Popen(['sleep', '30'], start_new_session=True)
+        self.addCleanup(waiting.wait)
+        self.addCleanup(waiting.kill)
+        ended = subprocess.Popen(['true'], start_new_session=True)  # 回収しない（Z のまま）
+        self.addCleanup(ended.wait)
+        limit = time.monotonic() + 5
+        while (stat_fields(ended.pid) or 'Z')[0] != 'Z' and time.monotonic() < limit:
+            time.sleep(0.01)
+        # 調べられないとき（/proc を並べられない、読めない）は、居ないと答えない
+        blind = ('set -f', "GLOBIGNORE='/proc/*'", 'read() { return 1; }')
+        for setting, group, rc in ((':', waiting.pid, 0), (':', ended.pid, 1), (':', 2 ** 22 + 1, 1),
+                                   *((setting, waiting.pid, 0) for setting in blind)):
+            with self.subTest(setting=setting, group=group):
+                result = subprocess.run(['bash', '-c', f'set -Eeuo pipefail\n{function}\n{setting}\n'
+                                         'group_alive "$1" && rc=0 || rc=$?; exit "$rc"', '_', str(group)],
+                                        timeout=20, check=False)
+                self.assertEqual(result.returncode, rc)
+
     def test_answer_is_not_waited(self):
         for pattern, first in (('^podman-compose --help', 1), ('ps -aq', 1), ('network inspect', 1)):
             with self.subTest(pattern=pattern):
@@ -836,6 +871,30 @@ class ResultsTests(RuntimeCase):
                 self.assertEqual(world.podman(), [])
                 self.assertFalse(os.path.lexists(summary))
 
+    def test_results_dir_is_blocked_and_stderr_is_stuck(self):
+        # 置き場を用意できないときの診断は、詰まった標準エラーを待ち続けない（#396）
+        def block_name(world):
+            (world.results / 'script.log').mkdir(parents=True)
+
+        def block_directory(world):
+            world.results.write_text('', encoding='utf-8')
+
+        for block in (block_name, block_directory):
+            with self.subTest(block=block.__name__):
+                world = World(self)
+                block(world)
+                world.go()
+                self.assertEqual(world.rc, 1)
+                self.assertIn(str(world.results) if block is block_directory else 'script.log', world.screen())
+                with full_pipe() as (stuck, fill, _):
+                    fill()
+                    world = World(self)
+                    block(world)
+                    world.go(stderr=stuck)
+                self.assertEqual(world.rc, 1)
+                self.assertEqual(world.podman(), [])
+                self.assertLess(world.took, LIMITS['SHOW_LIMIT'] + 5)
+
     def place_old_files(self, directory):
         directory.mkdir(parents=True)
         for name in ('script.log', 'summary.md', 'protected.log'):
@@ -888,6 +947,35 @@ class ResultsTests(RuntimeCase):
                 self.assertIn('- 終了コード: 1\n', screen)
                 self.assertNotIn('- 終了コード: 0\n', screen)
                 self.assertIn(f'ERROR: {reason}を書けません', screen)
+                self.assert_gone(world)
+
+
+    def test_cleanup_log_keeps_everything(self):
+        # podman の側だけがファイルに書けないときも、その出力を失って成功にしない（#445）
+        world = World(self)
+        world.rule('network rm', '''
+import resource
+soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+resource.setrlimit(resource.RLIMIT_FSIZE, (0, hard))
+with contextlib.suppress(OSError):
+    os.write(2, '途中の診断'.encode() + b'\\n')
+resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))''', last=1)
+        world.go()
+        self.assert_result(world, 0, 0)
+        self.assert_gone(world)
+        self.assertIn('途中の診断\n', (world.results / 'cleanup.log').read_text(encoding='utf-8'))
+
+    def test_cleanup_log_fails_midway(self):
+        # 途中から書けなくなっても、消すことは最後まで続け、結果は失敗にする（#445）
+        for rc, shown in ((0, 1), (6, 6)):
+            with self.subTest(rc=rc):
+                world = World(self)
+                world.rule('compose .* run .*-control-after', f'quit({rc})')
+                world.rule('network rm', f'os.write(2, b"x" * {FILE_LIMIT + 4096})', last=1)
+                world.go()
+                self.assertEqual(world.rc, shown, world.summary)
+                self.assertRegex(world.summary, '(?m)^- 後始末の終了コード: 1$')
+                self.assertEqual(len(world.podman('network', 'rm')), 2)
                 self.assert_gone(world)
 
 
@@ -1157,6 +1245,16 @@ class SignalTests(RuntimeCase):
             world.finish()
             self.assert_result(world, 6, 0)
             self.assertEqual(world.outcome('control-after'), 'not run（未到達）')
+        with self.subTest('0 で終わった段の、残った子を待つ間の合図'):  # 通ったことにしない（#446）
+            world = World(self)
+            world.rule('compose .* run .*-protected', 'print("RUNTIME_PROBE_OK", flush=True); '
+                       'linger("", "", wait=0.5, ready="ready", leader_gone=True); quit(0)')
+            world.start().wait_marker()
+            os.kill(world.process.pid, signal.SIGTERM)
+            world.finish()
+            self.assert_result(world, 143, 0)
+            self.assertEqual(world.outcome('protected'), 'FAIL（終了コード 143）')
+            self.assertEqual(world.outcome('control-after'), 'not run（未到達）')
         with self.subTest('環境の結果を出す間の合図'), full_pipe() as (screen, fill, _):
             world = World(self)
             world.rule('podman info$', 'quit(1)')
@@ -1225,12 +1323,13 @@ class DisplayTests(RuntimeCase):
                     fill()
 
             reader = threading.Thread(target=read_slowly)
+            world = World(self)
+            world.script('timeout', TIMEOUT_WRAPPER)
+            world.script('sleep', SLEEP_WRAPPER)
+            world.start(stdout=screen)  # スレッドより先に起動する（start は preexec_fn を使う）
             reader.start()
             try:
-                world = World(self)
-                world.script('timeout', TIMEOUT_WRAPPER)
-                world.script('sleep', SLEEP_WRAPPER)
-                world.go(stdout=screen)
+                world.finish()
             finally:
                 stopped.set()
                 reader.join()

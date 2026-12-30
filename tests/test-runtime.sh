@@ -2,22 +2,31 @@
 # 実ビルド・マウント保護・通常 entrypoint の権限と IPv4 通信を検証する。
 # --image <ビルド済みイメージ> は検査の反復用。この場合ビルドは明示的に not run。
 set -Eeuo pipefail
+# 呼び出し元の SHELLOPTS で、ファイル名の展開が止まっていることがある。group_alive が /proc を並べるので、戻す（#444）。
+set +f
 
-# パス $1 の実体を real に入れる。確かめられなければ rc 1。$(…) は末尾の改行を落とし、cd は symlink の後の「..」を
-# mkdir と違う場所に読む。どちらも、別のディレクトリのものを消す・使うことになるので使わない。
-real=""
-real_path() { IFS= read -r -d '' real < <(realpath -e -z -- "$1"); }
-if ! real_path "$0"; then
-  echo "ERROR: このスクリプトの実体の場所を確かめられません。" >&2
-  exit 1
-fi
-SCRIPT_DIR=${real%/*/*}
 # 時間の上限（秒）。画面の待ちの合計、段の残りの子を待つとき、podman の 1 回、後始末の podman の合計。
 # 画面と podman の上限は、強制終了までの猶予を含む。
 SHOW_LIMIT=20
 GROUP_LIMIT=10
 PODMAN_LIMIT=20
 CLEANUP_LIMIT=100
+LOG_END='後始末の終わり'  # 後始末のログの、終わりの行
+
+# 結果の置き場を用意し終わるまで、診断は stop_early だけが、元の標準エラー（5）に、時間の上限を付けて書く。そこが
+# 詰まっていても止まらないようにするため（上限で止めたことを bash 自身が知らせる先も、詰まらない所にしておく）。
+exec 5>&2 || exec 5> /dev/null
+exec 2> /dev/null
+stop_early() { timeout --signal=KILL "${SHOW_LIMIT}s" printf '%s\n' "$2" >&5 || true; exit "$1"; }
+
+# パス $1 の実体を real に入れる。確かめられなければ rc 1。$(…) は末尾の改行を落とし、cd は symlink の後の「..」を
+# mkdir と違う場所に読む。どちらも、別のディレクトリのものを消す・使うことになるので使わない。
+real=""
+real_path() { IFS= read -r -d '' real < <(realpath -e -z -- "$1"); }
+if ! real_path "$0"; then
+  stop_early 1 "ERROR: このスクリプトの実体の場所を確かめられません。"
+fi
+SCRIPT_DIR=${real%/*/*}
 
 build=1
 image=""
@@ -25,13 +34,11 @@ if [[ "$#" == 2 && "$1" == --image ]]; then
   image="$2"
   build=0
 elif [[ "$#" != 0 ]]; then
-  echo "使い方: $0 [--image <ビルド済みイメージ>]" >&2
-  exit 2
+  stop_early 2 "使い方: $0 [--image <ビルド済みイメージ>]"
 fi
-nonce=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+nonce=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n') || nonce=""
 if [[ ! "$nonce" =~ ^[0-9a-f]{16}$ ]]; then
-  echo "ERROR: 実行の名前に使う乱数を作れません。" >&2
-  exit 1
+  stop_early 1 "ERROR: 実行の名前に使う乱数を作れません。"
 fi
 run_id="claude-runtime-$(date +%s)-$$-$nonce"
 mount_project="$run_id-mounts"
@@ -39,19 +46,21 @@ alias_image="localhost/${mount_project}_claude-auth-workspace:latest"
 if [[ "$build" == 1 ]]; then image="localhost/$run_id"; fi
 results="${RUNTIME_RESULTS_DIR:-$SCRIPT_DIR/.claude/test-results/$run_id}"
 started=$SECONDS
-mkdir -p -- "$results"
-if ! real_path "$results"; then
-  echo "ERROR: 結果の置き場の実体を確かめられません。" >&2
-  exit 1
-fi
+if ! message=$(mkdir -p -- "$results" 2>&1); then stop_early 1 "ERROR: 結果の置き場を作れません。
+$message"; fi
+if ! real_path "$results"; then stop_early 1 "ERROR: 結果の置き場の実体を確かめられません。"; fi
 results=$real
 phases=(environment build mounts control-before protected control-after)
 # 置き場は使い回せるので、これから書く名前を先に外して、新しく作る。前の実行の完了印やサマリを読まず、
 # リンクの先にも FIFO にも書かないため。外せなければ（ディレクトリが在るなど）、何も作らずにここで止まる。
 # 1 回の rm にまとめるのは、外せないものが 1 つ在っても、残り（前のサマリなど）は外すため。
-(cd "$results" && rm -f -- script.log cleanup.log summary.md answer.txt "${phases[@]/%/.log}")
+if ! message=$({ cd "$results" && rm -f -- script.log cleanup.log summary.md answer.txt "${phases[@]/%/.log}"; } 2>&1); then
+  stop_early 1 "ERROR: 結果の置き場に在る前のファイルを外せません。
+$message"
+fi
 # ここからの標準エラーはファイルに書く。画面が詰まっても、bash 自身の知らせで止まらないようにする。
-exec 2> "$results/script.log"
+exec 2> "$results/script.log" || stop_early 1 "ERROR: 結果の置き場にログを作れません: $results/script.log"
+exec 5>&-
 
 declare -A outcome
 declare -A begun=()   # プロセスを起動した段。後始末で名前に触れてよいかは、合否でなくこれで決める
@@ -239,6 +248,23 @@ remove_root() {
   fi
 }
 
+# 後始末のログ $1 を書く側。途中で 1 度でも書けなければ、そこで書くのをやめ、残りを読み捨てて（消す側を止めない）、
+# rc 1 で終わる。消す側が直接ファイルに書くと、途中の podman だけが書けなかったことに気づけない（#445）。
+# shellcheck disable=SC2317,SC2329 # finish() から呼ぶ。
+write_log() { exec > /dev/null; cat > "$1" || { cat; return 1; }; }
+# 書く側（PID $1）が、終わりの行までログ $2 に書いたことを確かめる。書けなかったか、確かめられなければ rc 1。
+# 順に書くので、終わりの行が在れば、その前も全部在る。出力をつかんだ子孫が残ると書く側は終わらないので、終わりは待たない。
+# shellcheck disable=SC2317,SC2329 # finish() から呼ぶ。
+log_written() {
+  local n
+  for ((n = 0; n < 25; n++)); do
+    if ! kill -0 "$1" 2>/dev/null; then wait "$1"; return; fi
+    if [[ -f "$2" ]] && grep -aqxF -- "$LOG_END" "$2"; then return 0; fi
+    sleep 0.2
+  done
+  return 1
+}
+
 # $1 は終了コード、$2 は後始末の結果。
 # shellcheck disable=SC2317,SC2329 # finish() から呼ぶ。
 summary_text() {
@@ -260,7 +286,7 @@ summary_text() {
 # $1 はスクリプトの終了コード。呼ぶ前に INT・TERM・HUP を無視にしておく。
 # shellcheck disable=SC2317,SC2329 # EXIT trap から間接的に呼び出す。
 finish() {
-  local rc=$1 cleanup='not run（何も作っていない）' log_rc=0 name summary
+  local rc=$1 cleanup='not run（何も作っていない）' log_rc=0 name summary writer
   trap - EXIT
   set +e
   if [[ "$first_rc" != 0 ]]; then rc=$first_rc; fi
@@ -270,15 +296,18 @@ finish() {
   fi
   if [[ -n "$root" ]]; then
     # ログを書けなくても、後始末は最後まで行う。
-    exec 3> "$results/cleanup.log" || { log_rc=1; exec 3> /dev/null; }
+    exec 3> >(write_log "$results/cleanup.log")
+    writer=$!
     if [[ "$lingering" == 1 ]]; then
-      leftovers+=("段のプロセス。動いている間は消せないので、名前が $run_id で始まるコンテナ・ネットワーク・イメージと、$root も消していない")
+      leftovers+=("段のプロセス（終わったと確かめられない）。動いている間は消せないので、名前が $run_id で始まるコンテナ・ネットワーク・イメージと、$root も消していない")
     else
       clean_up >&3 2>&3
       remove_root >&3 2>&3
     fi
     for name in "${leftovers[@]}"; do printf '残った: %s\n' "$name" >&3 || log_rc=1; done
-    printf '後始末の終わり\n' >&3 || log_rc=1
+    printf '%s\n' "$LOG_END" >&3 || log_rc=1
+    exec 3>&-
+    log_written "$writer" "$results/cleanup.log" || log_rc=1
     cleanup=0
     if [[ "${#leftovers[@]}" != 0 || "$log_rc" != 0 ]]; then
       cleanup=1
@@ -303,17 +332,22 @@ trap 'on_signal 143' TERM
 trap 'on_signal 129' HUP
 
 # プロセスグループ $1 に、終わっていないプロセスが在るか。終わったまま回収されていないもの（Z）は数えない
-# （コンテナの中では、PID 1 が回収しないことがある）。
+# （コンテナの中では、PID 1 が回収しないことがある）。グループは在るのに、中のプロセスを 1 つも見つけられないか、
+# 読めないものが在れば、調べられていないので、在るとみなす（居ないとみなすと、作る側が動く間に消し始める。#444）。
 group_alive() {
-  local file stat
+  local file stat ended=0
   kill -0 -- "-$1" 2>/dev/null || return 1
   for file in /proc/[0-9]*/stat; do
     stat=""
     { IFS= read -r -d '' stat < "$file"; } 2>/dev/null || true
     # 「番号 (名前) 状態 親 グループ …」。名前に空白や括弧が入りうるので、最後の「) 」より後を見る。
-    if [[ "${stat##*) }" =~ ^[^ZX]\ [0-9]+\ $1\  ]]; then return 0; fi
+    if [[ "${stat##*) }" =~ ^([^\ ])\ [0-9]+\ $1\  ]]; then
+      if [[ "${BASH_REMATCH[1]}" != [ZX] ]]; then return 0; fi
+      ended=1
+    elif [[ -z "$stat" && -e "$file" ]]; then return 0; fi
   done
-  return 1
+  if [[ "$ended" == 1 ]]; then return 1; fi
+  kill -0 -- "-$1" 2>/dev/null
 }
 
 # 段の後、同じプロセスグループに残る子（TERM の後の podman run など）が終わるのを待ち、残れば KILL する。
@@ -379,12 +413,12 @@ run_phase() {
     kill -0 "$pid" 2>/dev/null || break
   done
   child=""
-  # 合図を受けた段は、0 で終わっても、通ったことにしない。
-  if [[ "$rc" == 0 && "$stopped" != 0 ]]; then rc=$stopped; fi
   # 終了コードは、待つ間に届く合図より先に記録する。
   if [[ "$rc" != 0 ]]; then note_rc "$rc"; fi
   # 段が 0 で終わっても、作る側の子が残っていることがある。
   wait_group "$pid"
+  # 合図を受けた段は、0 で終わっても、通ったことにしない。残った子を待つ間の合図も入れるので、待った後に見る（#446）。
+  if [[ "$rc" == 0 && "$stopped" != 0 ]]; then rc=$stopped; fi
   if [[ "$lingering" == 1 ]]; then
     note_rc 1
     outcome[$phase]='FAIL（段のプロセスが残った）'

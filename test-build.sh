@@ -95,18 +95,18 @@ guard_test_image() {
   done
 }
 
-# 印を読み直し、$2（前に見た値）のままのときだけ $1 を消す。
+# 印を読み直し、$2（前に見た値）のままのときだけ $1 を消す。印を読めないか、変わっていれば rc 2、消せなければ rc 1。
 remove_test_image() {
   local mark
   if ! mark=$(image_mark "$1"); then
     echo "ERROR: イメージ $1 の印を読めないので消しません。" >&2
-    return 1
+    return 2
   fi
   if [ "$mark" != "$2" ]; then
     echo "ERROR: イメージ $1 の印が途中で変わったので消しません。" >&2
-    return 1
+    return 2
   fi
-  podman rmi "$1"
+  podman rmi "$1" || return 1
 }
 
 # $1 のイメージがもう無いなら rc 0。あるか、確かめられなければ rc 1。
@@ -119,7 +119,8 @@ image_gone() {
 # --clean の本体（#346）。消すのは、今のテストイメージの名前のもの（印が無いか、この checkout のもの）と、
 # この checkout の印が付いたものだけ。checkout がもう無いものは、消すコマンドを表示するだけにする。
 # 失敗は podman の標準エラーをそのまま見せ、続けられる分は続けて、最後に rc 1 を返す。一覧を取った後に
-# 無くなったもの（並走する別の checkout が消したものなど）は、失敗にせず飛ばす。
+# 無くなったもの（並走する別の checkout が消したものなど）は、失敗にせず飛ばす。今のテストイメージの印を読めないか、
+# 途中で変わったときは、続けずに終わる（同じイメージを、下の一覧の側で消さないため。#443）。
 clean_test_images() {
   local status=0 removed=0 orphans=0 rc mark listed id path path_hash tag names
   local -a ids tags
@@ -129,14 +130,17 @@ clean_test_images() {
   if [[ "$rc" -eq 0 ]]; then
     if ! mark=$(image_mark "$IMAGE"); then
       echo "ERROR: イメージ $IMAGE の印を読めないので消しません。" >&2
-      status=1
+      return 1
     elif [ -n "$mark" ] && [ "$mark" != "$CHECKOUT_HASH" ]; then
       echo "ERROR: イメージ $IMAGE はほかの checkout のイメージです。消しません。" >&2
       status=1
-    elif remove_test_image "$IMAGE" "$mark"; then
-      removed=1
     else
-      status=1
+      remove_test_image "$IMAGE" "$mark" && rc=0 || rc=$?
+      case "$rc" in
+        0) removed=1 ;;
+        2) return 1 ;;
+        *) status=1 ;;
+      esac
     fi
   elif [[ "$rc" -ne 1 ]]; then
     echo "ERROR: イメージ $IMAGE があるかを確かめられません（podman image exists の終了コード ${rc}）。" >&2
@@ -890,10 +894,14 @@ config_ro_ask() {
 }
 
 # 設定の保護の試験が使う名前（compose の project $1 のコンテナとネットワーク、別名 $2）が空いていることを見る。
+# podman-compose の down は、project の印の付いたネットワークを名前によらず全部と、compose.yml のサービスから作る名前の
+# コンテナを印を見ずに消すので、この試験が作らない名前でも、在れば空いていないとする（#442）。
 # 始める前と、片付けた後に使う。podman-compose の down は、中の podman が失敗しても終了コード 0 で終わるので、
 # 残っていないことは、ここで見る（#377）。在るものと、確かめられないものを出し、1 つでもあれば rc 1。
 config_ro_names_free() {
   local failed=0 rc ids_only=$'^[0-9a-f]{64}(\n[0-9a-f]{64})*$'
+  local name='[a-zA-Z0-9][a-zA-Z0-9_.-]*' by_name="${1}_claude-auth-workspace_1"
+  local names_only="^${name}("$'\n'"${name})*\$"
   if ! config_ro_ask ps -aq --no-trunc --filter "label=io.podman.compose.project=$1"; then
     echo "project $1 のコンテナの一覧を取れません。"; failed=1
   elif [[ -n "$config_ro_answer" && ! "$config_ro_answer" =~ $ids_only ]]; then
@@ -901,6 +909,19 @@ config_ro_names_free() {
     echo "project $1 のコンテナの一覧に、ID でない行が在ります。消す対象を確かめられません。"; failed=1
   elif [[ -n "$config_ro_answer" ]]; then
     echo "project $1 のコンテナが在ります: ${config_ro_answer//$'\n'/ }"; failed=1
+  fi
+  podman container exists "$by_name" && rc=0 || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    echo "コンテナ ${by_name} が在ります。"; failed=1
+  elif [[ "$rc" -ne 1 ]]; then
+    echo "コンテナ ${by_name} が在るか、確かめられません（podman container exists の終了コード ${rc}）。"; failed=1
+  fi
+  if ! config_ro_ask network ls -q --filter "label=io.podman.compose.project=$1"; then
+    echo "project $1 のネットワークの一覧を取れません。"; failed=1
+  elif [[ -n "$config_ro_answer" && ! "$config_ro_answer" =~ $names_only ]]; then
+    echo "project $1 のネットワークの一覧に、名前でない行が在ります。消す対象を確かめられません。"; failed=1
+  elif [[ -n "$config_ro_answer" ]]; then
+    echo "project $1 のネットワークが在ります: ${config_ro_answer//$'\n'/ }"; failed=1
   fi
   podman network exists "${1}_default" && rc=0 || rc=$?
   if [[ "$rc" -ne 1 ]]; then
@@ -975,9 +996,9 @@ run_config_ro_tests() {
     rm -rf -- "${tmp_dirs[@]}" || check "設定の保護の試験の仮の置き場を消す" false
     log "  ${guard_output//$'\n'/$'\n'  }"
     log "  この試験が使う名前なので、何も作らず、何も消さずに止まります。TEST_IMAGE か TEST_COMPOSE_PROJECT で指定した名前なら、別の値にしてください。前の実行の残りなら、在るものを次で片付けてください。この試験を走らせたのと同じ podman の環境（接続先と置き場の設定）で打ち、同じか分からなければ、打たないでください。"
-    log "  コンテナは、ID が上に出たときだけ、前の実行の残りと確かめたものを 1 つずつ指定してください。"
-    log "    podman rm -f <上に出たコンテナの ID>"
-    log "    podman network rm ${proj}_default"
+    log "  コンテナとネットワークは、ID か名前が上に出たときだけ、前の実行の残りと確かめたものを 1 つずつ指定してください。"
+    log "    podman rm -f <上に出たコンテナの ID か名前>"
+    log "    podman network rm <上に出たネットワークの名前>"
     log "    podman untag $svc_image $svc_image"
     log "  untag が外すのは、その名前だけです。イメージの中身は消えませんが、最後の名前だったときは、名前の無いイメージになります。"
     check "compose 用の名前を使えない" false

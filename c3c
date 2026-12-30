@@ -823,7 +823,7 @@ freeze_project_paths() {
 # readonly にする。旧名 .claude-container.d は v16 で読み取りを廃止した（改名 第 2 段）。存在すれば型も .c3c の
 # 有無も問わず止めて移行を案内する（黙って .c3c 側だけを読むと、旧名に書いた設定が効かないことに気づけない）。
 #   .c3c なし: .c3c を参照元にする（同梱の既定値へ fallback。directory は作らない）
-#   .c3c が directory（または directory への symlink）: 採用
+#   .c3c が directory（または directory への symlink）: 採用。中のビルドの入力が symlink なら ERROR（先は見ない）
 #   .c3c が directory へ解決できない（file・リンク先の無い symlink・file への symlink）: ERROR
 # 存在判定は -e だけでなく -L でも行う（dangling link も「配置あり」）。呼出名では結果を変えない。
 # 呼ぶ位置は通常起動・--check とも load_env_file() より前、--clean の分岐より後。--check では失敗時に呼び出し元が
@@ -852,6 +852,19 @@ select_project_conf_dir() {
       kind="ディレクトリ以外を指す symlink です"
     fi
     guard_fail "ERROR: 設定ディレクトリ $new_path は$kind。ディレクトリ（またはディレクトリへの symlink）に直すか取り除いてください。起動を中止します。" || return 1
+  fi
+  # ビルドの入力（resolve_asset_source() の overridable と optional）が symlink なら、中身を読む前に止める。
+  local name links=""
+  for name in packages.txt requirements.txt allowed-domains.txt node-version.txt codex-version.txt allowed-ports.txt \
+    apt-sources.txt base-image.txt; do
+    if [[ -L "$new_path/$name" ]]; then
+      # 「、」の直後に } を置かない（guard_checkout_files() と同じ）。
+      [[ -z "$links" ]] || links+="、"
+      links+="$new_path/$name"
+    fi
+  done
+  if [[ -n "$links" ]]; then
+    guard_fail "ERROR: ビルドの設定ファイルが symlink です（$links）。c3c は symlink の先を使いません。symlink を取り除き、通常のファイルを置いてください（複数のプロジェクトで共有したいときは、$PROJECT_CONF_NEW_NAME をディレクトリごと symlink にします）。起動を中止します。" || return 1
   fi
   PROJECT_CONF_DIR="$new_path"
   readonly PROJECT_CONF_DIR
@@ -3999,6 +4012,10 @@ compute_asset_hash() {
 # としてそのまま（空のまま）ステージする。allowed-ports.txt・apt-sources.txt は無ければ静かに空ファイルを生成する。
 # 注意: 設定ディレクトリの env（ランタイム設定、ホスト固有パスを含みうる）はこのリストに
 # 意図的に含めない。イメージへ焼き込んではならないため（下記アサーション参照）。
+# プロジェクト側に置ける 7 つの入力は、写し元を選んだ後、dd の nofollow で開く。開く時点で写し元が symlink なら、先を問わず
+# 写さずに止まる。宛先は、前の写しを消してから、conv=excl で新しく作る（在るものは開かない。消した後に、その名前が写し元と
+# 同じ実体や、ほかのファイルへの symlink になっていても、中身を空にせずに止まる）。始めから同じ実体なら、-ef で見て、消す前に
+# 止める。途中の名前へ写して置き換える形にしない（作った後に名前を引き直す所が増える）。
 stage_build_context() {
   mkdir -p "$BUILD_CONTEXT_DIR"
   # v20 以前の c3c がこのビルドの文脈に置いた Copilot CLI のファイル（v21 で廃止）を消す。
@@ -4021,7 +4038,11 @@ stage_build_context() {
       # バック使用時は必ず気づけるよう警告を出す。
       echo "WARNING: $PROJECT_CONF_DIR/$name がありません。c3c 同梱の空のフォールバック（$name）を使います。このプロジェクトでパッケージやドメインが必要なら $PROJECT_CONF_DIR/$name を作成してください。" >&2
     fi
-    cp "$ASSET_PATH" "$BUILD_CONTEXT_DIR/$name"
+    if [[ "$ASSET_PATH" -ef "$BUILD_CONTEXT_DIR/$name" ]] || ! rm -f -- "$BUILD_CONTEXT_DIR/$name" \
+      || ! dd if="$ASSET_PATH" of="$BUILD_CONTEXT_DIR/$name" iflag=nofollow conv=excl status=none; then
+      echo "ERROR: $ASSET_PATH をビルドの材料へ写せません（途中で symlink に替わったものと、材料の置き場の同じファイルは使いません。同じプロジェクトを同時にビルドしているなら、終わってからやり直してください）。起動を中止します。" >&2
+      exit 1
+    fi
   done
 
   # node-version.txt / codex-version.txt は同梱 default があるため WARNING を出さない
@@ -4033,9 +4054,17 @@ stage_build_context() {
   for name in node-version.txt codex-version.txt allowed-ports.txt apt-sources.txt; do
     resolve_asset_source "$name"
     if [[ "$ASSET_ORIGIN" == "missing" ]]; then
-      : > "$BUILD_CONTEXT_DIR/$name"
+      # 前の写しは、許可によらず作れるように消す。その後に在るものは、開かずに止まる。
+      if ! rm -f -- "$BUILD_CONTEXT_DIR/$name" || ! dd if=/dev/null of="$BUILD_CONTEXT_DIR/$name" conv=excl status=none; then
+        echo "ERROR: $BUILD_CONTEXT_DIR/$name に空のファイルを作れません（同じプロジェクトを同時にビルドしているなら、終わってからやり直してください）。起動を中止します。" >&2
+        exit 1
+      fi
     else
-      cp "$ASSET_PATH" "$BUILD_CONTEXT_DIR/$name"
+      if [[ "$ASSET_PATH" -ef "$BUILD_CONTEXT_DIR/$name" ]] || ! rm -f -- "$BUILD_CONTEXT_DIR/$name" \
+        || ! dd if="$ASSET_PATH" of="$BUILD_CONTEXT_DIR/$name" iflag=nofollow conv=excl status=none; then
+        echo "ERROR: $ASSET_PATH をビルドの材料へ写せません（途中で symlink に替わったものと、材料の置き場の同じファイルは使いません。同じプロジェクトを同時にビルドしているなら、終わってからやり直してください）。起動を中止します。" >&2
+        exit 1
+      fi
     fi
   done
 

@@ -23,6 +23,7 @@ MARK_PATH = 'io.c3c.test-checkout-path'
 OTHER = 'f' * 64
 
 # 状態は $FAKE_STATE の JSON、呼び出しは $FAKE_CALLS に 1 行 1 JSON。知らない形は rc 99 で落とす。
+# raw_mark があれば、印の照会の raw_mark_from 回目（既定は 1）から、その値を、改行を足さずにそのまま答える。
 FAKE_PODMAN = '#!' + sys.executable + r'''
 import json, os, sys
 args = sys.argv[1:]
@@ -88,6 +89,12 @@ if args[:3] == ['image', 'inspect', '--format'] and len(args) == 5:
         sys.exit(0)
     for key in ('io.c3c.test-checkout', 'io.c3c.test-checkout-path'):
         if args[3] == '{{index .Labels "%s"}}' % key:
+            if key == 'io.c3c.test-checkout' and 'raw_mark' in state:
+                state['mark_calls'] = state.get('mark_calls', 0) + 1
+                save()
+                if state['mark_calls'] >= state.get('raw_mark_from', 1):
+                    sys.stdout.write(state['raw_mark'])
+                    sys.exit(0)
             print(images[image]['labels'].get(key, ''))
             sys.exit(0)
 if args[:1] == ['rmi'] and len(args) == 2 and not args[1].startswith('-'):
@@ -188,6 +195,13 @@ def image(tags=(), mark=None, path=None):
 
 def made_by(checkout, *tags):
     return image(tags, sha256(checkout), checkout)
+
+
+def broken_marks(own):
+    """印の照会の、改行で終わる 1 行でない答え。own はこの checkout の印。"""
+    return {'印と改行 2 つ': own + '\n\n', '印と NUL と改行': own + '\0\n', '印と改行と NUL': own + '\n\0',
+            'ほかの印と改行 2 つ': OTHER + '\n\n', '改行 2 つ': '\n\n', 'NUL と改行': '\0\n',
+            '改行の無い印': own, '0 バイト': ''}
 
 
 def default_name(checkout):
@@ -389,6 +403,9 @@ class GuardTests(FakePodmanCase):
                 result = self.guard('full', 'localhost/x:a', TEST_IMAGE='localhost/x:a')
                 self.assert_refused(result, name)
                 self.assertIn(f'podman rmi {name}', result.stderr)
+                before = result.stderr[:result.stderr.index('podman rmi')]
+                for text in ('同じ podman の環境', '打たないでください'):  # 違う環境で打つと、そこのものが消える（#438）
+                    self.assertIn(text, before)
                 self.assertEqual(list(self.images()), ['1'])
                 for mode in ('build', 'use'):
                     self.assertEqual(self.guard(mode, 'localhost/x:a', TEST_IMAGE='localhost/x:a').returncode, 0)
@@ -419,6 +436,20 @@ class GuardTests(FakePodmanCase):
             for mode in ('full', 'build', 'use'):
                 with self.subTest(fail=fail, mode=mode):
                     self.assert_refused(self.guard(mode), self.NAME)
+
+    def test_broken_mark_stops(self):
+        # 印の答えに余計な空行や NUL が在れば、正しい印とも「印なし」とも読まない（#437）
+        for label, answer in broken_marks(self.OWN).items():
+            for mode in ('full', 'build', 'use'):
+                for extra in ({}, {'TEST_IMAGE': self.NAME}):
+                    with self.subTest(answer=label, mode=mode, extra=extra):
+                        self.calls_file.write_text('', encoding='utf-8')
+                        self.set_state({'1': image([self.NAME + ':latest'], self.OWN)}, raw_mark=answer)
+                        result = self.guard(mode, **extra)
+                        self.assert_refused(result, self.NAME)
+                        self.assertIn('印を読めません', result.stderr)
+                        self.assertEqual([call for call in self.calls()
+                                          if call[:2] not in (['image', 'exists'], ['image', 'inspect'])], [])
 
     def test_modes_look_only_at_names_they_write(self):
         # 入口から走らせる。守りを通ると静的チェックへ進む（その先は、ダミーの curl で止まる）
@@ -513,6 +544,9 @@ class CleanTests(FakePodmanCase):
         self.assertEqual(lines.count(str(gone).replace(' ', '\\ ').replace('$', '\\$')), 2, result.stdout)
         self.assertIn('podman rmi localhost/claude-test-deadbeef:latest localhost/x:y', lines)
         self.assertIn('podman rmi ' + '2' * 12, lines)
+        before = result.stdout[:result.stdout.index('podman rmi')]
+        for text in ('同じ podman の環境', '打たないでください'):  # #438
+            self.assertIn(text, before)
 
     def test_clean_reports_hash_failure_of_orphan(self):
         self.set_state({'1' * 64: made_by(self.work / 'gone', 'localhost/x:y')})
@@ -560,6 +594,24 @@ class CleanTests(FakePodmanCase):
         self.assert_rc(result, 1)
         self.assertEqual(self.images()['2']['tags'], [tag])
         self.assertIn('ERROR:', result.stderr)
+
+    def test_clean_keeps_image_with_broken_mark(self):
+        own = sha256(self.a)
+        marks = broken_marks(own)
+        cases = [(label, answer, 1) for label, answer in marks.items()]
+        # 始めは正しい印で、消す直前の読み直しだけがおかしい
+        cases += [(label, marks[label], 2) for label in ('印と改行 2 つ', '印と NUL と改行')]
+        for label, answer, start in cases:
+            for tags in ([self.name + ':latest'], []):
+                with self.subTest(answer=label, start=start, tags=tags):
+                    self.calls_file.write_text('', encoding='utf-8')
+                    images = {'1' * 64: made_by(self.a, *tags)}
+                    self.set_state(images, raw_mark=answer, raw_mark_from=start)
+                    result = self.run_clean(self.a)
+                    self.assert_rc(result, 1)
+                    self.assertEqual([call for call in self.calls() if call[0] == 'rmi'], [])
+                    self.assertEqual(self.images(), images)
+                    self.assertRegex(result.stderr, '印を読めないので消しません|印か名前を読めません')
 
     def test_clean_reports_rmi_failure(self):
         busy = self.name + '-neg1:latest'
@@ -658,20 +710,52 @@ class StaticNameTests(unittest.TestCase):
                 self.assertNotIn(text, line)
 
 
-# run_config_ro_tests 用の podman。引数を $FAKE_CALLS に残す。`image exists` は $DEST_MARK があれば宛先だけ rc 0。
+# run_config_ro_tests 用の podman。引数を $FAKE_CALLS に残す。別名（*_claude-auth-workspace）が在るかは $ALIAS_STATE の
+# ファイルで持ち、tag が作り、untag が消す。down が呼ばれた後（$DOWN_STATE が在る）は、AFTER_* があればそちらを答える。
+# 答えは、空なら 0 バイト、在れば改行を 1 つ足す。*_RAW は、printf の %b で解いてそのまま出す。
 CONFIG_RO_PODMAN = r'''#!/bin/bash
 printf '%s\n' "$*" >>"$FAKE_CALLS"
+say() { [[ -z "$1" ]] || printf '%s\n' "$1"; }
+a64=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+if [[ -e "${DOWN_STATE:-}" ]]; then
+  if [[ -n "${AFTER_LEFT+x}" ]]; then LEFT=$AFTER_LEFT; fi
+  if [[ -n "${AFTER_LEFT_RAW+x}" ]]; then LEFT_RAW=$AFTER_LEFT_RAW; fi
+  if [[ -n "${AFTER_NET_RC+x}" ]]; then NET_RC=$AFTER_NET_RC; fi
+fi
 case "$1 ${2:-}" in
   "image exists")
-    [[ "$3" == *_claude-auth-workspace:latest ]] || exit 1
-    exit "${DEST_EXISTS_RC:-1}" ;;
-  "image inspect") [[ -z "${DEST_INSPECT_RC:-}" ]] || exit "$DEST_INSPECT_RC"; printf '%s\n' "${DEST_MARK:-}"; exit 0 ;;
-  tag\ *) exit "${TAG_RC:-1}" ;;
-  compose\ *) printf 'CLAUDE_CONFIG_DIR=%s\n' "$CLAUDE_CONFIG_DIR" >>"$COMPOSE_ENV"; exit 0 ;;
-  rmi\ *) exit 0 ;;
+    [[ "$3" == *_claude-auth-workspace || "$3" == *_claude-auth-workspace:latest ]] || exit 1
+    [[ -z "${DEST_EXISTS_RC:-}" ]] || exit "$DEST_EXISTS_RC"
+    [[ -e "$ALIAS_STATE" ]] || exit 1
+    exit 0 ;;
+  "image inspect")
+    [[ -z "${DEST_INSPECT_RC:-}" ]] || exit "$DEST_INSPECT_RC"
+    if [[ "$4" != '{{.Id}}' ]]; then printf '%s\n' "${DEST_MARK:-}"; exit 0; fi
+    if [[ "$5" == *_claude-auth-workspace:latest ]]; then
+      if [[ -n "${ALIAS_ID_RAW+x}" ]]; then printf '%b' "$ALIAS_ID_RAW"; else say "${ALIAS_ID-${IMAGE_ID-$a64}}"; fi
+    elif [[ -n "${IMAGE_ID_RAW+x}" ]]; then printf '%b' "$IMAGE_ID_RAW"
+    else say "${IMAGE_ID-$a64}"; fi
+    exit 0 ;;
+  "ps -aq")
+    if [[ -n "${LEFT_RAW+x}" ]]; then printf '%b' "$LEFT_RAW"; else say "${LEFT:-}"; fi
+    exit "${PS_RC:-0}" ;;
+  "network exists") exit "${NET_RC:-1}" ;;
+  tag\ *)
+    [[ "${TAG_RC:-1}" != 0 ]] || : >"$ALIAS_STATE"
+    exit "${TAG_RC:-1}" ;;
+  untag\ *)
+    [[ "${UNTAG_RC:-0}" != 0 ]] || rm -f -- "$ALIAS_STATE"
+    exit "${UNTAG_RC:-0}" ;;
+  compose\ *)
+    [[ "${*: -1}" == down ]] || exit 0
+    : >"$DOWN_STATE"
+    exit "${DOWN_RC:-0}" ;;
 esac
 exit 99
 '''
+A64 = 'a' * 64
+ALIAS = 'localhost/p1_claude-auth-workspace:latest'
+CONFIG_RO_FUNCTIONS = ('config_ro_ask', 'config_ro_names_free', 'config_ro_drop_alias')
 
 
 class ConfigRoCase(FakePodmanCase):
@@ -684,15 +768,30 @@ class ConfigRoCase(FakePodmanCase):
         self.write_command('podman', CONFIG_RO_PODMAN)
         self.checks = self.work / 'checks'
         self.check_args = self.work / 'check-args'
-        self.compose_env = self.work / 'compose-env'
+        self.alias = self.work / 'alias'
+        self.down = self.work / 'down'
         self.log_out = self.work / 'log'
         self.tmp = self.work / 't'
         self.tmp.mkdir()
 
-    def run_tests(self, own=OWN, image_name='localhost/x:a', override='', **extra):
-        for path in (self.checks, self.check_args, self.compose_env, self.log_out, self.calls_file):
+    def reset(self, alias=False):
+        """記録を空にし、別名が先に在るかを決める。"""
+        for path in (self.checks, self.check_args, self.log_out, self.calls_file):
             path.write_text('', encoding='utf-8')
-        script = (extract_functions(self, 'run_config_ro_tests', 'test_full_hash', 'guard_test_image', 'image_mark',
+        self.down.unlink(missing_ok=True)
+        self.alias.unlink(missing_ok=True)
+        if alias:
+            self.alias.touch()
+
+    def run_script(self, script, *argv, **extra):
+        extra = dict({'TMPDIR': self.tmp}, **extra)
+        return self.run_bash('-c', script, '_', *argv, LOG_OUT=self.log_out, CHECKS=self.checks,
+                             CHECK_ARGS=self.check_args, ALIAS_STATE=self.alias, DOWN_STATE=self.down, **extra)
+
+    def run_tests(self, own=OWN, image_name='localhost/x:a', override='', alias=False, **extra):
+        self.reset(alias)
+        script = (extract_functions(self, 'run_config_ro_tests', *CONFIG_RO_FUNCTIONS,
+                                    'test_full_hash', 'guard_test_image', 'image_mark',
                                     'launcher_tmp_root_guard', 'launcher_physical_dir', 'launcher_tmp_safe_chars',
                                     'launcher_tmp_display', 'launcher_tmp_in_fixed_mount')
                   + extract_array(self, 'TEST_IMAGE_SUFFIXES')
@@ -701,15 +800,17 @@ class ConfigRoCase(FakePodmanCase):
                   'CONFIG_RO_DIRS=(d); CONFIG_RO_FILES=(f)\n'
                   f'{override}\n'
                   'SCRIPT_DIR="$1"; CHECKOUT_HASH="$2"; IMAGE="$3"; PASS=0; FAIL=0; run_config_ro_tests; echo "FAIL=$FAIL"')
-        extra = dict({'TMPDIR': self.tmp}, **extra)
-        return self.run_bash('-c', script, '_', TEST_BUILD.parent, own, image_name,
-                             LOG_OUT=self.log_out, CHECKS=self.checks, CHECK_ARGS=self.check_args,
-                             COMPOSE_ENV=self.compose_env, **extra)
+        return self.run_script(script, TEST_BUILD.parent, own, image_name, **extra)
+
+    def run_function(self, name, *argv, alias=False, **extra):
+        """空きの確かめか、別名を外す関数を直接呼ぶ。"""
+        self.reset(alias)
+        return self.run_script(extract_functions(self, *CONFIG_RO_FUNCTIONS) + f'{name} "$@"', *argv, **extra)
 
     def podman_calls(self):
-        """照会（image exists / inspect）を除いた呼び出し。"""
+        """照会（image exists / inspect、ps -aq、network exists）を除いた呼び出し。"""
         return [line for line in self.calls_file.read_text(encoding='utf-8').splitlines()
-                if not line.startswith(('image exists ', 'image inspect '))]
+                if not line.startswith(('image exists ', 'image inspect ', 'ps -aq ', 'network exists '))]
 
     def failed_checks(self):
         lines = self.checks.read_text(encoding='utf-8').splitlines()
@@ -735,23 +836,138 @@ class ConfigRoProjectTests(ConfigRoCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.destination(), self.expected(own, name))
 
-    def test_refuses_occupied_destination(self):
-        destination = self.expected(self.OWN, 'localhost/x:a')
-        for extra in ({'DEST_MARK': OTHER}, {'DEST_MARK': ''}, {'DEST_INSPECT_RC': 125}):
-            with self.subTest(extra=extra):
-                self.run_tests(DEST_EXISTS_RC=0, **extra)
+    def assert_refused_before_use(self):
+        """何も作らず、何も消さず、FAIL を 1 件数えて止まった。"""
+        self.assertEqual(self.podman_calls(), [])
+        self.assertEqual(len(self.failed_checks()), 1)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        return self.log_out.read_text(encoding='utf-8')
+
+    def test_refuses_occupied_project(self):
+        # 使う名前が先に在るか、空いていると確かめられなければ、だれのものでも触れない（#377・#411）
+        for project in ('p1', None):
+            extra = {'TEST_COMPOSE_PROJECT': project} if project else {}
+            alias = self.expected(self.OWN, 'localhost/x:a') if project is None else ALIAS
+            name = alias.removeprefix('localhost/').removesuffix('_claude-auth-workspace:latest')
+            cases = [({'alias': True, 'DEST_MARK': mark}, alias) for mark in (self.OWN, OTHER, '')]
+            cases += [({'LEFT': A64}, A64), ({'LEFT_RAW': r'\n'}, '一覧を取れません'),
+                      ({'NET_RC': 0}, f'{name}_default'), ({'PS_RC': 125}, '一覧を取れません'),
+                      ({'NET_RC': 125}, f'{name}_default が在るか、確かめられません'),
+                      ({'DEST_EXISTS_RC': 125}, f'{alias} が在るか、確かめられません')]
+            for case, shown in cases:
+                with self.subTest(project=project, case=case):
+                    self.run_tests(TAG_RC=0, **extra, **case)
+                    log = self.assert_refused_before_use()
+                    lines = [line.strip() for line in log.splitlines()]
+                    commands = [i for i, line in enumerate(lines) if line.startswith('podman ')]
+                    self.assertEqual([lines[i] for i in commands],
+                                     ['podman rm -f <上に出たコンテナの ID>', f'podman network rm {name}_default',
+                                      f'podman untag {alias} {alias}'])
+                    before = '\n'.join(lines[:commands[0]])
+                    for text in (shown, '同じ podman の環境', '打たないでください'):
+                        self.assertIn(text, before)
+                    self.assertIn('外すのは、その名前だけ', lines[commands[-1] + 1])
+                    self.assertNotIn('$(', log)
+
+    def test_image_named_as_alias_is_refused(self):
+        # 終わりに別名を外すと、利用者の名前が外れる
+        self.run_tests(image_name='p1_claude-auth-workspace', alias=True, TAG_RC=0,
+                       TEST_IMAGE='p1_claude-auth-workspace', TEST_COMPOSE_PROJECT='p1')
+        log = self.assert_refused_before_use()
+        self.assertIn(ALIAS, log)
+        self.assertRegex(log, 'TEST_IMAGE か .*別の値にしてください')
+
+    def test_teardown_is_checked(self):
+        self.run_tests(TAG_RC=0, TEST_COMPOSE_PROJECT='p1')
+        down, alias, names = self.check_args.read_text(encoding='utf-8').splitlines()[-3:]
+        self.assertRegex(down, r' podman compose .* -p p1 --in-pod false down$')
+        self.assertTrue(alias.endswith(f' config_ro_drop_alias {A64} {ALIAS}'), alias)
+        self.assertTrue(names.endswith(f' config_ro_names_free p1 {ALIAS}'), names)
+        self.assertEqual(self.podman_calls(), [f'tag {A64} {ALIAS}'])  # 残りは check の中で走る
+        body = '\n'.join(line for line in extract_functions(self, 'run_config_ro_tests', *CONFIG_RO_FUNCTIONS).splitlines()
+                         if not line.lstrip().startswith('#'))
+        self.assertNotIn('rmi', body)
+
+    def test_invalid_image_id(self):
+        for case in ({'IMAGE_ID': ''}, {'IMAGE_ID': 'a' * 63}, {'IMAGE_ID': 'g' * 64},
+                     {'IMAGE_ID_RAW': A64 + r'\n\n'}, {'IMAGE_ID_RAW': A64 + r'\0\n'}, {'IMAGE_ID_RAW': A64}):
+            with self.subTest(case=case):
+                self.run_tests(TAG_RC=0, **case)
+                self.assert_refused_before_use()
+
+    def test_drop_alias(self):
+        untag = f'untag {A64} {ALIAS}'
+        for case, rc, calls in (({}, 0, [untag]), ({'ALIAS_ID': 'b' * 64}, 1, []), ({'ALIAS_ID': ''}, 1, []),
+                                ({'ALIAS_ID_RAW': A64 + r'\n\n'}, 1, []), ({'ALIAS_ID_RAW': A64 + r'\0\n'}, 1, []),
+                                ({'ALIAS_ID_RAW': A64}, 1, []), ({'UNTAG_RC': 125}, 1, [untag])):
+            with self.subTest(case=case):
+                result = self.run_function('config_ro_drop_alias', A64, ALIAS, alias=True, **case)
+                self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+                self.assertEqual(self.podman_calls(), calls)
+                self.assertEqual(ALIAS in result.stdout, rc == 1, result.stdout)
+                self.assertEqual(self.alias.exists(), rc == 1)
+
+    def test_names_free(self):
+        for case, shown in (({}, None), ({'LEFT': A64}, A64), ({'LEFT_RAW': r'\n'}, '一覧を取れません'),
+                            ({'LEFT_RAW': r'\n\n'}, 'ID でない行'), ({'LEFT_RAW': r'\0'}, '一覧を取れません'),
+                            ({'LEFT_RAW': r'\0\n'}, 'ID でない行'),
+                            ({'NET_RC': 0}, 'p1_default'), ({'NET_RC': 125}, 'p1_default'),
+                            ({'PS_RC': 125}, '一覧を取れません'),
+                            ({'alias': True}, ALIAS), ({'DEST_EXISTS_RC': 125}, ALIAS)):
+            with self.subTest(case=case):
+                result = self.run_function('config_ro_names_free', 'p1', ALIAS, **case)
+                if shown is None:
+                    self.assertEqual((result.returncode, result.stdout), (0, ''), result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(shown, result.stdout)
                 self.assertEqual(self.podman_calls(), [])
-                self.assertEqual(len(self.failed_checks()), 1)
-                self.assertIn(f'podman rmi {destination}', self.log_out.read_text(encoding='utf-8'))
-                self.assertEqual(list(self.tmp.iterdir()), [])
-        with self.subTest('照会の失敗'):
-            self.run_tests(DEST_EXISTS_RC=125)
-            self.assertEqual(self.podman_calls(), [])
-            self.assertEqual(len(self.failed_checks()), 1)
-            self.assertEqual(list(self.tmp.iterdir()), [])
-        with self.subTest('自分の印'):
-            self.run_tests(DEST_EXISTS_RC=0, DEST_MARK=self.OWN)
-            self.assertEqual(self.destination(), destination)
+
+    def test_bad_list_is_not_offered_for_removal(self):
+        # 一覧の答えは、消すコマンドの案内と一緒に読まれる。ID だと確かめられないものを 1 つも出さない
+        one, two, name = '1' * 64, '2' * 64, 'other-container'
+        for left, reason in ((name + r'\n', '消す対象を確かめられません'), ('1' * 12 + r'\n', '消す対象を確かめられません'),
+                             (f'{one} {two}' + r'\n', '消す対象を確かめられません'),
+                             (one + r'\n\n', '消す対象を確かめられません'), (one + r'\0\n', '消す対象を確かめられません'),
+                             (name + r'\n' + one + r'\n', '消す対象を確かめられません'),
+                             (one + r'\n' + name + r'\n', '消す対象を確かめられません'),
+                             (one, '一覧を取れません'), (one + r'\n' + two, '一覧を取れません')):
+            with self.subTest(left=left):
+                self.run_tests(TAG_RC=0, LEFT_RAW=left)
+                log = self.assert_refused_before_use()
+                self.assertIn(reason, log)
+                for text in (name, '1' * 12, '2' * 12):
+                    self.assertNotIn(text, log)
+        self.run_tests(TAG_RC=0, LEFT_RAW=one + r'\n' + two + r'\n')
+        log = self.assert_refused_before_use()
+        for text in (one, two):
+            self.assertIn(text, log)
+
+    def run_with_real_check(self, **extra):
+        """本物の check と log で走らせ、(FAIL の数, 検査の名前 → 結果) を返す。"""
+        result = self.run_tests(override=extract_functions(self, 'log', 'check'), LOG_FILE=self.log_out,
+                                TAG_RC=0, TEST_COMPOSE_PROJECT='p1', **extra)
+        count = re.search(r'^FAIL=(\d+)$', result.stdout, re.M)
+        self.assertIsNotNone(count, result.stdout + result.stderr)
+        return int(count.group(1)), dict(re.findall(r'^  (\S.*?) *\[(PASS|FAIL)\]$', result.stdout, re.M))
+
+    def test_teardown_failure_reaches_result(self):
+        base_count, base = self.run_with_real_check()
+        teardown = list(base)[-3:]
+        self.assertEqual([base[name] for name in teardown], ['PASS'] * 3)
+        down, alias, names = teardown
+        for case, failed in (({}, []), ({'DOWN_RC': 1}, [down]), ({'UNTAG_RC': 125}, [alias, names]),
+                             ({'AFTER_LEFT': A64}, [names]), ({'AFTER_LEFT_RAW': r'\n'}, [names]),
+                             ({'AFTER_NET_RC': 0}, [names])):
+            with self.subTest(case=case):
+                count, results = self.run_with_real_check(**case)
+                self.assertEqual(count, base_count + len(failed))
+                self.assertEqual(results, dict(base, **{name: 'FAIL' for name in failed}))
+                calls = self.calls_file.read_text(encoding='utf-8').splitlines()
+                rest = iter(calls)
+                for pattern in (r'tag ', r'compose .* run ', r'compose .* down$', r'untag ', r'ps -aq ',
+                                r'network exists ', r'image exists '):
+                    self.assertTrue(any(re.match(pattern, line) for line in rest), (pattern, calls))
 
     def test_project_override(self):
         self.run_tests(TEST_COMPOSE_PROJECT='p1')
@@ -790,10 +1006,10 @@ class ConfigRoTmpTests(ConfigRoCase):
         (self.tmp / 'safe').mkdir()
         (self.tmp / 'p:q').symlink_to('safe')
         self.run_tests(TMPDIR=self.tmp / 'p:q', TAG_RC=0)
-        used = self.compose_env.read_text(encoding='utf-8')
+        used = self.check_args.read_text(encoding='utf-8')
         self.assertIn(f'CLAUDE_CONFIG_DIR={self.tmp}/safe/', used)
-        self.assertNotIn('p:q', used + self.check_args.read_text(encoding='utf-8'))
-        self.assertIn(f'C3C_HOME_MOUNT_RO_SOURCE={self.tmp}/safe/', self.check_args.read_text(encoding='utf-8'))
+        self.assertNotIn('p:q', used)
+        self.assertIn(f'C3C_HOME_MOUNT_RO_SOURCE={self.tmp}/safe/', used)
         self.assertEqual(list((self.tmp / 'safe').iterdir()), [])
 
     def test_tag_failure_leaves_nothing(self):
@@ -801,6 +1017,16 @@ class ConfigRoTmpTests(ConfigRoCase):
         self.assertEqual(len(self.podman_calls()), 1)
         self.assertEqual(len(self.failed_checks()), 1)
         self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_tmp_removal_failure_is_counted(self):
+        # 消せたかでなく rm の終了コードで決まることを見るので、消してから 1 を返す
+        override = 'rm() { command rm "$@"; return 1; }'
+        for tag_rc, count in ((1, 1), (0, 2)):
+            with self.subTest(tag_rc=tag_rc):
+                self.run_tests(TAG_RC=tag_rc, override=override)
+                lines = self.checks.read_text(encoding='utf-8').splitlines()
+                self.assertEqual(lines.count('設定の保護の試験の仮の置き場を消す|false'), count, lines)
+                self.assertEqual(list(self.tmp.iterdir()), [])
 
     def test_second_or_third_tmp_failure_leaves_nothing(self):
         # 1 回目は入口の守りが使う
@@ -926,6 +1152,18 @@ caller
         self.assertIn('結果: PASS=0  FAIL=1\n', result.stdout)
         self.assertNotIn('in-runner', result.stdout)
         self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_sandbox_removal_failure_is_counted(self):
+        for rc, count in ((0, 0), (1, 1)):
+            with self.subTest(rc=rc):
+                root = self.tmp / f'root{rc}'
+                root.mkdir()
+                script = (extract_functions(self, 'launcher_sandbox_cleanup', 'check', 'log')
+                          + f'rm() {{ command rm "$@"; return {rc}; }}\n'
+                          'PASS=0; FAIL=0; root=$1; launcher_sandbox_cleanup; echo "FAIL=$FAIL"')
+                result = self.run_bash('-c', script, '_', root, LOG_FILE=self.work / 'log')
+                self.assertIn(f'FAIL={count}\n', result.stdout, result.stderr)
+                self.assertFalse(root.exists())
 
     def test_every_sandbox_caller_localizes_script_dir(self):
         source = TEST_BUILD.read_text(encoding='utf-8')

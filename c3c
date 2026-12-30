@@ -3621,14 +3621,24 @@ real_dir_or_absent() {
   [[ ! -L "$1" ]] && dir_or_absent "$1"
 }
 
-# ディレクトリ $1 の中の名前の種類を確かめられるか。$1（無ければ、在る所まで遡った親）が、入る権限（x）の無いディレクトリなら
-# rc 1。その中の名前は、在っても -L・-e・-d が全部偽になり、「まだ無い」と区別できないため。
+# ディレクトリ $1 の中の名前の種類を確かめられるか。$1 か、そこまでの途中（symlink の先も）に入る権限（x）が無いと、中の名前は、
+# 在っても -L・-e・-d が全部偽になり、「まだ無い」と区別できないので rc 1。$1/. を開けないときは、stat の理由で分ける。
+# 無い・途中がディレクトリでない・symlink がループしている、なら中に名前は無いので rc 0。ほかの理由は、どれも rc 1。
 names_visible() {
-  local path="$1"
-  while [[ "$path" == /?* && ! -e "$path" && ! -L "$path" ]]; do
-    path="${path%/*}"
-  done
-  [[ ! -d "${path:-/}" || -x "${path:-/}" ]]
+  local out
+  out=$(LC_ALL=C stat -L -- "$1/." 2>&1) && return 0
+  case "$out" in
+    *": No such file or directory" | *": Not a directory" | *": Too many levels of symbolic links") return 0 ;;
+  esac
+  return 1
+}
+
+# 承認の記録の置き場の途中の 2 段の種類が正しく、その中の記録の種類を確かめられるか。止める検査と、記録を使ってよいかの
+# 判定の、どちらもこれで決める（食い違うと、検査が止めると言った置き場の記録を、--check が承認済みと言う）。--check の初めは
+# プロジェクトごとのパスがまだ無いので、CC_STATE_DIR から作る。
+approval_store_usable() {
+  local path="$CC_STATE_DIR/mcp-approvals"
+  real_dir_or_absent "$path" && real_dir_or_absent "$path/claude-project" && names_visible "$path/claude-project"
 }
 
 # 承認の記録の置き場の途中の 2 段（mcp-approvals、その下の claude-project）が、symlink か、ディレクトリでなければ止める。
@@ -3638,24 +3648,22 @@ names_visible() {
 # 確かめた後、記録を読み書きするまでの間の差し替えは見つけない。
 guard_approval_store() {
   local path
+  approval_store_usable && return 0
   for path in "$CC_STATE_DIR/mcp-approvals" "$CC_STATE_DIR/mcp-approvals/claude-project"; do
     real_dir_or_absent "$path" && continue
     guard_fail "ERROR: 承認の記録の置き場の途中（$path）が symlink か、ディレクトリではありません。取り除いてください（記録は、次の起動で確認してから作り直します。残すなら、symlink の先のディレクトリをこの場所へ移します）。起動を中止します。"
     return 1
   done
-  names_visible "$path" && return 0
   guard_fail "ERROR: 承認の記録の置き場（$path）の中を確かめられません。このディレクトリと、そこまでの途中のディレクトリに入る権限（x）が在るかを確かめてください。起動を中止します。"
   return 1
 }
 
 # このプロジェクトの承認の記録が symlink なら、使わないと知らせる（止めない。使わないのは approval_record_usable()）。設定を
-# 使うかによらず知らせる。途中の 2 段がおかしければ、記録の名前は symlink の先を通るので見ない（guard_approval_store() が
-# 知らせる）。両モードで呼ぶ。
+# 使うかによらず知らせる。置き場が使えなければ、記録の名前は symlink の先を通るか、種類を確かめられないので見ない
+# （guard_approval_store() が知らせる）。両モードで呼ぶ。
 guard_approval_records() {
   local item path
-  if ! real_dir_or_absent "$MCP_APPROVAL_STORE" || ! real_dir_or_absent "$CLAUDE_PROJECT_APPROVAL_DIR"; then
-    return 0
-  fi
+  approval_store_usable || return 0
   for item in "MCP の承認記録|$MCP_APPROVAL_RECORD" "Claude project 設定の承認記録|$CLAUDE_PROJECT_APPROVAL_RECORD"; do
     path="${item#*|}"
     if [[ -L "$path" ]]; then
@@ -3664,12 +3672,11 @@ guard_approval_records() {
   done
 }
 
-# 承認の記録 $1 を読んでよいか。途中の 2 段のどちらか（MCP の記録でも両方見る）がおかしいか、記録が symlink か、通常ファイル
-# でなければ rc 1（未承認として扱う）。何も出さない。記録を読む所は、どれも先にここを通す（--check は
-# guard_approval_store() が失敗しても先へ進むので、ここでも途中の段を見る）。
+# 承認の記録 $1 を読んでよいか。置き場が使えない（MCP の記録でも 2 段とも見る）か、記録が symlink か、通常ファイルで
+# なければ rc 1（未承認として扱う）。何も出さない。記録を読む所は、どれも先にここを通す（--check は
+# guard_approval_store() が失敗しても先へ進むので、ここでも置き場を見る）。
 approval_record_usable() {
-  real_dir_or_absent "$MCP_APPROVAL_STORE" && real_dir_or_absent "$CLAUDE_PROJECT_APPROVAL_DIR" \
-    && [[ ! -L "$1" && -f "$1" ]]
+  approval_store_usable && [[ ! -L "$1" && -f "$1" ]]
 }
 
 # c3c の checkout の固定のファイルが symlink なら、使う前に止める（先は見ない。無いファイルは、使う所の検査に任せる）。

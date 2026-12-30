@@ -1249,30 +1249,82 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
                             self.assertEqual(self.outside_tree(outside), before)
 
     def test_store_without_search_permission_stops(self):
-        # 入れないディレクトリの中の名前は、-L も -e も偽になる。「まだ無い」と読まずに止める。
+        # 入れないディレクトリの中の名前は、-L も -e も偽になる。「まだ無い」と読まずに止める。一致する記録が在っても、
+        # 承認済みとは言わない。
+        if os.geteuid() == 0:
+            self.skipTest('root は許可によらず入れる')
+        self.quiet_check()
+        self.use_project('mcp', 'claude')
+        texts = {which: self.record_text(which, check=True) for which in ('mcp', 'claude')}
+        needle = f"ERROR: 承認の記録の置き場（{self.store / 'claude-project'}）の中を確かめられません。"
+        for part in ('state', 'mcp-approvals', 'claude-project'):
+            for form in ('file', 'link'):
+                for args in ((), ('-b',), ('--check', str(self.proj)), ('--check',)):
+                    if part == 'state' and args[:1] != ('--check',):
+                        continue    # 起動は、台帳に書く前に、置き場の許可を 700 に直す
+                    with self.subTest(part=part, form=form, args=args):
+                        self.reset_store()
+                        (self.store / 'claude-project').mkdir(parents=True)
+                        shutil.rmtree(self.root / 'targets', ignore_errors=True)
+                        (self.root / 'targets').mkdir()
+                        for which, text in texts.items():
+                            self.put_record(self.record_path(which), form, text, self.root / 'targets')
+                        place = {'state': self.store.parent, 'mcp-approvals': self.store}.get(part, self.store / part)
+                        place.chmod(0o600)
+                        try:
+                            result, out = self.run_out(*(args if '--check' in args else (*args, str(self.proj))))
+                        finally:
+                            place.chmod(0o700)
+                        self.assertEqual(result.returncode, 1, out)
+                        self.assertEqual(out.count(needle), 1, out)
+                        self.assertNotIn('[y/N]', out)
+                        self.assertEqual(self.main_runs(), [])
+                        for text in self.APPROVED.values():
+                            self.assertNotIn(text, out)
+                        self.assertNotIn(self.RECORD_NOTICE, out)
+                        if '--check' in args:
+                            self.assertIn('c3c が自分で使う場所: FAIL', out)
+
+    def test_store_behind_symlinked_state(self):
+        # state（~/.local/state/c3c）そのものの symlink は使える。先へ行く途中に入れなければ、先が在っても無くても止める。
+        # 途中に入れて、先が無いだけなら、「まだ無い」と読む。
         if os.geteuid() == 0:
             self.skipTest('root は許可によらず入れる')
         self.quiet_check()
         self.use_project()
+        state = self.store.parent
         needle = f"ERROR: 承認の記録の置き場（{self.store / 'claude-project'}）の中を確かめられません。"
-        for part in ('state', 'mcp-approvals', 'claude-project'):
+        for case, target, mode, stops in (
+            ('入れない・先が在る', 'private/state', 0o600, True),
+            ('入れない・先が無い', 'private/nowhere', 0o600, True),
+            ('入れない・.. で出た先が在る', 'private/../state', 0o600, True),
+            ('入れる・先が在る', 'private/state', 0o700, False),
+            ('入れる・.. で出た先が在る', 'private/../state', 0o700, False),
+            ('入れる・先が無い', 'private/nowhere', 0o700, False),
+        ):
             for args in ((), ('-b',), ('--check', str(self.proj)), ('--check',)):
-                if part == 'state' and args[:1] != ('--check',):
-                    continue    # 起動は、台帳に書く前に、置き場の許可を 700 に直す
-                with self.subTest(part=part, args=args):
+                with self.subTest(case=case, args=args):
                     self.reset_store()
-                    (self.store / 'claude-project').mkdir(parents=True)
-                    place = {'state': self.store.parent, 'mcp-approvals': self.store}.get(part, self.store / part)
-                    place.chmod(0o600)
+                    if state.is_symlink():
+                        state.unlink()
+                    shutil.rmtree(state, ignore_errors=True)
+                    state.parent.mkdir(parents=True, exist_ok=True)
+                    base = self.root / 'moved'
+                    shutil.rmtree(base, ignore_errors=True)
+                    for path in ('private/state', 'state'):
+                        (base / path / 'mcp-approvals' / 'claude-project').mkdir(parents=True)
+                    state.symlink_to(base / target)
+                    (base / 'private').chmod(mode)
                     try:
                         result, out = self.run_out(*(args if '--check' in args else (*args, str(self.proj))))
                     finally:
-                        place.chmod(0o700)
-                    self.assertEqual(result.returncode, 1, out)
-                    self.assertEqual(out.count(needle), 1, out)
-                    self.assertEqual(self.main_runs(), [])
+                        (base / 'private').chmod(0o700)
+                        state.unlink()
+                    self.assertEqual(out.count(needle), int(stops), out)
+                    self.assertEqual(result.returncode, int(stops), out)
+                    self.assertEqual(len(self.main_runs()), int(not stops and '--check' not in args), out)
                     if '--check' in args:
-                        self.assertIn('c3c が自分で使う場所: FAIL', out)
+                        self.assertEqual('c3c が自分で使う場所: FAIL' in out, stops, out)
 
     def test_check_reports_leftover_codex_record(self):
         # mcp-approvals が実体のディレクトリなら、v21 までの codex は、種類によらず 1 行で知らせる。

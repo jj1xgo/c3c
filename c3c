@@ -65,9 +65,9 @@ export -n \
   fallback fetch_rc file files fixed form forms_rc found fp fp_desc fp_json from_ledger from_ledger_flags \
   gh_meta given_paths grep_rc grep_status hash home home_target hops host_codex_home host_home i id \
   identity_store image_args image_check_tmp image_desc image_exists_rc image_json image_rc img_desc info \
-  info_prefix input item key kind label launcher_dir launcher_path layout ledger_fd ledger_tmp leftover \
+  info_prefix input item key kind label launcher_dir launcher_path layout ledger_fd ledger_rc ledger_tmp leftover \
   leftover_bytes legacy_path line link links mcp_config mcp_confirm mid mine n name new new_path next nf_key \
-  node_value normalized now old origin_text other out override own p pair part parts pass path phase \
+  node_value normalized now old origin_text other out override own own_rc p pair part parts pass path phase \
   pin_file preference_store project project_confirm project_count project_err project_hash project_out project_rc \
   protected protected_mids pwd_attrs pwd_probe q_new q_old rand rc real real_home real_relative recorded recorded_base_image \
   recorded_hash recorded_ref ref relative removed_setting_rc repo resolve_rc resolved rest ro_source ro_spelled \
@@ -497,7 +497,7 @@ readonly RUN_DIR
 # 旧名 ~/.local/state/claude-container は v16 で自動移行と読み取りを廃止した（改名 第 2 段）。旧が残っていれば
 # 検出して案内するだけで、中身は読まない・移さない・消さない（移さずに進めると承認の確認がもう一度出る＝
 # 確認の側に倒れる）。案内の mv は -T 付き（新が既にあるとき旧を新の中へ入れ子にしない）で、パスは %q で
-# クォートする（$HOME に ' や空白を含んでもそのまま打てる）。判定は lstat（symlink を辿らない）。
+# クォートする（$HOME に ' や空白を含んでもそのまま打てる）。有無と種類は symlink の先を見る（中身は読まない）。
 # $HOME から直接算出して readonly にし、プロジェクト側 env からの上書きを封じる（#39）。
 # ここは関数定義セクションより前なので guard_warn は使えない（stderr へ直接出す）。
 resolve_state_dir() {
@@ -603,7 +603,11 @@ clean_project() {
   echo "ネットワークを削除します: ${PROJECT_NAME}_default"
   podman network rm "${PROJECT_NAME}_default" 2>/dev/null && echo "削除しました。" || echo "ネットワークがないのでスキップします。"
   echo "ステージング済みビルドコンテキストを削除します: $BUILD_CONTEXT_DIR"
-  rm -rf "$BUILD_CONTEXT_DIR" && echo "削除しました。" || echo "見つからないのでスキップします。"
+  if [[ -L "${BUILD_CONTEXT_DIR%/*}" ]]; then
+    echo "置き場（${BUILD_CONTEXT_DIR%/*}）が symlink なので、辿らずにスキップします。symlink を取り除いてください。"
+  else
+    rm -rf "$BUILD_CONTEXT_DIR" && echo "削除しました。" || echo "見つからないのでスキップします。"
+  fi
   # 承認の記録の置き場（mcp-approvals、mcp-approvals/claude-project）は clean_state_entry() で symlink を辿らずに入って消す（#284）。
   clean_state_entry "MCP 承認記録" "$MCP_APPROVAL_RECORD" file "$PROJECT_NAME" mcp-approvals
   clean_state_entry "Claude project 設定の承認記録" "$CLAUDE_PROJECT_APPROVAL_RECORD" file "$PROJECT_NAME.json" mcp-approvals claude-project
@@ -614,12 +618,13 @@ clean_project() {
   # 行まで消すので、台帳には触れずに飛ばす（#308）。ほかの清掃は行い、終了コードは変えない。
   # 標準エラー出力が閉じていても set -e で止めない（|| true）。defer_hup_term は呼ばない。
   # 改行の有無を先に分け、台帳の有無はそれぞれの枝で 1 回だけ見る（有無を見た直後に並んで動く通常起動が
-  # 台帳を作っても、改行を含むパスで書き換えの枝に入らない）。WARNING は台帳があるときだけ出す。
+  # 台帳を作っても、改行を含むパスで書き換えの枝に入らない）。WARNING は台帳の名前が在るときだけ出す（種類と、symlink の
+  # 先は見ない。触れずに飛ばすので、使ってよい台帳かを見る ledger_usable() は通さない）。
   if [[ "$WORKING_DIR" == *$'\n'* ]]; then
-    if [[ -f "$CC_LEDGER_FILE" ]]; then
+    if [[ -L "$CC_LEDGER_FILE" || -e "$CC_LEDGER_FILE" ]]; then
       echo "WARNING: 対象のパスに改行が含まれるため、起動台帳（1 行に 1 つのパス）には触れずに飛ばします: $CC_LEDGER_FILE" >&2 || true
     fi
-  elif [[ -f "$CC_LEDGER_FILE" ]]; then
+  elif ledger_usable "WARNING: " "このプロジェクトの行を消しません" && [[ -f "$CC_LEDGER_FILE" ]]; then
     echo "起動台帳から $WORKING_DIR を削除します: $CC_LEDGER_FILE"
     # 一時台帳は毎回別名・生成時から所有者のみ。旧版の固定 .tmp は再利用しない。
     # EXIT の trap と信号の無視はこのサブシェルだけに閉じ、失敗時も今回作ったファイルだけを後始末する。
@@ -737,6 +742,7 @@ resolve_project_directory() {
     fi
     # 台帳は1行1パス。改行を grep の複数パターンとして解釈させない。
     if [[ "$candidate" != *$'\n'* ]] && candidate=$(realpath -ms -- "$candidate" 2>/dev/null) \
+        && ledger_usable "WARNING: " "対象の照合に使いません" \
         && [[ -f "$CC_LEDGER_FILE" ]] && grep -xF -- "$candidate" "$CC_LEDGER_FILE" >/dev/null; then
       WORKING_DIR="$candidate"
       echo "INFO: 削除済みディレクトリを起動台帳のパスで清掃します: $WORKING_DIR"
@@ -853,6 +859,19 @@ select_project_conf_dir() {
   return 0
 }
 
+# 起動台帳を使ってよいか。台帳が無いか、symlink でない通常ファイルなら、何も出さずに rc 0。ほか（symlink は先の有無に
+# よらない。ディレクトリ・FIFO なども）は、$1（行頭）と $2（この操作でしないこと）を入れた 1 行を標準エラー出力へ出して
+# rc 1。先は見ない。台帳を読む・書く・書き換える所は、どれも先にここを通す。
+# 呼び出しは if・elif・&&・|| の条件の位置に置く（標準エラー出力が閉じていても、set -e で止まらずに rc 1 まで進む）。
+# --check の集計（CHECK_HAS_*）には触れない（台帳はプロジェクトに属さない）。
+ledger_usable() {
+  if [[ ! -L "$CC_LEDGER_FILE" && ( ! -e "$CC_LEDGER_FILE" || -f "$CC_LEDGER_FILE" ) ]]; then
+    return 0
+  fi
+  print_guard_lines "$1起動台帳 $CC_LEDGER_FILE が symlink か、通常ファイルではありません。$2。取り除くと、次の起動で新しく作ります（中身を残すなら、symlink の先のファイルをこの場所へ移します）。" >&2
+  return 1
+}
+
 # 起動台帳への記録（内部運用issue参照）。--clean/--check では記録しない。
 # fail-closed ガードで停止する起動でも記録する（--check で診断したいのはまさに
 # そのプロジェクトのため）。台帳は補助台帳であり、記録失敗は起動を止めない
@@ -869,6 +888,7 @@ record_project_in_ledger() {
     echo "WARNING: 対象のパスに改行が含まれるため、起動台帳（1 行に 1 つのパス）に記録しません。引数なしの --check の一括診断の対象になりません。" >&2 || true
     return 0
   fi
+  ledger_usable "WARNING: " "このプロジェクトを記録しません（引数なしの --check の対象になりません）" || return 0
   if [[ -f "$CC_LEDGER_FILE" ]] && grep -qxF -- "$WORKING_DIR" "$CC_LEDGER_FILE" 2>/dev/null; then
     return 0
   fi
@@ -1819,7 +1839,7 @@ check_claude_project_approval() {
     return 0
   fi
   expected=$(claude_project_record_content "$CLAUDE_PROJECT_HASH")
-  if [[ -f "$CLAUDE_PROJECT_APPROVAL_RECORD" ]]; then
+  if approval_record_usable "$CLAUDE_PROJECT_APPROVAL_RECORD"; then
     recorded=$(cat "$CLAUDE_PROJECT_APPROVAL_RECORD" 2>/dev/null || echo "")
   fi
   if [[ -n "$recorded" && "$recorded" == "$expected" ]]; then
@@ -2965,14 +2985,6 @@ guard_mount_source_mids() {
   if dir_or_absent "$CC_STATE_DIR"; then
     guard_path_mids "c3c の state directory" "" "" "" "$CC_STATE_DIR" || rc=1
   fi
-  # 承認の記録は、この起動で使わなくても、在れば見る。
-  check_paths=()
-  for path in "$MCP_APPROVAL_RECORD" "$CLAUDE_PROJECT_APPROVAL_RECORD"; do
-    if [[ -f "$path" ]]; then check_paths+=("$path"); fi
-  done
-  if [[ ${#check_paths[@]} -gt 0 ]]; then
-    guard_path_mids "承認の記録" "" "" "" "${check_paths[@]}" || rc=1
-  fi
   guard_host_read_mids || rc=1
   return "$rc"
 }
@@ -3604,6 +3616,127 @@ base_image_pull_ref() {
   printf 'docker.io/library/%s\n' "$value"
 }
 
+# $1 が、symlink でないディレクトリか、まだ無いか（ディレクトリへの symlink も偽）。
+real_dir_or_absent() {
+  [[ ! -L "$1" ]] && dir_or_absent "$1"
+}
+
+# ディレクトリ $1 の中の名前の種類を確かめられるか。$1 か、そこまでの途中（symlink の先も）に入る権限（x）が無いと、中の名前は、
+# 在っても -L・-e・-d が全部偽になり、「まだ無い」と区別できないので rc 1。$1/. を開けないときは、stat の理由で分ける。
+# 無い・途中がディレクトリでない・symlink がループしている、なら中に名前は無いので rc 0。ほかの理由は、どれも rc 1。
+names_visible() {
+  local out
+  out=$(LC_ALL=C stat -L -- "$1/." 2>&1) && return 0
+  case "$out" in
+    *": No such file or directory" | *": Not a directory" | *": Too many levels of symbolic links") return 0 ;;
+  esac
+  return 1
+}
+
+# 承認の記録の置き場の途中の 2 段の種類が正しく、その中の記録の種類を確かめられるか。止める検査と、記録を使ってよいかの
+# 判定の、どちらもこれで決める（食い違うと、検査が止めると言った置き場の記録を、--check が承認済みと言う）。--check の初めは
+# プロジェクトごとのパスがまだ無いので、CC_STATE_DIR から作る。
+approval_store_usable() {
+  local path="$CC_STATE_DIR/mcp-approvals"
+  real_dir_or_absent "$path" && real_dir_or_absent "$path/claude-project" && names_visible "$path/claude-project"
+}
+
+# 承認の記録の置き場の途中の 2 段（mcp-approvals、その下の claude-project）が、symlink か、ディレクトリでなければ止める。
+# 入る権限が無くて、2 段か記録の種類を確かめられないときも止める。
+# 先がどこか、先が在るかは比べない。どのプロジェクトにも共通の場所なので、この設定を使わないプロジェクトでも止める。
+# 起動では確認の画面より前、--check では run_check_mode() の初めに 1 回呼ぶ（check_one_project() では呼ばない）。
+# 確かめた後、記録を読み書きするまでの間の差し替えは見つけない。
+guard_approval_store() {
+  local path
+  approval_store_usable && return 0
+  for path in "$CC_STATE_DIR/mcp-approvals" "$CC_STATE_DIR/mcp-approvals/claude-project"; do
+    real_dir_or_absent "$path" && continue
+    guard_fail "ERROR: 承認の記録の置き場の途中（$path）が symlink か、ディレクトリではありません。取り除いてください（記録は、次の起動で確認してから作り直します。残すなら、symlink の先のディレクトリをこの場所へ移します）。起動を中止します。"
+    return 1
+  done
+  guard_fail "ERROR: 承認の記録の置き場（$path）の中を確かめられません。このディレクトリと、そこまでの途中のディレクトリに入る権限（x）が在るかを確かめてください。起動を中止します。"
+  return 1
+}
+
+# このプロジェクトの承認の記録が symlink なら、使わないと知らせる（止めない。使わないのは approval_record_usable()）。設定を
+# 使うかによらず知らせる。置き場が使えなければ、記録の名前は symlink の先を通るか、種類を確かめられないので見ない
+# （guard_approval_store() が知らせる）。両モードで呼ぶ。
+guard_approval_records() {
+  local item path
+  approval_store_usable || return 0
+  for item in "MCP の承認記録|$MCP_APPROVAL_RECORD" "Claude project 設定の承認記録|$CLAUDE_PROJECT_APPROVAL_RECORD"; do
+    path="${item#*|}"
+    if [[ -L "$path" ]]; then
+      guard_warn "WARNING: ${item%%|*}（$path）が symlink なので使わず、未承認として扱います。symlink を取り除いてください（確認の画面で承認したときは、通常のファイルの記録に置き換えます。先のファイルは変えません）。"
+    fi
+  done
+}
+
+# 承認の記録 $1 を読んでよいか。置き場が使えない（MCP の記録でも 2 段とも見る）か、記録が symlink か、通常ファイルで
+# なければ rc 1（未承認として扱う）。何も出さない。記録を読む所は、どれも先にここを通す（--check は
+# guard_approval_store() が失敗しても先へ進むので、ここでも置き場を見る）。
+approval_record_usable() {
+  approval_store_usable && [[ ! -L "$1" && -f "$1" ]]
+}
+
+# c3c の checkout の固定のファイルが symlink なら、使う前に止める（先は見ない。無いファイルは、使う所の検査に任せる）。
+# 一覧は、c3c と compose*.yml が使う $RUN_DIR の下のファイルの全部（tests/test_own_places.py が照らす）。empty.gitconfig は
+# guard_gitconfig_file() が見る。プロジェクトによらないので、check_one_project() では呼ばず、run_check_mode() の初めに 1 回
+# 呼ぶ。symlink の先のスクリプトを走らせないよう、起動でも --check でも、固定のファイルを使うどの処理よりも前に呼ぶ。
+guard_checkout_files() {
+  local name links=""
+  for name in Dockerfile.claude allowed-domains.txt check-boundary-files.sh claude-project-audit.py codex-launcher.sh \
+    codex-version.txt compose.agents.yml compose.home-mount-ro.yml compose.home-mount.yml compose.image-pin.yml \
+    compose.ipv6.yml compose.plugins-alias.yml compose.preflight.yml compose.shared-home.yml compose.shared-host.yml \
+    compose.yml entrypoint.sh firewall-refresh.py git-askpass.sh init-firewall.sh install-apt-sources.sh ipv6-firewall.py \
+    node-version.txt packages.txt project-images.py requirements.txt validate-build-input.sh; do
+    if [[ -L "$RUN_DIR/$name" ]]; then
+      # 「、」の直後に } を置かない（GBK のロケールでは、文字の終わりのバイトと } が 1 文字に読まれ、構文が崩れる）。
+      [[ -z "$links" ]] || links+="、"
+      links+="$RUN_DIR/$name"
+    fi
+  done
+  [[ -n "$links" ]] || return 0
+  guard_fail "ERROR: c3c の checkout の固定のファイルが symlink です（$links）。c3c は symlink の先を使いません。symlink を取り除き、git で元のファイルに戻してください（別のディスクに置きたいときは、checkout ごと移します）。起動を中止します。"
+  return 1
+}
+
+# ビルドの材料の置き場の親（.build-context）が、symlink か、ディレクトリでなければ止める。先がどこか、先が在るかは比べない。
+# 入る権限が無くて、中の名前の種類を確かめられないときも止める。
+# 全プロジェクトに共通の場所なので、guard_approval_store() と同じく、--check では run_check_mode() の初めに 1 回呼ぶ
+# （check_one_project() では呼ばない）。
+guard_build_context_root() {
+  if ! real_dir_or_absent "$RUN_DIR/.build-context"; then
+    guard_fail "ERROR: ビルドの材料の置き場（$RUN_DIR/.build-context）が symlink か、ディレクトリではありません。取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
+    return 1
+  fi
+  names_visible "$RUN_DIR/.build-context" && return 0
+  guard_fail "ERROR: ビルドの材料の置き場（$RUN_DIR/.build-context）の中を確かめられません。このディレクトリに入る権限（x）が在るかを確かめてください。起動を中止します。"
+  return 1
+}
+
+# このプロジェクトのビルドの材料の置き場と、その直下を見る。c3c が直下に置くのは通常ファイルだけなので、ほかの種類
+# （symlink・ディレクトリ・FIFO など）が在れば止める。-ignore_readdir_race は、同じプロジェクトの別の起動が、読んでいる間に
+# 一時ファイルを消しても失敗にしないため。親が symlink なら、先の中は見ない（guard_build_context_root() が知らせる）。
+# 親に入る権限が無いときも、-d が偽になって何も見ない（同じ）。両モードで呼ぶ。
+guard_build_context_dir() {
+  local path
+  [[ ! -L "$RUN_DIR/.build-context" ]] || return 0
+  if ! real_dir_or_absent "$BUILD_CONTEXT_DIR"; then
+    guard_fail "ERROR: ビルドの材料の置き場（$BUILD_CONTEXT_DIR）が symlink か、ディレクトリではありません。取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
+    return 1
+  fi
+  [[ -d "$BUILD_CONTEXT_DIR" ]] || return 0
+  if ! names_visible "$BUILD_CONTEXT_DIR" || ! path=$(find "$BUILD_CONTEXT_DIR" -ignore_readdir_race -mindepth 1 -maxdepth 1 ! -type f -print -quit 2>/dev/null); then
+    guard_fail "ERROR: ビルドの材料の置き場（$BUILD_CONTEXT_DIR）の中を確かめられません。権限と、PATH の find が GNU findutils のものかを確かめてください。起動を中止します。"
+    return 1
+  fi
+  if [[ -n "$path" ]]; then
+    guard_fail "ERROR: ビルドの材料の置き場の中の $path が、symlink などの、通常のファイルではないものです。取り除いてください（次のビルドで作り直します）。起動を中止します。"
+    return 1
+  fi
+}
+
 # MCP監査ゲートの状態判定（読み取り専用部分。内部運用issue対応で check_mcp_approval()
 # から分離）。書き込み・TTY確認・export は一切行わない。--check モードの診断とTOFU承認の
 # 実処理が同一ロジックを共有するために分離した。
@@ -3642,7 +3775,7 @@ compute_mcp_state() {
   # ここも printf '%s\n' で末尾改行を復元してから計算する（'%s' だと $() の改行除去により
   # 同一入力でも異なるハッシュになり、TOFU照合が常に不一致になるバグを検証中に発見した）。
   current_hash=$(printf '%s\n' "$stdio_json" | sha256sum | cut -c1-64)
-  if [[ -f "$MCP_APPROVAL_RECORD" ]]; then
+  if approval_record_usable "$MCP_APPROVAL_RECORD"; then
     recorded_hash=$(cat "$MCP_APPROVAL_RECORD" 2>/dev/null || echo "")
   fi
 
@@ -3958,8 +4091,24 @@ stage_build_context() {
   # 配列に読んで for で回す（ls … | while ではパイプの右側がサブシェルになり、
   # 中の return と exit が関数に伝わらない）。
   local -a candidates=()
-  # shellcheck disable=SC2012 # パスは PROJECT_NAME（サニタイズ済み）+ 固定ファイル名のみで空白・改行を含まない
-  mapfile -t candidates < <(ls -t "$RUN_DIR"/.build-context/*/github-meta.json 2>/dev/null)
+  # symlink を通るものは、先を辿る前に外す。ls の出力は名前として読まない（改行や、QUOTING_STYLE の引用符で崩れる）。
+  local path i
+  for path in "$RUN_DIR"/.build-context/*; do
+    [[ "$path" != "$BUILD_CONTEXT_DIR" && "$path" != *$'\n'* ]] || continue
+    if [[ -L "$path" || ( -d "$path" && -L "$path/github-meta.json" ) ]]; then
+      guard_warn "WARNING: GitHub meta スナップショット $path/github-meta.json は、symlink を通るので使いません。symlink を取り除いてください（そのプロジェクトの次のビルドで作り直します）"
+      continue
+    fi
+    path+=/github-meta.json
+    [[ -f "$path" ]] || continue
+    # 新しい順に差し込む。同じ時刻なら、ファイルのパスの順（ls -t と同じ。親の名前の順とは逆になることがある）
+    for i in "${!candidates[@]}"; do
+      [[ "$path" -nt "${candidates[i]}" || ( ! "$path" -ot "${candidates[i]}" && "$path" < "${candidates[i]}" ) ]] || continue
+      candidates=("${candidates[@]:0:i}" "$path" "${candidates[@]:i}")
+      continue 2
+    done
+    candidates+=("$path")
+  done
   for sibling in "${candidates[@]}"; do
     [[ "$sibling" -ef "$BUILD_CONTEXT_DIR/github-meta.json" ]] && continue
     if sh "$BUILD_CONTEXT_DIR/validate-build-input.sh" github-meta "$sibling"; then
@@ -4118,6 +4267,8 @@ check_one_project() {
   guard_claude_json || true
   guard_codex_dir_overlaps || true
   guard_mount_source_mids || true
+  guard_approval_records || true
+  guard_build_context_dir || true
   prepare_claude_config_ro || true
   prepare_claude_json_mountpoint || true
   guard_plugins_alias || true
@@ -4226,7 +4377,7 @@ check_one_project() {
           read -r project_hash project_count <<<"$project_out"
           if [[ "$project_count" == 0 ]]; then
             echo "[OK]   Claude project 設定ゲート: 対象の設定なし"
-          elif [[ -f "$CLAUDE_PROJECT_APPROVAL_RECORD" && "$(cat "$CLAUDE_PROJECT_APPROVAL_RECORD" 2>/dev/null || true)" == "$(claude_project_record_content "$project_hash")" ]]; then
+          elif approval_record_usable "$CLAUDE_PROJECT_APPROVAL_RECORD" && [[ "$(cat "$CLAUDE_PROJECT_APPROVAL_RECORD" 2>/dev/null || true)" == "$(claude_project_record_content "$project_hash")" ]]; then
             echo "[OK]   Claude project 設定ゲート: 承認済み（ホストでの参考判定。コンテナ内の見え方と異なる場合は起動時に確認が出ます）"
           else
             echo "[INFO] Claude project 設定ゲート: 未承認または変更あり。起動時に確認プロンプトが出ます"
@@ -4271,7 +4422,7 @@ check_one_project() {
 }
 
 # v22 で使わなくなった state の置き場（v21 までの CLI の選択の記憶）が残っていれば、--check で 1 行ずつ知らせる。
-# 見るのは有無（lstat。壊れた symlink も残りとして数える）だけで、中には入らない・書かない・消さない。
+# 見るのは有無（-e、次に -L。symlink は先が在っても無くても残りとして数える）だけで、中には入らない・書かない・消さない。
 # --check の集計と終了コードには入れない（常に 0 を返す）。run_check_mode() が 1 回の --check につき 1 回呼ぶ。
 report_leftover_place() {
   # $1: 置き場、$2: 何の記録か
@@ -4282,7 +4433,8 @@ report_leftover_place() {
 }
 check_leftover_state() {
   report_leftover_place "$CC_STATE_DIR/agent-preferences" "v21 までの CLI の選択の記憶"
-  report_leftover_place "$CC_STATE_DIR/mcp-approvals/codex" "v21 までの Codex の MCP 承認記録"
+  # mcp-approvals が symlink なら、codex はその先のものなので見ない（guard_approval_store() が知らせる）。
+  [[ -L "$CC_STATE_DIR/mcp-approvals" ]] || report_leftover_place "$CC_STATE_DIR/mcp-approvals/codex" "v21 までの Codex の MCP 承認記録"
   return 0
 }
 
@@ -4292,11 +4444,21 @@ check_leftover_state() {
 run_check_mode() (
   # 一時ファイルと後始末の trap をこの診断プロセスだけに閉じる。
   umask 077
+  # この後の診断は固定のファイル（project-images.py など）を走らせるので、symlink なら、何も調べずにここで終わる。
+  # guard_fail がここで終わらせないよう、subshell の中だけ CHECK_MODE を 1 にする（下の 2 つも同じ）。
+  ( CHECK_MODE=1; guard_checkout_files ) 2>&1 || return 1
   # state directory の通知（resolve_state_dir）。state はプロジェクトに属さないので、プロジェクト単位の
   # 集計（サマリの WARN 数）と終了コードには入れない。
   if [[ -n "$CC_STATE_NOTICE" ]]; then
     echo "[WARN] $CC_STATE_NOTICE"
   fi
+  # c3c が自分のために使う場所のうち、どのプロジェクトにも共通のもの。対象の数によらず、ここで 1 回だけ見る。使えなければ
+  # own_rc を 1 にして、最後に 1 で終わる。台帳が使えなければ（ledger_rc）、台帳を読まず、台帳と照らすイメージの一括の
+  # 診断・清掃（project-images.py。同じ台帳を拒んで、同じ異常をもう一度知らせる）もしない。引数の対象は診断する。
+  local own_rc=0 ledger_rc=0
+  ledger_usable "[FAIL] " "引数なしの一括診断と、台帳と照らすイメージの一括の診断・清掃をしません" 2>&1 || { ledger_rc=1; own_rc=1; }
+  ( CHECK_MODE=1; guard_approval_store ) 2>&1 || own_rc=1
+  ( CHECK_MODE=1; guard_build_context_root ) 2>&1 || own_rc=1
   local -a targets=()
   local -a from_ledger_flags=()
   if [[ $# -gt 0 ]]; then
@@ -4305,7 +4467,7 @@ run_check_mode() (
       targets+=("$d")
       from_ledger_flags+=(0)
     done
-  else
+  elif [[ $ledger_rc -eq 0 ]]; then
     if [[ ! -s "$CC_LEDGER_FILE" ]]; then
       echo "起動台帳が空です（$CC_LEDGER_FILE）。まだ通常起動が記録されていません。--check <directory> で個別指定できます。"
       # 第 1 段を経ずに v16 へ上げた利用者は、台帳が旧 state 側にしかない。旧は読まず、移してから再実行する
@@ -4343,7 +4505,9 @@ run_check_mode() (
   local -a unresolved=()
   # ヘルパーへ渡したパス（"$@" と同じ並び。外した対象は空）。清掃の後に、渡された綴りへ戻すのに使う。
   local -a given_paths=()
-  if command -v python3 >/dev/null 2>&1 && [[ -f "$RUN_DIR/project-images.py" ]]; then
+  if [[ $ledger_rc -ne 0 ]]; then
+    :    # 上で知らせた
+  elif command -v python3 >/dev/null 2>&1 && [[ -f "$RUN_DIR/project-images.py" ]]; then
     image_check_tmp=$(mktemp -d /tmp/cc-project-images.XXXXXX) || return 1
     trap 'rm -rf -- "$image_check_tmp"' EXIT
     if [[ $CLEAN_MISSING -eq 1 ]]; then
@@ -4457,6 +4621,7 @@ for row in data["paths"]:
   echo "PASS: $pass   WARN: $warn   FAIL: $fail"
   [[ $image_rc -eq 0 ]] || echo "イメージ診断・清掃: FAIL"
   [[ $removed_setting_rc -eq 0 ]] || echo "シェル環境の設定: FAIL（CODEX_HOST_PLUGINS）"
+  [[ $own_rc -eq 0 ]] || echo "c3c が自分で使う場所: FAIL（上の [FAIL]・ERROR の行）"
   if [[ ${#fail_names[@]} -gt 0 ]]; then
     echo "リビルド前に対応が必要:"
     local n
@@ -4465,7 +4630,7 @@ for row in data["paths"]:
     done
     return 1
   fi
-  [[ $removed_setting_rc -eq 0 ]] || return 1
+  [[ $removed_setting_rc -eq 0 && $own_rc -eq 0 ]] || return 1
   return "$image_rc"
 )
 
@@ -4514,6 +4679,7 @@ cd -- "$WORKING_DIR" 2>/dev/null || guard_fail "ERROR: ディレクトリを開�
   "パスが存在するディレクトリか、アクセス権があるかを確認してください。"
 
 record_project_in_ledger
+guard_checkout_files
 
 # 設定ディレクトリ（.c3c）の選択。旧名 .claude-container.d があれば止める。--clean の分岐より後・env 読込より前。
 # 二重配置・型不正はここで fail-closed に止まる（ビルドや env 読込へ進まない）。
@@ -4554,6 +4720,10 @@ guard_ipv6
 guard_claude_json
 guard_codex_dir_overlaps
 guard_mount_source_mids
+guard_approval_store
+guard_approval_records
+guard_build_context_root
+guard_build_context_dir
 guard_asset_drift
 guard_image_layout
 if [[ $BYPASS -eq 1 ]]; then

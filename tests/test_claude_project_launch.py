@@ -14,6 +14,7 @@ import shlex
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import unittest
 
@@ -1022,6 +1023,329 @@ class ApprovalStoreSymlinkTests(ClaudeProjectLaunchCase):
                         self.assertFalse(os.path.lexists(record))
                     else:
                         self.assertEqual((record / 'inner' / 'data').read_text(), 'data\n')
+
+    # --- 記録か置き場の途中が symlink のとき、先を使わない ------------------------
+
+    RECORD_NOTICE = 'が symlink なので使わず、未承認として扱います。'
+    STEP_ERROR = 'ERROR: 承認の記録の置き場の途中（'
+    LEFTOVER = 'v22 で使わなくなった記録が残っています'
+    APPROVED = {'mcp': 'MCP監査ゲート: stdio 型サーバー承認済み', 'claude': 'Claude project 設定ゲート: 承認済み'}
+
+    def use_project(self, *gates):
+        """プロジェクトを、gates（mcp・claude）の設定だけを持つものにする。"""
+        shutil.rmtree(self.proj / '.claude', ignore_errors=True)
+        (self.proj / '.mcp.json').unlink(missing_ok=True)
+        self.state['claude_preflight'] = {'stdout': claude_protocol()}
+        if 'mcp' in gates:
+            self.use_mcp()
+        if 'claude' in gates:
+            (self.proj / '.claude').mkdir()
+            (self.proj / '.claude' / 'settings.json').write_text('{"hooks": {}}')
+            self.state['claude_preflight'] = {'stdout': claude_protocol()}
+
+    def record_path(self, which, store=None):
+        store = store or self.store
+        return store / self.project_name() if which == 'mcp' else store / 'claude-project' / f'{self.project_name()}.json'
+
+    def record_text(self, which, check=False):
+        """今の設定と一致する記録の中身。--check の Claude の分は、ホストの検査が出す hash で作る。"""
+        if which == 'mcp':
+            return MCP_RECORD_HASH
+        value = HASH_A
+        if check:
+            result = subprocess.run([sys.executable, '-I', str(self.runner / 'claude-project-audit.py'), '--root', str(self.proj),
+                                     'snapshot'], capture_output=True, text=True, check=True)
+            value = json.loads(result.stdout)['hash']
+        return '{"protocol_version":1,"hash":"%s"}\n' % value
+
+    def fresh_outside(self):
+        shutil.rmtree(self.root / 'outside', ignore_errors=True)
+        return self.make_outside('outside')
+
+    def put_record(self, path, kind, text, outside):
+        """記録 path を、通常ファイルか、outside の中のファイルへの symlink（先が在る・無い）にする。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if kind == 'file':
+            path.write_text(text)
+            return
+        target = outside / f'record-{path.name}'
+        if kind == 'link':
+            target.write_text(text)
+            target.chmod(0o644)
+        path.symlink_to(target)
+
+    def quiet_check(self):
+        """--check が、承認の記録のほかの理由では WARN にならない土台にする。"""
+        for name in ('packages.txt', 'requirements.txt', 'allowed-domains.txt'):
+            (self.conf / name).write_text('')
+        for name in ('hooks', 'skills', 'plugins', 'commands', 'agents', 'workflows', 'rules', 'output-styles', 'dev-mods', '.git'):
+            (self.home / '.claude' / name).mkdir()
+        for name in ('settings.json', 'CLAUDE.md', 'statusline.sh', '.claude.json'):
+            (self.home / '.claude' / name).write_text('')
+        self.state['image_exists'] = False
+
+    def run_out(self, *args, **kwargs):
+        result = self.run_launcher(*args, **kwargs)
+        return result, result.stdout + result.stderr
+
+    def test_check_reports_symlinked_record_as_unapproved(self):
+        self.quiet_check()
+        for which in ('mcp', 'claude'):
+            for kind in ('file', 'link', 'dangling'):
+                with self.subTest(which=which, kind=kind):
+                    self.use_project(which)
+                    self.reset_store()
+                    outside = self.fresh_outside()
+                    self.put_record(self.record_path(which), kind, self.record_text(which, check=True), outside)
+                    before = self.outside_tree(outside)
+                    result, out = self.run_out('--check', str(self.proj))
+                    self.assertEqual(result.returncode, 0, out)
+                    if kind == 'file':    # 土台の確かめ: 通常ファイルなら承認済みで、ほかの WARN も無い
+                        self.assertIn(self.APPROVED[which], out)
+                        self.assertIn('→ 結果: PASS', out)
+                    else:
+                        self.assertIn(self.RECORD_NOTICE, out)
+                        self.assertNotIn(self.APPROVED[which], out)
+                        self.assertIn('→ 結果: WARN', out)
+                    self.assertEqual(self.outside_tree(outside), before)
+
+    def test_symlinked_record_is_reported_when_unused(self):
+        self.quiet_check()
+        self.use_project()
+        for which in ('mcp', 'claude'):
+            for kind in ('link', 'dangling'):
+                for mode, args in (('launch', ()), ('check', ('--check',))):
+                    with self.subTest(which=which, kind=kind, mode=mode):
+                        self.reset_store()
+                        outside = self.fresh_outside()
+                        self.put_record(self.record_path(which), kind, self.record_text(which), outside)
+                        before = self.outside_tree(outside)
+                        result, out = self.run_out(*args, str(self.proj))
+                        self.assertEqual(result.returncode, 0, out)
+                        self.assertIn(self.RECORD_NOTICE, out)
+                        if mode == 'launch':
+                            self.assertEqual(len(self.main_runs()), 1, out)
+                        else:
+                            self.assertIn('→ 結果: WARN', out)
+                        self.assertEqual(self.outside_tree(outside), before)
+
+    def test_symlinked_record_without_tty(self):
+        for which in ('mcp', 'claude'):
+            for kind in ('link', 'dangling'):
+                for args in ((), ('-b',)):
+                    with self.subTest(which=which, kind=kind, args=args):
+                        self.use_project(which)
+                        self.reset_store()
+                        outside = self.fresh_outside()
+                        self.put_record(self.record_path(which), kind, self.record_text(which), outside)
+                        before = self.outside_tree(outside)
+                        result, out = self.run_out(*args, str(self.proj))
+                        if which == 'claude':
+                            self.assertEqual(result.returncode, 1, out)
+                            self.assertIn('対話可能な TTY がないため project 設定を確認できません', out)
+                            self.assertEqual(self.main_runs(), [])
+                        else:
+                            self.assertEqual(result.returncode, 0, out)
+                            self.assertEqual(self.main_runs()[0]['env']['MCP_APPROVAL_FILE'], '')
+                        self.assertIn(self.RECORD_NOTICE, out)
+                        self.assertEqual(self.outside_tree(outside), before)
+
+    def test_approval_replaces_symlinked_record(self):
+        for which in ('mcp', 'claude'):
+            for kind in ('link', 'dangling'):
+                for args in ((), ('-b',)):
+                    with self.subTest(which=which, kind=kind, args=args):
+                        self.use_project(which)
+                        self.reset_store()
+                        outside = self.fresh_outside()
+                        record, expected = self.record_path(which), self.record_text(which)
+                        self.put_record(record, kind, expected, outside)
+                        before = self.outside_tree(outside)
+                        result, out = self.run_out(*args, str(self.proj), tty=True, answer='y')
+                        self.assertEqual(result.returncode, 0, out)
+                        self.assertFalse(record.is_symlink())
+                        self.assertEqual(record.read_text(), expected)
+                        self.assertEqual(self.outside_tree(outside), before)
+
+    def put_step(self, part, kind, outside):
+        """置き場の途中の段 part を、outside への symlink か、先の無い symlink か、通常ファイルにして、そのパスを返す。"""
+        self.reset_store()
+        self.store.parent.mkdir(parents=True, exist_ok=True)
+        step = self.store
+        if part == 'claude-project':
+            self.store.mkdir()
+            step = self.store / part
+        if kind == 'file':
+            step.write_text('not a dir\n')
+        else:
+            step.symlink_to(outside if kind == 'link' else self.root / 'nowhere')
+        return step
+
+    def test_store_step_stops_before_the_prompt(self):
+        for part in ('mcp-approvals', 'claude-project'):
+            for kind in ('link', 'dangling', 'file'):
+                for gates in (('mcp',), ('claude',), ()):
+                    for args in ((), ('-b',)):
+                        with self.subTest(part=part, kind=kind, gates=gates, args=args):
+                            self.use_project(*gates)
+                            outside = self.fresh_outside()
+                            step = self.put_step(part, kind, outside)
+                            before = self.outside_tree(outside)
+                            result, out = self.run_out(*args, str(self.proj))
+                            self.assertEqual(result.returncode, 1, out)
+                            self.assertIn(f'{self.STEP_ERROR}{step}）が symlink か、ディレクトリではありません。', out)
+                            self.assertNotIn('[y/N]', out)
+                            self.assertEqual(self.main_runs(), [])
+                            self.assertEqual(self.outside_tree(outside), before)
+                            self.assertFalse((self.root / 'nowhere').exists())
+
+    def test_check_reports_store_step_once(self):
+        self.quiet_check()
+        self.use_project('mcp', 'claude')
+        texts = {which: self.record_text(which, check=True) for which in ('mcp', 'claude')}
+
+        def put_records(form, stores):
+            """stores（which → 置き場）に、一致する中身の記録を form（file・link）で置く。symlink の先は、outside とは別に置く。"""
+            shutil.rmtree(self.root / 'targets', ignore_errors=True)
+            (self.root / 'targets').mkdir()
+            for which, store in stores.items():
+                self.put_record(self.record_path(which, store), form, texts[which], self.root / 'targets')
+
+        with self.subTest(case='土台の確かめ: 途中が正しければ、どちらも承認済み'):
+            self.reset_store()
+            put_records('file', {'mcp': self.store, 'claude': self.store})
+            result, out = self.run_out('--check', str(self.proj))
+            self.assertEqual(result.returncode, 0, out)
+            for text in self.APPROVED.values():
+                self.assertIn(text, out)
+
+        for part in ('mcp-approvals', 'claude-project'):
+            for kind in ('link', 'dangling', 'file'):
+                for form in ('file', 'link'):
+                    for targets in ((str(self.proj),), ()):
+                        with self.subTest(part=part, kind=kind, form=form, targets=len(targets)):
+                            outside = self.fresh_outside()
+                            step = self.put_step(part, kind, outside)
+                            if part == 'claude-project':
+                                stores = {'mcp': self.store}
+                                if kind == 'link':
+                                    stores['claude'] = self.store
+                            else:
+                                stores = {'mcp': outside, 'claude': outside} if kind == 'link' else {}
+                                if kind == 'link':
+                                    (outside / 'codex').mkdir()
+                            put_records(form, stores)
+                            before = self.outside_tree(outside)
+                            result, out = self.run_out('--check', *targets)
+                            self.assertEqual(result.returncode, 1, out)
+                            self.assertEqual(out.count(self.STEP_ERROR), 1, out)
+                            self.assertIn(f'{self.STEP_ERROR}{step}）', out)
+                            self.assertIn('c3c が自分で使う場所: FAIL', out)
+                            for text in self.APPROVED.values():
+                                self.assertNotIn(text, out)
+                            self.assertNotIn('が symlink なので使わず', out)
+                            if part == 'mcp-approvals':
+                                self.assertNotIn(self.LEFTOVER, out)
+                            self.assertEqual(self.outside_tree(outside), before)
+
+    def test_store_without_search_permission_stops(self):
+        # 入れないディレクトリの中の名前は、-L も -e も偽になる。「まだ無い」と読まずに止める。一致する記録が在っても、
+        # 承認済みとは言わない。
+        if os.geteuid() == 0:
+            self.skipTest('root は許可によらず入れる')
+        self.quiet_check()
+        self.use_project('mcp', 'claude')
+        texts = {which: self.record_text(which, check=True) for which in ('mcp', 'claude')}
+        needle = f"ERROR: 承認の記録の置き場（{self.store / 'claude-project'}）の中を確かめられません。"
+        for part in ('state', 'mcp-approvals', 'claude-project'):
+            for form in ('file', 'link'):
+                for args in ((), ('-b',), ('--check', str(self.proj)), ('--check',)):
+                    if part == 'state' and args[:1] != ('--check',):
+                        continue    # 起動は、台帳に書く前に、置き場の許可を 700 に直す
+                    with self.subTest(part=part, form=form, args=args):
+                        self.reset_store()
+                        (self.store / 'claude-project').mkdir(parents=True)
+                        shutil.rmtree(self.root / 'targets', ignore_errors=True)
+                        (self.root / 'targets').mkdir()
+                        for which, text in texts.items():
+                            self.put_record(self.record_path(which), form, text, self.root / 'targets')
+                        place = {'state': self.store.parent, 'mcp-approvals': self.store}.get(part, self.store / part)
+                        place.chmod(0o600)
+                        try:
+                            result, out = self.run_out(*(args if '--check' in args else (*args, str(self.proj))))
+                        finally:
+                            place.chmod(0o700)
+                        self.assertEqual(result.returncode, 1, out)
+                        self.assertEqual(out.count(needle), 1, out)
+                        self.assertNotIn('[y/N]', out)
+                        self.assertEqual(self.main_runs(), [])
+                        for text in self.APPROVED.values():
+                            self.assertNotIn(text, out)
+                        self.assertNotIn(self.RECORD_NOTICE, out)
+                        if '--check' in args:
+                            self.assertIn('c3c が自分で使う場所: FAIL', out)
+
+    def test_store_behind_symlinked_state(self):
+        # state（~/.local/state/c3c）そのものの symlink は使える。先へ行く途中に入れなければ、先が在っても無くても止める。
+        # 途中に入れて、先が無いだけなら、「まだ無い」と読む。
+        if os.geteuid() == 0:
+            self.skipTest('root は許可によらず入れる')
+        self.quiet_check()
+        self.use_project()
+        state = self.store.parent
+        needle = f"ERROR: 承認の記録の置き場（{self.store / 'claude-project'}）の中を確かめられません。"
+        for case, target, mode, stops in (
+            ('入れない・先が在る', 'private/state', 0o600, True),
+            ('入れない・先が無い', 'private/nowhere', 0o600, True),
+            ('入れない・.. で出た先が在る', 'private/../state', 0o600, True),
+            ('入れる・先が在る', 'private/state', 0o700, False),
+            ('入れる・.. で出た先が在る', 'private/../state', 0o700, False),
+            ('入れる・先が無い', 'private/nowhere', 0o700, False),
+        ):
+            for args in ((), ('-b',), ('--check', str(self.proj)), ('--check',)):
+                with self.subTest(case=case, args=args):
+                    self.reset_store()
+                    if state.is_symlink():
+                        state.unlink()
+                    shutil.rmtree(state, ignore_errors=True)
+                    state.parent.mkdir(parents=True, exist_ok=True)
+                    base = self.root / 'moved'
+                    shutil.rmtree(base, ignore_errors=True)
+                    for path in ('private/state', 'state'):
+                        (base / path / 'mcp-approvals' / 'claude-project').mkdir(parents=True)
+                    state.symlink_to(base / target)
+                    (base / 'private').chmod(mode)
+                    try:
+                        result, out = self.run_out(*(args if '--check' in args else (*args, str(self.proj))))
+                    finally:
+                        (base / 'private').chmod(0o700)
+                        state.unlink()
+                    self.assertEqual(out.count(needle), int(stops), out)
+                    self.assertEqual(result.returncode, int(stops), out)
+                    self.assertEqual(len(self.main_runs()), int(not stops and '--check' not in args), out)
+                    if '--check' in args:
+                        self.assertEqual('c3c が自分で使う場所: FAIL' in out, stops, out)
+
+    def test_check_reports_leftover_codex_record(self):
+        # mcp-approvals が実体のディレクトリなら、v21 までの codex は、種類によらず 1 行で知らせる。
+        for claude_step in (None, 'file'):
+            for kind in ('dir', 'link', 'dangling'):
+                with self.subTest(claude_step=claude_step, kind=kind):
+                    outside = self.fresh_outside()
+                    if claude_step:
+                        self.put_step('claude-project', claude_step, outside)
+                    else:
+                        self.reset_store()
+                        self.store.mkdir(parents=True)
+                    codex = self.store / 'codex'
+                    if kind == 'dir':
+                        codex.mkdir()
+                    else:
+                        codex.symlink_to(outside if kind == 'link' else self.root / 'nowhere')
+                    result, out = self.run_out('--check')
+                    self.assertEqual(out.count(self.LEFTOVER), 1, out)
+                    if claude_step:
+                        self.assertEqual(result.returncode, 1, out)
 
 
 class CheckTests(ClaudeProjectLaunchCase):

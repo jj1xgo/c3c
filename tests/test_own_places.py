@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""c3c がホストで自分のために使う場所（起動台帳・ビルドの材料の置き場・checkout の固定のファイル）の名前が、symlink か
+想定と違う種類のときの試験。承認の記録は tests/test_claude_project_launch.py が見る。
+
+どの場面でも、先のファイルの中身と許可が変わらないことを shape() で見る。
+"""
+
+import os
+import shutil
+import stat
+import unittest
+
+from test_c3c_launch import RwLaunchCase
+
+NOTICE = '起動台帳 {} が symlink か、通常ファイルではありません。'
+OWN_FAIL = 'c3c が自分で使う場所: FAIL'
+NEWLINE_NOTICE = '対象のパスに改行が含まれるため'
+ODD_KINDS = ('link', 'dangling', 'dir', 'fifo')
+
+
+class OwnPlacesCase(RwLaunchCase):
+    """場所を違う種類のものに替える補助と、変わっていないことを見る補助。試験は持たない。"""
+
+    def setUp(self):
+        super().setUp()
+        self.ledger = self.state_dir / 'projects'
+        self.stage = self.runner / '.build-context' / self.project_name()
+
+    def remove(self, path):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            path.unlink()
+
+    def put(self, path, kind, real='file'):
+        """path を kind のものに替える。link なら、outside に作った先（real が file なら空のファイル、dir なら空の
+        ディレクトリ）のパスを返す。ほかは None。"""
+        self.remove(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if kind == 'link':
+            target = self.outside / 'target'
+            self.remove(target)
+            if real == 'dir':
+                target.mkdir()
+            else:
+                target.write_text('')
+            path.symlink_to(target)
+            return target
+        if kind == 'dangling':
+            path.symlink_to(self.outside / 'nowhere')
+        elif kind == 'dir':
+            path.mkdir()
+        elif kind == 'file':
+            path.write_text('')
+        elif kind == 'fifo':
+            os.mkfifo(path)
+        else:
+            raise ValueError(kind)
+        return None
+
+    def shape(self, path):
+        """path 自身と下の全部の、(相対パス, 種類, 許可, 中身)。symlink は辿らず、指す先の綴りを中身とする。"""
+        entries = []
+
+        def add(item):
+            if not os.path.lexists(item):
+                return
+            mode = os.lstat(item).st_mode
+            if stat.S_ISLNK(mode):
+                body = os.readlink(item)
+            elif stat.S_ISREG(mode):
+                body = item.read_bytes()
+            else:
+                body = None
+            entries.append((os.path.relpath(item, path), stat.S_IFMT(mode), stat.S_IMODE(mode), body))
+            if stat.S_ISDIR(mode):
+                for child in sorted(item.iterdir()):
+                    add(child)
+
+        add(path)
+        return entries
+
+    def run_out(self, *args, **kwargs):
+        result = self.run_c3c(*args, **kwargs)
+        return result, result.stdout + result.stderr
+
+    def podman_args(self):
+        return [call['args'] for call in self.calls]
+
+
+class LedgerTests(OwnPlacesCase):
+    """起動台帳が symlink か通常ファイルでなければ、読まず、書かず、許可も変えず、操作ごとに決まった形で知らせる。"""
+
+    def setUp(self):
+        super().setUp()
+        self.other = self.root / 'other'
+        self.other.mkdir()
+
+    def odd_ledger(self, kind, *lines):
+        """台帳を kind にする。link の先には lines（無ければ self.proj と self.other）を許可 644 で置く。"""
+        target = self.put(self.ledger, kind)
+        if target is not None:
+            target.write_text(''.join(f'{line}\n' for line in (lines or (self.proj, self.other))))
+            target.chmod(0o644)
+
+    def places(self):
+        return self.shape(self.ledger), self.shape(self.outside)
+
+    def test_launch_warns_and_continues(self):
+        for kind in ODD_KINDS:
+            for args in ((), ('-b',)):
+                with self.subTest(kind=kind, args=args):
+                    self.reset()
+                    self.odd_ledger(kind)
+                    before = self.places()
+                    result, out = self.run_out(*args, str(self.proj))
+                    self.assertEqual(result.returncode, 0, out)
+                    self.assertEqual(len(self.main_runs()), 1)
+                    self.assertIn('WARNING: ' + NOTICE.format(self.ledger), out)
+                    self.assertEqual(self.places(), before)
+
+    def assert_reported_once(self, out):
+        self.assertEqual(out.count(NOTICE.format(self.ledger)), 1, out)
+        self.assertEqual([line for line in out.splitlines() if line.startswith('[FAIL]')],
+                         [line for line in out.splitlines() if line.startswith('[FAIL] 起動台帳 ')], out)
+        self.assertNotIn('Python 3 または project-images.py がないため', out)
+        self.assertIn(OWN_FAIL, out)
+        self.assertEqual([args for args in self.podman_args() if args[:1] == ['rmi']], [])
+
+    def each_check(self, target_sets, judge):
+        """--check と --check --clean-missing を、台帳の 4 つの形と、runner に project-images.py が在る形・無い形で走らせ、
+        形ごとの subTest の中で judge(対象, 結果, 出力) を呼ぶ。"""
+        helper = self.runner / 'project-images.py'
+        kept = helper.read_bytes()
+        for present in (True, False):
+            if present:
+                helper.write_bytes(kept)
+            else:
+                helper.unlink()
+            for kind in ODD_KINDS:
+                for option in ((), ('--clean-missing',)):
+                    for targets in target_sets:
+                        with self.subTest(helper=present, kind=kind, option=option, targets=len(targets)):
+                            self.reset()
+                            self.odd_ledger(kind)
+                            before = self.places()
+                            result, out = self.run_out('--check', *option, *map(str, targets))
+                            judge(targets, result, out)
+                            self.assertEqual(self.places(), before)
+
+    def test_check_with_directory_fails_but_diagnoses(self):
+        def judge(targets, result, out):
+            self.assertEqual(result.returncode, 1, out)
+            self.assertIn('[FAIL] ' + NOTICE.format(self.ledger), out)
+            for target in targets:
+                self.assertIn(f'=== {target} ===', out)
+            # 台帳を使わない、対象ごとの診断は、イメージの行も含めて続く
+            self.assertEqual(out.count('[OK]   イメージ既ビルド: '), len(targets), out)
+            self.assertIn('台帳と照らすイメージの一括の診断・清掃をしません', out)
+            self.assertNotIn('→ 結果: FAIL', out)
+            self.assert_reported_once(out)
+
+        self.each_check(((self.proj,), (self.proj, self.other)), judge)
+
+    def test_check_all_does_not_read(self):
+        def judge(_targets, result, out):
+            self.assertEqual(result.returncode, 1, out)
+            self.assertIn('検査対象: 0 プロジェクト', out)
+            self.assertNotIn('起動台帳が空です', out)
+            self.assert_reported_once(out)
+
+        self.each_check(((),), judge)
+
+    def make_stage(self):
+        self.stage.mkdir(parents=True, exist_ok=True)
+        (self.stage / 'entrypoint.sh').write_text('')
+
+    def test_clean_keeps_lines_and_cleans_the_rest(self):
+        for kind in ODD_KINDS:
+            with self.subTest(kind=kind):
+                self.reset()
+                self.odd_ledger(kind)
+                self.make_stage()
+                before = self.places()
+                result, out = self.run_out('--clean', str(self.proj))
+                self.assertEqual(result.returncode, 0, out)
+                self.assertIn('WARNING: ' + NOTICE.format(self.ledger), out)
+                self.assertFalse(self.stage.exists())
+                self.assertIn(['image', 'prune', '-f'], self.podman_args())    # 終わりまで進んだ
+                self.assertEqual(self.places(), before)
+
+    def test_clean_with_closed_stderr_reaches_the_end(self):
+        for kind in ODD_KINDS:
+            with self.subTest(kind=kind):
+                self.reset()
+                self.odd_ledger(kind)
+                self.make_stage()
+                before = self.places()
+                result = self.run_c3c('--clean', str(self.proj), command_prefix=('bash', '-c', 'exec bash "$0" "$@" 2>&-'))
+                self.assertEqual(self.places(), before)
+                self.assertEqual(result.returncode, 0)
+                self.assertFalse(self.stage.exists())
+                self.assertIn(['image', 'prune', '-f'], self.podman_args())
+
+    def test_clean_of_missing_directory_stops(self):
+        gone = self.root / 'gone'
+        for kind in ODD_KINDS:
+            with self.subTest(kind=kind):
+                self.reset()
+                self.odd_ledger(kind, gone, self.other)
+                before = self.places()
+                result, out = self.run_out('--clean', str(gone))
+                self.assertEqual(result.returncode, 1, out)
+                self.assertIn('WARNING: ' + NOTICE.format(self.ledger), out)
+                self.assertIn('起動台帳で対象を確認できません', out)
+                self.assertEqual(self.places(), before)
+
+    def test_newline_directory_does_not_touch_ledger(self):
+        target = self.root / 'new\nline'
+        (target / '.c3c').mkdir(parents=True)
+        for kind in (*ODD_KINDS, None):
+            for mode, args in (('launch', ()), ('check', ('--check',)), ('clean', ('--clean',))):
+                with self.subTest(kind=kind, mode=mode):
+                    self.reset()
+                    if kind is not None:
+                        self.odd_ledger(kind)
+                    before = self.places()
+                    result, out = self.run_out(*args, str(target))
+                    if mode == 'check':
+                        self.assertEqual('[FAIL] ' + NOTICE.format(self.ledger) in out, kind is not None, out)
+                        if kind is not None:
+                            self.assertEqual(result.returncode, 1, out)
+                    else:
+                        self.assertNotIn(NOTICE.format(self.ledger), out)
+                        # 台帳が無ければ、--clean には飛ばすものが無い
+                        self.assertEqual(out.count(NEWLINE_NOTICE), 0 if mode == 'clean' and kind is None else 1, out)
+                    if mode == 'clean':
+                        self.assertEqual(result.returncode, 0, out)
+                    self.assertEqual(self.places(), before)
+
+    def test_symlinked_state_directory_still_works(self):
+        real_state = self.directory(self.outside / 'state')
+        self.link(self.state_dir, real_state)
+        result, out = self.run_out(str(self.proj))
+        self.assertEqual(result.returncode, 0, out)
+        self.assertNotIn('起動台帳', out)
+        self.assertEqual((real_state / 'projects').read_text(), f'{self.proj}\n')
+
+
+if __name__ == '__main__':
+    unittest.main()

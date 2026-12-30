@@ -497,7 +497,7 @@ readonly RUN_DIR
 # 旧名 ~/.local/state/claude-container は v16 で自動移行と読み取りを廃止した（改名 第 2 段）。旧が残っていれば
 # 検出して案内するだけで、中身は読まない・移さない・消さない（移さずに進めると承認の確認がもう一度出る＝
 # 確認の側に倒れる）。案内の mv は -T 付き（新が既にあるとき旧を新の中へ入れ子にしない）で、パスは %q で
-# クォートする（$HOME に ' や空白を含んでもそのまま打てる）。判定は lstat（symlink を辿らない）。
+# クォートする（$HOME に ' や空白を含んでもそのまま打てる）。有無と種類は symlink の先を見る（中身は読まない）。
 # $HOME から直接算出して readonly にし、プロジェクト側 env からの上書きを封じる（#39）。
 # ここは関数定義セクションより前なので guard_warn は使えない（stderr へ直接出す）。
 resolve_state_dir() {
@@ -1835,7 +1835,7 @@ check_claude_project_approval() {
     return 0
   fi
   expected=$(claude_project_record_content "$CLAUDE_PROJECT_HASH")
-  if [[ -f "$CLAUDE_PROJECT_APPROVAL_RECORD" ]]; then
+  if approval_record_usable "$CLAUDE_PROJECT_APPROVAL_RECORD"; then
     recorded=$(cat "$CLAUDE_PROJECT_APPROVAL_RECORD" 2>/dev/null || echo "")
   fi
   if [[ -n "$recorded" && "$recorded" == "$expected" ]]; then
@@ -2981,14 +2981,6 @@ guard_mount_source_mids() {
   if dir_or_absent "$CC_STATE_DIR"; then
     guard_path_mids "c3c の state directory" "" "" "" "$CC_STATE_DIR" || rc=1
   fi
-  # 承認の記録は、この起動で使わなくても、在れば見る。
-  check_paths=()
-  for path in "$MCP_APPROVAL_RECORD" "$CLAUDE_PROJECT_APPROVAL_RECORD"; do
-    if [[ -f "$path" ]]; then check_paths+=("$path"); fi
-  done
-  if [[ ${#check_paths[@]} -gt 0 ]]; then
-    guard_path_mids "承認の記録" "" "" "" "${check_paths[@]}" || rc=1
-  fi
   guard_host_read_mids || rc=1
   return "$rc"
 }
@@ -3620,6 +3612,48 @@ base_image_pull_ref() {
   printf 'docker.io/library/%s\n' "$value"
 }
 
+# $1 が、symlink でないディレクトリか、まだ無いか（ディレクトリへの symlink も偽）。
+real_dir_or_absent() {
+  [[ ! -L "$1" ]] && dir_or_absent "$1"
+}
+
+# 承認の記録の置き場の途中の 2 段（mcp-approvals、その下の claude-project）が、symlink か、ディレクトリでなければ止める。
+# 先がどこか、先が在るかは比べない。どのプロジェクトにも共通の場所なので、この設定を使わないプロジェクトでも止める。
+# 起動では確認の画面より前、--check では run_check_mode() の初めに 1 回呼ぶ（check_one_project() では呼ばない）。
+# 確かめた後、記録を読み書きするまでの間の差し替えは見つけない。
+guard_approval_store() {
+  local path
+  for path in "$CC_STATE_DIR/mcp-approvals" "$CC_STATE_DIR/mcp-approvals/claude-project"; do
+    real_dir_or_absent "$path" && continue
+    guard_fail "ERROR: 承認の記録の置き場の途中（$path）が symlink か、ディレクトリではありません。取り除いてください（記録は、次の起動で確認してから作り直します。残すなら、symlink の先のディレクトリをこの場所へ移します）。起動を中止します。"
+    return 1
+  done
+}
+
+# このプロジェクトの承認の記録が symlink なら、使わないと知らせる（止めない。使わないのは approval_record_usable()）。設定を
+# 使うかによらず知らせる。途中の 2 段がおかしければ、記録の名前は symlink の先を通るので見ない（guard_approval_store() が
+# 知らせる）。両モードで呼ぶ。
+guard_approval_records() {
+  local item path
+  if ! real_dir_or_absent "$MCP_APPROVAL_STORE" || ! real_dir_or_absent "$CLAUDE_PROJECT_APPROVAL_DIR"; then
+    return 0
+  fi
+  for item in "MCP の承認記録|$MCP_APPROVAL_RECORD" "Claude project 設定の承認記録|$CLAUDE_PROJECT_APPROVAL_RECORD"; do
+    path="${item#*|}"
+    if [[ -L "$path" ]]; then
+      guard_warn "WARNING: ${item%%|*}（$path）が symlink なので使わず、未承認として扱います。symlink を取り除いてください（確認の画面で承認したときは、通常のファイルの記録に置き換えます。先のファイルは変えません）。"
+    fi
+  done
+}
+
+# 承認の記録 $1 を読んでよいか。途中の 2 段のどちらか（MCP の記録でも両方見る）がおかしいか、記録が symlink か、通常ファイル
+# でなければ rc 1（未承認として扱う）。何も出さない。記録を読む所は、どれも先にここを通す（--check は
+# guard_approval_store() が失敗しても先へ進むので、ここでも途中の段を見る）。
+approval_record_usable() {
+  real_dir_or_absent "$MCP_APPROVAL_STORE" && real_dir_or_absent "$CLAUDE_PROJECT_APPROVAL_DIR" \
+    && [[ ! -L "$1" && -f "$1" ]]
+}
+
 # MCP監査ゲートの状態判定（読み取り専用部分。内部運用issue対応で check_mcp_approval()
 # から分離）。書き込み・TTY確認・export は一切行わない。--check モードの診断とTOFU承認の
 # 実処理が同一ロジックを共有するために分離した。
@@ -3658,7 +3692,7 @@ compute_mcp_state() {
   # ここも printf '%s\n' で末尾改行を復元してから計算する（'%s' だと $() の改行除去により
   # 同一入力でも異なるハッシュになり、TOFU照合が常に不一致になるバグを検証中に発見した）。
   current_hash=$(printf '%s\n' "$stdio_json" | sha256sum | cut -c1-64)
-  if [[ -f "$MCP_APPROVAL_RECORD" ]]; then
+  if approval_record_usable "$MCP_APPROVAL_RECORD"; then
     recorded_hash=$(cat "$MCP_APPROVAL_RECORD" 2>/dev/null || echo "")
   fi
 
@@ -4134,6 +4168,7 @@ check_one_project() {
   guard_claude_json || true
   guard_codex_dir_overlaps || true
   guard_mount_source_mids || true
+  guard_approval_records || true
   prepare_claude_config_ro || true
   prepare_claude_json_mountpoint || true
   guard_plugins_alias || true
@@ -4242,7 +4277,7 @@ check_one_project() {
           read -r project_hash project_count <<<"$project_out"
           if [[ "$project_count" == 0 ]]; then
             echo "[OK]   Claude project 設定ゲート: 対象の設定なし"
-          elif [[ -f "$CLAUDE_PROJECT_APPROVAL_RECORD" && "$(cat "$CLAUDE_PROJECT_APPROVAL_RECORD" 2>/dev/null || true)" == "$(claude_project_record_content "$project_hash")" ]]; then
+          elif approval_record_usable "$CLAUDE_PROJECT_APPROVAL_RECORD" && [[ "$(cat "$CLAUDE_PROJECT_APPROVAL_RECORD" 2>/dev/null || true)" == "$(claude_project_record_content "$project_hash")" ]]; then
             echo "[OK]   Claude project 設定ゲート: 承認済み（ホストでの参考判定。コンテナ内の見え方と異なる場合は起動時に確認が出ます）"
           else
             echo "[INFO] Claude project 設定ゲート: 未承認または変更あり。起動時に確認プロンプトが出ます"
@@ -4287,7 +4322,7 @@ check_one_project() {
 }
 
 # v22 で使わなくなった state の置き場（v21 までの CLI の選択の記憶）が残っていれば、--check で 1 行ずつ知らせる。
-# 見るのは有無（lstat。壊れた symlink も残りとして数える）だけで、中には入らない・書かない・消さない。
+# 見るのは有無（-e、次に -L。symlink は先が在っても無くても残りとして数える）だけで、中には入らない・書かない・消さない。
 # --check の集計と終了コードには入れない（常に 0 を返す）。run_check_mode() が 1 回の --check につき 1 回呼ぶ。
 report_leftover_place() {
   # $1: 置き場、$2: 何の記録か
@@ -4298,7 +4333,8 @@ report_leftover_place() {
 }
 check_leftover_state() {
   report_leftover_place "$CC_STATE_DIR/agent-preferences" "v21 までの CLI の選択の記憶"
-  report_leftover_place "$CC_STATE_DIR/mcp-approvals/codex" "v21 までの Codex の MCP 承認記録"
+  # mcp-approvals が symlink なら、codex はその先のものなので見ない（guard_approval_store() が知らせる）。
+  [[ -L "$CC_STATE_DIR/mcp-approvals" ]] || report_leftover_place "$CC_STATE_DIR/mcp-approvals/codex" "v21 までの Codex の MCP 承認記録"
   return 0
 }
 
@@ -4318,6 +4354,8 @@ run_check_mode() (
   # 診断・清掃（project-images.py。同じ台帳を拒んで、同じ異常をもう一度知らせる）もしない。引数の対象は診断する。
   local own_rc=0 ledger_rc=0
   ledger_usable "[FAIL] " "引数なしの一括診断と、台帳と照らすイメージの一括の診断・清掃をしません" 2>&1 || { ledger_rc=1; own_rc=1; }
+  # guard_fail がここで終わらせないよう、subshell の中だけ CHECK_MODE を 1 にする。
+  ( CHECK_MODE=1; guard_approval_store ) 2>&1 || own_rc=1
   local -a targets=()
   local -a from_ledger_flags=()
   if [[ $# -gt 0 ]]; then
@@ -4578,6 +4616,8 @@ guard_ipv6
 guard_claude_json
 guard_codex_dir_overlaps
 guard_mount_source_mids
+guard_approval_store
+guard_approval_records
 guard_asset_drift
 guard_image_layout
 if [[ $BYPASS -eq 1 ]]; then

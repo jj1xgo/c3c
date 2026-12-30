@@ -2492,7 +2492,6 @@ STEP_STOPS = {
     'CLAUDE_CONFIG_DIR': ('基点の .claude', ('.claude',)),
     '~/.claude': ('基点の .claude', ('self',)),
     'STATE': ('c3c の state directory', ('.claude',)),
-    'APPROVAL': ('承認の記録', ('.claude', 'CODEX_DIR', 'HOME_MOUNT')),
 }
 
 
@@ -2845,10 +2844,10 @@ class MountSourceStepTests(RwLaunchCase):
             elif path.exists():
                 path.rmdir()
 
-    def route(self, key, *steps, name='', project=None):
+    def route(self, key, *steps, name=''):
         """つなぐ場所 key へ、steps（symlink を置くパス）を順に通って実体に着く道を作り、(設定, 渡すディレクトリ, 実体) を返す。
 
-        name は、1 回の起動で複数の道を使うときに、入口と実体を分ける。project は承認の記録の名前になるディレクトリ。
+        name は、1 回の起動で複数の道を使うときに、入口と実体を分ける。
         """
         entry, real = self.home / f'link{name}', self.home / f'real{name}'
         settings, target = {}, None
@@ -2870,9 +2869,6 @@ class MountSourceStepTests(RwLaunchCase):
             end.write_text('{}')
         elif key == 'STATE':
             entry = self.state_dir
-        elif key == 'APPROVAL':
-            entry = self.store
-            (real / self.project_name(project)).write_text('{}')
         if key in ('CODEX_DIR', 'SECRETS_DIR', 'AGENTS_DIR', 'GITCONFIG_FILE', 'EXTRA_MOUNT', 'SHARED_MOUNT',
                    'HOME_MOUNT', 'HOME_MOUNT_RO', 'CLAUDE_CONFIG_DIR'):
             settings[key] = f'~/link{name}'
@@ -3010,8 +3006,8 @@ class MountSourceStepTests(RwLaunchCase):
             for name, key in (('codex', 'CODEX_DIR'), ('secrets', 'SECRETS_DIR'), ('agents', 'AGENTS_DIR'),
                               ('git', 'GITCONFIG_FILE'), ('extra', 'EXTRA_MOUNT'), ('shared', 'SHARED_MOUNT'),
                               ('rw', 'HOME_MOUNT'), ('ro', 'HOME_MOUNT_RO'), ('claude', '~/.claude'),
-                              ('json', '~/.claude.json'), ('work', 'WORK'), ('state', 'STATE'), ('approval', 'APPROVAL')):
-                settings.update(self.route(key, self.home / 'other' / name, name=name, project=target)[0])
+                              ('json', '~/.claude.json'), ('work', 'WORK'), ('state', 'STATE')):
+                settings.update(self.route(key, self.home / 'other' / name, name=name)[0])
             return settings, target
 
         with self.subTest(case='HOME is a directory'):
@@ -3251,13 +3247,26 @@ class MountSourceStepTests(RwLaunchCase):
         self.assert_warns([self.step_text('WARNING', 'EXTRA_MOUNT', step, '作業ディレクトリ', self.proj)
                            for step in (self.proj / 'd', self.proj)], CODEX_DIR=None, EXTRA_MOUNT='~/link')
 
-    def test_claude_project_record_step_stops(self):
-        real = self.directory(self.home / 'real')
-        (real / f'{self.project_name()}.json').write_text('{}')
-        area, area_real, _ = self.place('.claude')
-        step = self.link(area_real / 'step', real)
-        self.link(self.store / 'claude-project', step)
-        self.assert_stops(self.step_text('ERROR', '承認の記録', step, area, area_real), CODEX_DIR=None)
+    def test_symlinked_record_step_is_not_followed(self):
+        # 承認の記録のファイルが symlink なら、先へ向かう途中の段がどこにあっても先を見ず、未承認として進む。
+        for which in ('mcp', 'claude'):
+            for where in ('.claude', 'CODEX_DIR', 'HOME_MOUNT', 'WORK', 'EXTRA_MOUNT', 'SHARED_MOUNT'):
+                with self.subTest(which=which, where=where):
+                    self.reset()
+                    _, area_real, extra = self.place(where)
+                    real = self.directory(self.outside / 'records') / 'record'
+                    real.write_text('{}')
+                    step = self.link(area_real / 'step', real)
+                    name = self.project_name()
+                    self.link(self.store / name if which == 'mcp' else self.store / 'claude-project' / f'{name}.json', step)
+
+                    def judge(_mode, result, out):
+                        self.assertEqual(result.returncode, 0, out)
+                        self.assertEqual(self.error_lines(out), [])
+                        self.assertNotIn('途中の段', out)
+                        self.assertEqual(out.count('が symlink なので使わず、未承認として扱います。'), 1)
+
+                    self.each_mode({'CODEX_DIR': None, **extra}, judge)
 
     def test_step_lookup_failure_stops(self):
         settings, _, _ = self.route('EXTRA_MOUNT')

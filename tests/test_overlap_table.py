@@ -99,21 +99,22 @@ OTHER_GUARDS = {
     'guard_env_boundary_keys': '.c3c/env のキーの検査', 'guard_base_image': 'ベースイメージの名前の検査', 'guard_ipv6': 'C3C_IPV6 の値の検査',
     'prepare_claude_json_mountpoint': '基点の .claude の中の .claude.json の型の検査',
     'guard_plugins_alias': '読むだけの別名のマウント先を決めるだけ', 'guard_asset_drift': 'イメージの中身の古さの検査',
-    'guard_claude_project_image_support': 'イメージの対応の検査'}
+    'guard_claude_project_image_support': 'イメージの対応の検査',
+    'guard_approval_records': '承認の記録の種類の検査（場所を比べない）'}
 
 # 途中の段を見つけた行の、文に出る名前。行の ID → (途中の段の検査の名前の並び, CODEX_DIR と HOME の 2 キーの重なりの検査の名前,
-# その検査での扱い)。中にある別の行も段を通る state-dir は、名前が 2 つ。重なりの検査が見ない行は None。
+# その検査での扱い)。重なりの検査が見ない行は None。
 SECRET, GUARDED = '秘密か認証の置き場', 'c3c の守っている領域'
 STEP_LABELS = {
     'work': (['作業ディレクトリ'], None, None), 'extra-mount': (['EXTRA_MOUNT'], None, None),
-    'shared-mount': (['SHARED_MOUNT'], None, None), 'approval-records': (['承認の記録'], None, None),
+    'shared-mount': (['SHARED_MOUNT'], None, None),
     'codex-dir': (['CODEX_DIR'], 'CODEX_DIR', SECRET), 'home-mount': (['HOME_MOUNT'], None, None),
     'home-mount-ro': (['HOME_MOUNT_RO'], 'HOME_MOUNT_RO', GUARDED),
     'base-claude': (['基点の .claude'], 'CLAUDE_CONFIG_DIR', SECRET),
     'base-claude-json': (['基点の .claude.json'], 'CLAUDE_CONFIG_DIR', SECRET),
     'secrets-dir': (['SECRETS_DIR'], 'SECRETS_DIR', SECRET), 'agents-dir': (['AGENTS_DIR'], 'AGENTS_DIR', GUARDED),
     'gitconfig-file': (['GITCONFIG_FILE'], 'GITCONFIG_FILE', GUARDED),
-    'state-dir': (['c3c の state directory', '承認の記録'], 'c3c の state directory', GUARDED),
+    'state-dir': (['c3c の state directory'], 'c3c の state directory', GUARDED),
     'checkout': (['c3c の起動用の symlink'], None, None),
     'original-claude': (['元の ~/.claude'], '元の ~/.claude', SECRET),
     'original-items': (['元の ~/.claude'], '元の ~/.claude の 13 項目', GUARDED),
@@ -131,8 +132,7 @@ Result = namedtuple('Result', 'pairs targets kinds compared sources lines steps 
 # 途中の段の表の判定。- は理由ごとに結果が違うので、分けて読む。
 STEP_VERDICTS = ('止める', '警告', '-（b）', '-（e）', '-（h）')
 # 重なりの表に無く、途中の段の表にだけある行。
-STEP_ONLY_ROWS = {'work', 'extra-mount', 'shared-mount', 'codex-dir', 'approval-records'}
-STEP_ONLY_ITEMS = {'approval-records': ['mcp-approvals', 'claude-project']}
+STEP_ONLY_ROWS = {'work', 'extra-mount', 'shared-mount', 'codex-dir'}
 
 
 def read_texts():
@@ -307,9 +307,6 @@ class Layout:
         launcher = self.link(root / 'links' / 'c3c', self.file(self.paths['checkout'][1] / 'c3c'))
         self.settings['LAUNCHER_ROUTE'] = launcher
         self.routes['checkout'] = [launcher]
-        store = self.paths['state-dir'][0] / 'mcp-approvals'
-        self.routes['approval-records/mcp-approvals'] = [self.file(store / 'project')]
-        self.routes['approval-records/claude-project'] = [self.file(store / 'claude-project' / 'project.json')]
 
     @staticmethod
     def directory(path):
@@ -384,8 +381,6 @@ RUNNER = r'''
 CHECK_MODE=1 CHECK_HAS_ERROR=0 CHECK_HAS_WARN=0 ENV_FILE=""
 CLAUDE_CONFIG_BASE_REAL="" CLAUDE_CONFIG_BASE_HOST="" CLAUDE_CONFIG_HOST_BASE=""
 COMPOSE_OVERRIDE_ARGS=()
-MCP_APPROVAL_RECORD="$CC_STATE_DIR/mcp-approvals/project"
-CLAUDE_PROJECT_APPROVAL_RECORD="$CC_STATE_DIR/mcp-approvals/claude-project/project.json"
 WORKING_DIR_ROUTE=$(cd_route "$WORKING_DIR")
 WORKING_DIR_ROUTE=${WORKING_DIR_ROUTE%$'\n.'}
 eval "real_$(declare -f guard_path_mids)"
@@ -808,14 +803,11 @@ class StepTableTests(TableCase):
         rows = {row for row, _ in steps.cells}
         self.assertEqual(rows, {row for row, _ in table.cells} | STEP_ONLY_ROWS, '2 つの表の行が違います')
         self.assertEqual(sorted(steps.cols), sorted(set(table.cols) - {'base-claude-json'}), '2 つの表の列が違います')
-        self.assertEqual(steps.items, {**table.items, **STEP_ONLY_ITEMS},
-                         '2 つの表の項目が違います')
+        self.assertEqual(steps.items, table.items, '2 つの表の項目が違います')
         for name, source, target, _, identity, _ in BINDS:
             if identity:
                 with self.subTest(file=name, source=source, target=target):
-                    # 承認の記録の 2 つは、重なりの表では置き場の行に、途中の段の表では自分の行に当たる。
-                    record = re.match(r'\$\{(MCP_APPROVAL_FILE|CLAUDE_PROJECT_APPROVAL_FILE):', source)
-                    self.assertIn('approval-records' if record else identity, rows, 'bind の行が、途中の段の表にありません')
+                    self.assertIn(identity, rows, 'bind の行が、途中の段の表にありません')
 
     def check_steps(self, c3c_text, steps):
         """guard_path_mids() が調べた場所と、そのときの書ける場所の一覧（どちらもパスの文字列）が、表とちょうど同じ。"""
@@ -984,9 +976,6 @@ home_mount_forms() {
         extra = '"${GUARD_PASSED[EXTRA_MOUNT]:+EXTRA_MOUNT|$EXTRA_MOUNT}"'
         for change, reason, old, new in (
                 ('SECRETS_DIR is not examined', "['secrets-dir の道 1']", '"SECRETS_DIR|SECRETS_DIR_SPELLED|" "AGENTS_DIR', '"AGENTS_DIR'),
-                ('one record is not examined', "['approval-records/mcp-approvals の道 1']",
-                 'for path in "$MCP_APPROVAL_RECORD" "$CLAUDE_PROJECT_APPROVAL_RECORD"; do\n    if [[ -f',
-                 'for path in "$CLAUDE_PROJECT_APPROVAL_RECORD"; do\n    if [[ -f'),
                 ('the way to the base is not examined', "['base-claude の道 1']", '      check_paths=(${base:+"$base"} "${check_paths[@]}")\n', ''),
                 ('one more place', "'表に無い場所': ['/srv/new']", start, '  guard_path_mids new "" "" "" /srv/new || rc=1\n' + start),
                 ('the places only the host reads are not examined', "'dot-codex の道 1'", '  guard_host_read_mids || rc=1\n', ''),

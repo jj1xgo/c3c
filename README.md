@@ -33,6 +33,7 @@ apt/pip パッケージは `.c3c/`（後述。旧名 `.claude-container.d/` は 
 
 - [Podman](https://podman.io/) および `podman-compose`
 - ホストの取得処理に `curl`、`jq`、GNU coreutils の `timeout`
+- 起動前のビルドの材料の置き場の検査に GNU findutils の `find`（ビルドしない起動と `--check` でも使う）
 - 残存イメージの診断・清掃にホストの Python 3.9 以上とローカル Podman（`rmi --no-prune` / `ps --external` 対応版）
   - 実機検証は Podman 5.8.6。非対応オプションや未知の JSON 形式は清掃を失敗として報告し、強制削除へ切り替えない。
 - ホストに `~/.claude.json`（Claude Code の設定。`CLAUDE_CONFIG_DIR` を設定した場合はその基点の `.claude.json`）が通常ファイル（通常ファイルへの symlink も可）として存在すること。ホストで Claude Code に一度ログインすれば作られる。欠けている・壊れた symlink・ディレクトリ・通常ファイル以外のときは、通常起動と `--check` が compose より前に `ERROR` で止まる（[`#159`](https://github.com/jj1xgo/c3c/issues/159)。以前は podman が空のディレクトリを作り、`crun: ... Not a directory` の rc=126 で分かりにくく失敗していた）
@@ -167,6 +168,7 @@ c3c がホストで自分のために使う場所の名前が symlink のとき�
 | 起動台帳（`~/.local/state/c3c/projects`）が、symlink か、通常ファイルでない | 台帳を使わない。起動は `WARNING:` を出して続き、`--check` は `[FAIL]`（終了コード 1）、`--clean <dir>` は台帳の行を消さずに `WARNING:`（操作ごとの動きは「[通常診断の契約](#通常診断の契約)」節の「起動台帳」の項） | 取り除く。次の起動で新しく作る。中身を残すなら、symlink の先のファイルを `~/.local/state/c3c/projects` へ移す |
 | 承認の記録のファイル（`~/.local/state/c3c/mcp-approvals/<PROJECT_NAME>`、`…/claude-project/<PROJECT_NAME>.json`）が symlink | 使わずに、未承認として扱う。起動と `--check` が `WARNING:` を出し、起動では確認の画面がもう一度出る。端末が無い起動は、Claude の project 設定では止まり、MCP ではコンテナの中の確認に任せる | 取り除く。確認の画面で `y` と答えると、通常のファイルの記録に置き換わる（先のファイルは変えない） |
 | 承認の記録の置き場の途中（`~/.local/state/c3c/mcp-approvals`、その下の `claude-project`）が、symlink か、ディレクトリでない | どのプロジェクトの起動・`-b` も `ERROR:` で止まり、`--check` も同じ `ERROR:` を出して終了コード 1 | 取り除く。次の起動で確認してから作り直す。残すなら、symlink の先のディレクトリをその場所へ移す |
+| ビルドの材料の置き場（c3c の checkout の `.build-context`、`.build-context/<PROJECT_NAME>`）が、symlink か、ディレクトリでない。`.build-context/<PROJECT_NAME>` の直下に、通常ファイルでないものが在る | 起動・`-b` が `ERROR:` で止まり、`--check` も失敗になる（`.build-context` 自身なら、どのプロジェクトでも） | `.build-context` を別のディスクへの symlink にしているなら、symlink を取り除き、c3c の checkout ごとそのディスクへ移す（`c3c` を呼ぶ symlink も付け替える）。ほかは取り除く。置き場は次のビルドで作り直すので、中身を移さなくてよい |
 
 ### v23 からの移行（つなぐ場所の設定）
 
@@ -707,7 +709,7 @@ CLI が表示する公式 HTTPS URL をホストのブラウザで開き、一�
 
 ### GitHub meta スナップショット
 
-`init-firewall.sh` の許可リストが使う GitHub IP レンジは `https://api.github.com/meta` から取得する。未認証 GitHub API のレート制限（60 req/h/IP）を避けるため、取得は `c3c` のビルドコンテキスト準備時（`-b` のたび通常1リクエスト、一時エラー時は最大3試行）に1箇所だけで行い、`Dockerfile.claude` がその結果をイメージへ焼き込む。コンテナ起動のたびのライブ取得は行わないため、何度再起動してもレート制限は消費しない。取得か検証に失敗した場合は (1) このプロジェクトの前回ステージング分（`.build-context/<PROJECT_NAME>/` に残っている）、(2) それも無いか検証に通らなければ他プロジェクトのスナップショットの新しいもの（GitHub の IP レンジは変更頻度が低いため実用上問題ない）のうち、検証に通るものを警告付きで再利用し、いずれも無い場合のみビルドを中断する。コンテナ起動時の `init-firewall.sh` は、スナップショットが単一の JSON オブジェクトで `web`・`api`・`git` が文字列の配列であること、IPv4 の範囲の値が正しく 1 件以上あることを、既存のルールを消す前に確かめ、満たさなければ起動を止める。`--ipv6` のときは、IPv6 の範囲の値（`2000::/3`・`fc00::/7` の中の CIDR。ゾーン付きは不可）も消す前に確かめる（#237）。ビルド時も同じ規則で、取得したものと再利用するものの両方を `validate-build-input.sh`（kind `github-meta`）が確かめ、`Dockerfile.claude` もビルドの中で同じ検査を行う（#238）。ただし IPv6 の値の検査は `--ipv6` の起動時だけで、ビルド時の `validate-build-input.sh` は IPv6 の値を見ない（#237 の範囲外）。
+`init-firewall.sh` の許可リストが使う GitHub IP レンジは `https://api.github.com/meta` から取得する。未認証 GitHub API のレート制限（60 req/h/IP）を避けるため、取得は `c3c` のビルドコンテキスト準備時（`-b` のたび通常1リクエスト、一時エラー時は最大3試行）に1箇所だけで行い、`Dockerfile.claude` がその結果をイメージへ焼き込む。コンテナ起動のたびのライブ取得は行わないため、何度再起動してもレート制限は消費しない。取得か検証に失敗した場合は (1) このプロジェクトの前回ステージング分（`.build-context/<PROJECT_NAME>/` に残っている）、(2) それも無いか検証に通らなければ他プロジェクトのスナップショットの新しいもの（GitHub の IP レンジは変更頻度が低いため実用上問題ない。`github-meta.json` か、その 1 つ上のディレクトリが symlink のものは、`WARNING:` を出して使わない）のうち、検証に通るものを警告付きで再利用し、いずれも無い場合のみビルドを中断する。コンテナ起動時の `init-firewall.sh` は、スナップショットが単一の JSON オブジェクトで `web`・`api`・`git` が文字列の配列であること、IPv4 の範囲の値が正しく 1 件以上あることを、既存のルールを消す前に確かめ、満たさなければ起動を止める。`--ipv6` のときは、IPv6 の範囲の値（`2000::/3`・`fc00::/7` の中の CIDR。ゾーン付きは不可）も消す前に確かめる（#237）。ビルド時も同じ規則で、取得したものと再利用するものの両方を `validate-build-input.sh`（kind `github-meta`）が確かめ、`Dockerfile.claude` もビルドの中で同じ検査を行う（#238）。ただし IPv6 の値の検査は `--ipv6` の起動時だけで、ビルド時の `validate-build-input.sh` は IPv6 の値を見ない（#237 の範囲外）。
 
 ### 起動・ビルド準備の通信待ち時間
 
@@ -786,7 +788,7 @@ IPv4 起動時の HTTPS 自己検証は、禁止先 `example.com` が接続5秒�
 
 `.c3c/` のパッケージ一覧・外部の APT 取得元（`apt-sources.txt`）・許可ドメイン（`allowed-domains.txt`）・許可ポート（`allowed-ports.txt`）・Node バージョン指定（`node-version.txt`）・Codex バージョン指定（`codex-version.txt`）・ベースイメージ指定（`base-image.txt`）を変更した場合も、イメージへ反映するには `-b` での再ビルドが必要。c3c 側の同梱 default（`node-version.txt`・`codex-version.txt`）が変わった場合も同様で、既存イメージには境界アセットのドリフト診断（起動時の `WARNING` と `--check`）が再ビルドを案内する（旧イメージを自動では削除しない）。`entrypoint.sh`・`init-firewall.sh`・`ipv6-firewall.py`・`firewall-refresh.py`・`claude-project-audit.py`・`codex-launcher.sh`・`git-askpass.sh`・`validate-build-input.sh`・`Dockerfile.claude` 自体などビルドコンテキストへステージされるスクリプトの変更も同様（前述「アーキテクチャ」節参照）。
 
-`.build-context/` は c3c リポジトリ直下に生成されるビルドコンテキストの生成物（`.gitignore` 対象）で、プロジェクトごとに `.build-context/<PROJECT_NAME>/` のサブディレクトリへ分離される。`./c3c --clean /path/to/project` でそのプロジェクト分のみ、`./c3c --clean`（引数なし）で全プロジェクト分をまとめて削除できる。
+`.build-context/` は c3c リポジトリ直下に生成されるビルドコンテキストの生成物（`.gitignore` 対象）で、プロジェクトごとに `.build-context/<PROJECT_NAME>/` のサブディレクトリへ分離される。`./c3c --clean /path/to/project` でそのプロジェクト分のみ、`./c3c --clean`（引数なし）で全プロジェクト分をまとめて削除できる。`.build-context` か `.build-context/<PROJECT_NAME>` が symlink か、ディレクトリでないとき、`.build-context/<PROJECT_NAME>` の直下に通常ファイルでないもの（symlink・ディレクトリなど）が在るか、中を確かめられないときは、起動・`-b` を `ERROR:` で止め、`--check` も失敗にする（`.build-context` 自身は、どのプロジェクトを調べるかによらず、`--check` の初めに 1 回だけ見る）。symlink の先がどこかは見ない。`--clean <ディレクトリ>` は、`.build-context` が symlink なら辿らずにスキップし、`.build-context/<PROJECT_NAME>` が symlink ならその symlink だけを消す。確かめた後の差し替えは見つけない。
 
 Claude Code の自動アップデートは `compose.yml` の `DISABLE_AUTOUPDATER: "1"` で無効化している。コンテナは `--rm` で起動するためアップデートを取得しても終了時に消えるためで、バージョン更新は `-b` でのリビルドで行う。
 

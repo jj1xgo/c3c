@@ -100,7 +100,8 @@ OTHER_GUARDS = {
     'prepare_claude_json_mountpoint': '基点の .claude の中の .claude.json の型の検査',
     'guard_plugins_alias': '読むだけの別名のマウント先を決めるだけ', 'guard_asset_drift': 'イメージの中身の古さの検査',
     'guard_claude_project_image_support': 'イメージの対応の検査',
-    'guard_approval_records': '承認の記録の種類の検査（場所を比べない）'}
+    'guard_approval_records': '承認の記録の種類の検査（場所を比べない）',
+    'guard_build_context_dir': 'ビルドの材料の置き場の種類の検査（場所を比べない）'}
 
 # 途中の段を見つけた行の、文に出る名前。行の ID → (途中の段の検査の名前の並び, CODEX_DIR と HOME の 2 キーの重なりの検査の名前,
 # その検査での扱い)。重なりの検査が見ない行は None。

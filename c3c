@@ -603,7 +603,11 @@ clean_project() {
   echo "ネットワークを削除します: ${PROJECT_NAME}_default"
   podman network rm "${PROJECT_NAME}_default" 2>/dev/null && echo "削除しました。" || echo "ネットワークがないのでスキップします。"
   echo "ステージング済みビルドコンテキストを削除します: $BUILD_CONTEXT_DIR"
-  rm -rf "$BUILD_CONTEXT_DIR" && echo "削除しました。" || echo "見つからないのでスキップします。"
+  if [[ -L "${BUILD_CONTEXT_DIR%/*}" ]]; then
+    echo "置き場（${BUILD_CONTEXT_DIR%/*}）が symlink なので、辿らずにスキップします。symlink を取り除いてください。"
+  else
+    rm -rf "$BUILD_CONTEXT_DIR" && echo "削除しました。" || echo "見つからないのでスキップします。"
+  fi
   # 承認の記録の置き場（mcp-approvals、mcp-approvals/claude-project）は clean_state_entry() で symlink を辿らずに入って消す（#284）。
   clean_state_entry "MCP 承認記録" "$MCP_APPROVAL_RECORD" file "$PROJECT_NAME" mcp-approvals
   clean_state_entry "Claude project 設定の承認記録" "$CLAUDE_PROJECT_APPROVAL_RECORD" file "$PROJECT_NAME.json" mcp-approvals claude-project
@@ -3654,6 +3658,36 @@ approval_record_usable() {
     && [[ ! -L "$1" && -f "$1" ]]
 }
 
+# ビルドの材料の置き場の親（.build-context）が、symlink か、ディレクトリでなければ止める。先がどこか、先が在るかは比べない。
+# 全プロジェクトに共通の場所なので、guard_approval_store() と同じく、--check では run_check_mode() の初めに 1 回呼ぶ
+# （check_one_project() では呼ばない）。
+guard_build_context_root() {
+  real_dir_or_absent "$RUN_DIR/.build-context" && return 0
+  guard_fail "ERROR: ビルドの材料の置き場（$RUN_DIR/.build-context）が symlink か、ディレクトリではありません。取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
+  return 1
+}
+
+# このプロジェクトのビルドの材料の置き場と、その直下を見る。c3c が直下に置くのは通常ファイルだけなので、ほかの種類
+# （symlink・ディレクトリ・FIFO など）が在れば止める。-ignore_readdir_race は、同じプロジェクトの別の起動が、読んでいる間に
+# 一時ファイルを消しても失敗にしないため。親が symlink なら、先の中は見ない（guard_build_context_root() が知らせる）。両モードで呼ぶ。
+guard_build_context_dir() {
+  local path
+  [[ ! -L "$RUN_DIR/.build-context" ]] || return 0
+  if ! real_dir_or_absent "$BUILD_CONTEXT_DIR"; then
+    guard_fail "ERROR: ビルドの材料の置き場（$BUILD_CONTEXT_DIR）が symlink か、ディレクトリではありません。取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
+    return 1
+  fi
+  [[ -d "$BUILD_CONTEXT_DIR" ]] || return 0
+  if ! path=$(find "$BUILD_CONTEXT_DIR" -ignore_readdir_race -mindepth 1 -maxdepth 1 ! -type f -print -quit 2>/dev/null); then
+    guard_fail "ERROR: ビルドの材料の置き場（$BUILD_CONTEXT_DIR）の中を確かめられません。権限と、PATH の find が GNU findutils のものかを確かめてください。起動を中止します。"
+    return 1
+  fi
+  if [[ -n "$path" ]]; then
+    guard_fail "ERROR: ビルドの材料の置き場の中の $path が、symlink などの、通常のファイルではないものです。取り除いてください（次のビルドで作り直します）。起動を中止します。"
+    return 1
+  fi
+}
+
 # MCP監査ゲートの状態判定（読み取り専用部分。内部運用issue対応で check_mcp_approval()
 # から分離）。書き込み・TTY確認・export は一切行わない。--check モードの診断とTOFU承認の
 # 実処理が同一ロジックを共有するために分離した。
@@ -4008,8 +4042,24 @@ stage_build_context() {
   # 配列に読んで for で回す（ls … | while ではパイプの右側がサブシェルになり、
   # 中の return と exit が関数に伝わらない）。
   local -a candidates=()
-  # shellcheck disable=SC2012 # パスは PROJECT_NAME（サニタイズ済み）+ 固定ファイル名のみで空白・改行を含まない
-  mapfile -t candidates < <(ls -t "$RUN_DIR"/.build-context/*/github-meta.json 2>/dev/null)
+  # symlink を通るものは、先を辿る前に外す。ls の出力は名前として読まない（改行や、QUOTING_STYLE の引用符で崩れる）。
+  local path i
+  for path in "$RUN_DIR"/.build-context/*; do
+    [[ "$path" != "$BUILD_CONTEXT_DIR" && "$path" != *$'\n'* ]] || continue
+    if [[ -L "$path" || ( -d "$path" && -L "$path/github-meta.json" ) ]]; then
+      echo "WARNING: GitHub meta スナップショット $path/github-meta.json は、symlink を通るので使いません。symlink を取り除いてください（そのプロジェクトの次のビルドで作り直します）" >&2
+      continue
+    fi
+    path+=/github-meta.json
+    [[ -f "$path" ]] || continue
+    # 新しい順に差し込む。同じ時刻なら、名前の順のまま
+    for i in "${!candidates[@]}"; do
+      [[ "$path" -nt "${candidates[i]}" ]] || continue
+      candidates=("${candidates[@]:0:i}" "$path" "${candidates[@]:i}")
+      continue 2
+    done
+    candidates+=("$path")
+  done
   for sibling in "${candidates[@]}"; do
     [[ "$sibling" -ef "$BUILD_CONTEXT_DIR/github-meta.json" ]] && continue
     if sh "$BUILD_CONTEXT_DIR/validate-build-input.sh" github-meta "$sibling"; then
@@ -4169,6 +4219,7 @@ check_one_project() {
   guard_codex_dir_overlaps || true
   guard_mount_source_mids || true
   guard_approval_records || true
+  guard_build_context_dir || true
   prepare_claude_config_ro || true
   prepare_claude_json_mountpoint || true
   guard_plugins_alias || true
@@ -4356,6 +4407,7 @@ run_check_mode() (
   ledger_usable "[FAIL] " "引数なしの一括診断と、台帳と照らすイメージの一括の診断・清掃をしません" 2>&1 || { ledger_rc=1; own_rc=1; }
   # guard_fail がここで終わらせないよう、subshell の中だけ CHECK_MODE を 1 にする。
   ( CHECK_MODE=1; guard_approval_store ) 2>&1 || own_rc=1
+  ( CHECK_MODE=1; guard_build_context_root ) 2>&1 || own_rc=1
   local -a targets=()
   local -a from_ledger_flags=()
   if [[ $# -gt 0 ]]; then
@@ -4618,6 +4670,8 @@ guard_codex_dir_overlaps
 guard_mount_source_mids
 guard_approval_store
 guard_approval_records
+guard_build_context_root
+guard_build_context_dir
 guard_asset_drift
 guard_image_layout
 if [[ $BYPASS -eq 1 ]]; then

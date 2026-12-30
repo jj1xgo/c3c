@@ -6,6 +6,7 @@
 """
 
 import os
+import shlex
 import shutil
 import stat
 import unittest
@@ -245,6 +246,189 @@ class LedgerTests(OwnPlacesCase):
         self.assertEqual(result.returncode, 0, out)
         self.assertNotIn('起動台帳', out)
         self.assertEqual((real_state / 'projects').read_text(), f'{self.proj}\n')
+
+
+PLACE = 'ビルドの材料の置き場'
+SKIP_SNAPSHOT = '{}/github-meta.json は、symlink を通るので使いません'
+
+
+class BuildContextTests(OwnPlacesCase):
+    """ビルドの材料の置き場（.build-context、その下のプロジェクトの分、その直下）に symlink か通常ファイルでないものが在れば
+    止め、ほかのプロジェクトのスナップショットは symlink を通るものを使わない。"""
+
+    def setUp(self):
+        super().setUp()
+        self.stages = self.stage.parent
+
+    def reset(self):
+        super().reset()
+        if hasattr(self, 'stages'):
+            self.remove(self.stages)
+
+    def each_operation(self, judge):
+        """起動・-b・--check のそれぞれで、outside の中が変わらないことを見て、judge(操作, 結果, 出力) を呼ぶ。"""
+        for args in ((), ('-b',), ('--check',)):
+            with self.subTest(args=args):
+                before = self.shape(self.outside)
+                result, out = self.run_out(*args, str(self.proj))
+                judge(args, result, out)
+                self.assertEqual(self.shape(self.outside), before)
+
+    def judge_stop(self, needle, fail):
+        def judge(args, result, out):
+            self.assertEqual(result.returncode, 1, out)
+            self.assert_no_containers()
+            self.assertTrue(any(needle in line for line in self.error_lines(out)), out)
+            if args == ('--check',):
+                self.assertIn(fail, out)
+        return judge
+
+    def test_symlinked_place_stops_before_writing(self):
+        for name, path, fail in (('root', self.stages, OWN_FAIL), ('project', self.stage, '→ 結果: FAIL')):
+            for kind in ('link', 'dangling', 'file'):
+                with self.subTest(place=name, kind=kind):
+                    self.reset()
+                    target = self.put(path, kind, real='dir')
+                    if target is not None:
+                        (target / 'keep').write_text('keep')
+                    self.each_operation(self.judge_stop(f'{PLACE}（{path}）が symlink か、ディレクトリではありません。', fail))
+        for child in ('entrypoint.sh', '.hidden', 'a\nb'):
+            for kind in ('link', 'dangling', 'dir', 'fifo'):
+                with self.subTest(child=child, kind=kind):
+                    self.reset()
+                    self.put(self.stage / child, kind)
+                    first = str(self.stage / child).split('\n')[0]
+                    self.each_operation(self.judge_stop(f'{PLACE}の中の {first}', '→ 結果: FAIL'))
+
+    def test_check_reports_symlinked_root_once(self):
+        for targets in ((str(self.proj),), ()):
+            with self.subTest(targets=len(targets)):
+                self.reset()
+                target = self.put(self.stages, 'link', real='dir')
+                (target / self.stage.name / 'sub').mkdir(parents=True)
+                before = self.shape(self.outside)
+                result, out = self.run_out('--check', *targets)
+                self.assertEqual(result.returncode, 1, out)
+                self.assertEqual(out.count(f'ERROR: {PLACE}（'), 1, out)
+                self.assertNotIn(f'{PLACE}の中の', out)
+                self.assertIn(OWN_FAIL, out)
+                self.assertEqual(self.shape(self.outside), before)
+
+    def test_unreadable_place_stops(self):
+        judge = self.judge_stop('の中を確かめられません', '→ 結果: FAIL')
+        with self.subTest(case='mode 300'):
+            if os.geteuid() == 0:
+                self.skipTest('root は許可によらず読める')
+            self.stage.mkdir(parents=True)
+            self.stage.chmod(0o300)
+            try:
+                self.each_operation(judge)
+            finally:
+                self.stage.chmod(0o700)
+        with self.subTest(case='another find'):
+            self.reset()
+            self.stage.mkdir(parents=True)
+            shim = self.bin / 'find'
+            shim.write_text('#!/bin/sh\nfor a in "$@"; do [ "$a" = -ignore_readdir_race ] && exit 1; done\n'
+                            f'exec {shlex.quote(shutil.which("find"))} "$@"\n')
+            shim.chmod(0o755)
+            self.each_operation(judge)
+
+    def test_ordinary_place_passes(self):
+        def judge(_args, result, out):
+            self.assertEqual(result.returncode, 0, out)
+            self.assertEqual(self.error_lines(out), [])
+
+        result, out = self.run_out('-b', str(self.proj))
+        self.assertEqual(result.returncode, 0, out)
+        with self.subTest(case='as built'):
+            self.each_operation(judge)
+        with self.subTest(case='unrelated files'):
+            (self.stage / 'note.txt').write_text('note')
+            (self.stage / 'entrypoint.sh').write_text('other')
+            self.each_operation(judge)
+            # -b は同じ名前のファイルを checkout の中身で上書きし、ほかの名前には触れない
+            self.assertEqual((self.stage / 'note.txt').read_text(), 'note')
+            self.assertEqual((self.stage / 'entrypoint.sh').read_bytes(), (self.runner / 'entrypoint.sh').read_bytes())
+
+    def test_clean_skips_symlinked_parent(self):
+        target = self.put(self.stages, 'link', real='dir')
+        (target / self.stage.name).mkdir()
+        (target / self.stage.name / 'keep').write_text('keep')
+        before = self.shape(self.outside)
+        result, out = self.run_out('--clean', str(self.proj))
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn(f'置き場（{self.stages}）が symlink なので、辿らずにスキップします。', out)
+        self.assertEqual(self.shape(self.outside), before)
+
+    def test_clean_removes_only_the_symlink_of_the_project(self):
+        target = self.put(self.stage, 'link', real='dir')
+        (target / 'keep').write_text('keep')
+        before = self.shape(self.outside)
+        result, out = self.run_out('--clean', str(self.proj))
+        self.assertEqual(result.returncode, 0, out)
+        self.assertFalse(os.path.lexists(self.stage))
+        self.assertEqual(self.shape(self.outside), before)
+
+    def test_symlinked_snapshot_of_other_project_is_skipped(self):
+        result, out = self.run_out('-b', str(self.proj))
+        self.assertEqual(result.returncode, 0, out)
+        valid = (self.stage / 'github-meta.json').read_bytes()
+        count = 0
+
+        def snapshot(path, when, body=None):
+            """検証に通る、ほかと違う中身（末尾の改行の数が違う）を path に置き、中身を返す。"""
+            nonlocal count
+            count += 1
+            body = valid + b'\n' * count if body is None else body
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+            os.utime(path, (when, when))
+            return body
+
+        self.reset()
+        (self.bin / 'curl').write_text('#!/bin/sh\nexit 22\n')
+        new = 2_000_000_000    # other-1 より新しい時刻
+        (self.stages / 'file-link').mkdir(parents=True)
+        snapshot(self.outside / 'file.json', new)
+        (self.stages / 'file-link' / 'github-meta.json').symlink_to(self.outside / 'file.json')
+        (self.stages / 'file-dangling').mkdir()
+        (self.stages / 'file-dangling' / 'github-meta.json').symlink_to(self.outside / 'nowhere')
+        snapshot(self.outside / 'dir' / 'github-meta.json', new)
+        (self.stages / 'dir-link').symlink_to(self.outside / 'dir')
+        (self.stages / 'dir-dangling').symlink_to(self.outside / 'nowhere')
+        snapshot(self.outside / 'snapshots' / 'snapshot.json', new)
+        snapshot(self.proj / 'snapshot.json', new)
+        (self.stages / 'dir-target').mkdir()
+        (self.stages / 'dir-target' / 'github-meta.json').symlink_to(self.outside / 'snapshots')
+        snapshot(self.stages / 'real-dir' / 'github-meta.json' / 'snapshot.json', new)
+        snapshot(self.stages / 'newline-name\nx' / 'github-meta.json', new)
+        before = self.shape(self.outside)
+
+        for others in (True, False):
+            if others:
+                snapshot(self.stages / 'other-0' / 'github-meta.json', new - 300)
+                expected = snapshot(self.stages / 'other-1' / 'github-meta.json', new - 200)
+                snapshot(self.stages / 'other-2' / 'github-meta.json', new - 100, b'{}\n')
+            else:
+                for name in ('other-0', 'other-1', 'other-2'):
+                    shutil.rmtree(self.stages / name)
+            for style in (None, 'shell-always', 'c'):
+                with self.subTest(others=others, style=style):
+                    self.remove(self.stage)
+                    result, out = self.run_out('-b', str(self.proj), env_extra={} if style is None else {'QUOTING_STYLE': style})
+                    own = self.stage / 'github-meta.json'
+                    if others:
+                        self.assertEqual(result.returncode, 0, out)
+                        self.assertEqual(own.read_bytes(), expected)
+                    else:
+                        self.assertEqual(result.returncode, 1, out)
+                        self.assertFalse(os.path.lexists(own))
+                    for name in ('file-link', 'file-dangling', 'dir-link', 'dir-dangling', 'dir-target'):
+                        self.assertIn(SKIP_SNAPSHOT.format(self.stages / name), out)
+                    for name in ('real-dir', 'newline-name', 'snapshot.json'):
+                        self.assertNotIn(name, out)
+                    self.assertEqual(self.shape(self.outside), before)
 
 
 if __name__ == '__main__':

@@ -674,6 +674,8 @@ class LinkedInputTests(ConfigCase):
                         'PATH': f'{fake}:{self.env["PATH"]}', 'FROM': str(self.new / name), 'TO': str(staged),
                         'OTHER': str(self.target)}), self.new / name)
                     self.assertTrue(os.path.lexists(staged), '宛先の差し替えが起きている')
+                    if form == 'file':
+                        self.assertEqual(staged.read_text(), 'other\n')
                     self.assertEqual((self.new / name).read_bytes(), bodies[name])
                     self.assertEqual(self.target.read_text(), self.BODY)
                     self.assertFalse(Path(f'{self.target}.none').exists())

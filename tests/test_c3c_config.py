@@ -663,6 +663,9 @@ class LinkedInputTests(ConfigCase):
             for form, command in forms.items():
                 with self.subTest(name=name, form=form):
                     shutil.rmtree(self.build_context, ignore_errors=True)
+                    (self.new / name).write_bytes(bodies[name])
+                    self.target.write_text(self.BODY)
+                    Path(f'{self.target}.none').unlink(missing_ok=True)
                     (fake / 'dd').write_text(f'#!/bin/sh\ncase " $* " in *" if=$FROM "*) {command} ;; esac\n'
                                              f'exec {shlex.quote(shutil.which("dd"))} "$@"\n')
                     (fake / 'dd').chmod(0o755)
@@ -674,6 +677,8 @@ class LinkedInputTests(ConfigCase):
                     self.assertEqual((self.new / name).read_bytes(), bodies[name])
                     self.assertEqual(self.target.read_text(), self.BODY)
                     self.assertFalse(Path(f'{self.target}.none').exists())
+                    if staged.is_dir():
+                        self.assertEqual(list(staged.iterdir()), [])
 
     def test_staged_name_taken_before_the_empty_file_is_made_stops(self):
         # 無い任意の入力の、古い写しを消した直後に、宛先の名前を別のものにする。開かずに止まり、中身も、つながった先も変えない。
@@ -686,6 +691,8 @@ class LinkedInputTests(ConfigCase):
             for form, command in forms.items():
                 with self.subTest(name=name, form=form):
                     shutil.rmtree(self.build_context, ignore_errors=True)
+                    self.target.write_text(self.BODY)
+                    Path(f'{self.target}.none').unlink(missing_ok=True)
                     (fake / 'rm').write_text(f'#!/bin/sh\n{real} "$@" || exit\ncase " $* " in *" $TO "*) {command} ;; esac\n')
                     (fake / 'rm').chmod(0o755)
                     self.state = {'image_exists': False}

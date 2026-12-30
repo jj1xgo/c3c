@@ -1648,6 +1648,7 @@ run_launcher_tests() {
   check "test-build.sh の check() が unittest の skip（試験の名前と理由）を端末に出す（#323）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_test_build_check.py" -v
   check "試験の仮の置き場の正規化・固定のマウント先の判定・ランチャーの段の入口の守り（#288）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_test_build_tmp_root.py" -v
   check "テスト用イメージの名前・印・--clean の対象と、試験の写しへの隔離（#346・#351）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_test_build_images.py" -v
+  check "実コンテナ検証の後始末（自分のものだけを消す・試験と同じ podman・途中で止めたとき・画面の詰まり）" env PYTHONDONTWRITEBYTECODE=1 python3 "${SCRIPT_DIR}/tests/run-unittest-parallel.py" test_runtime_cleanup
   check "lint の compose config 検査（provider 差: 短縮 / long syntax、:ro と TTY 無効）" bash "${SCRIPT_DIR}/tests/test-lint-compose-checks.sh"
   check "lint の ruff の検査（無い・必須・版違い・版の読み取り・引数・終了コード・対象の集め方・配線）" bash "${SCRIPT_DIR}/tests/test-lint-ruff.sh"
   check "lint の公開の文書の検査（ホストのパスの決め打ちの形・行ごと・docs/ の全体・docs/superpowers を塞ぐ・未追跡も見る・gitignore と外と symlink は見ない・名前の表示・自分を引用しても当たらない・git の外と読めない所があるときは落ちる・配線）" bash "${SCRIPT_DIR}/tests/test-lint-public-host-paths.sh"

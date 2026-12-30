@@ -11,7 +11,6 @@ SHOW_LIMIT=20
 GROUP_LIMIT=10
 PODMAN_LIMIT=20
 CLEANUP_LIMIT=100
-LOG_END='後始末の終わり'  # 後始末のログの、終わりの行
 
 # 結果の置き場を用意し終わるまで、診断は stop_early だけが、元の標準エラー（5）に、時間の上限を付けて書く。そこが
 # 詰まっていても止まらないようにするため（上限で止めたことを bash 自身が知らせる先も、詰まらない所にしておく）。
@@ -249,19 +248,13 @@ remove_root() {
   fi
 }
 
-# 後始末のログ $1 を書く側。終わりの印 $2 まで全部書けたときだけ rc 0。1 度でも書けなければ、そこで書くのをやめ、
+# 後始末のログ $1 を書く側。入力の終わりまで全部書けたときだけ rc 0。1 度でも書けなければ、そこで書くのをやめ、
 # 残りを読み捨てて（消す側を止めない）、rc 1 で終わる。消す側が直接ファイルに書くと、途中の podman だけが書けなかった
-# ことに気づけない（#445）。出力をつかんだ子孫が残ると、読む側に終わりが来ないので、印で終わる。
+# ことに気づけない（#445）。終わりをログの中身で決めない（同じ字が podman の出力に在ると、その後を失う）。
 # shellcheck disable=SC2317,SC2329 # finish() から呼ぶ。
-write_log() {
-  local rc=0
-  exec > /dev/null
-  LC_ALL=C sed -u "/$2\$/{s//$LOG_END/;q5}" > "$1" || rc=$?
-  if [[ "$rc" == 5 ]]; then return 0; fi
-  LC_ALL=C sed -n -u "/$2\$/q"
-  return 1
-}
-# 書く側（PID $1）が、終わりの印まで書いて終わったことを、終了コードで確かめる。確かめられなければ rc 1。
+write_log() { exec > /dev/null; cat > "$1" || { cat; return 1; }; }
+# 書く側（PID $1）が全部書いて終わったことを、終了コードで確かめる。確かめられなければ rc 1（出力をつかんだ子孫が
+# 残ると、書く側に終わりが来ない。消し終えていても、ログを全部書けたと言えないので、失敗にする）。
 # shellcheck disable=SC2317,SC2329 # finish() から呼ぶ。
 log_written() {
   local n
@@ -293,7 +286,7 @@ summary_text() {
 # $1 はスクリプトの終了コード。呼ぶ前に INT・TERM・HUP を無視にしておく。
 # shellcheck disable=SC2317,SC2329 # EXIT trap から間接的に呼び出す。
 finish() {
-  local rc=$1 cleanup='not run（何も作っていない）' log_rc=0 name summary writer end_mark
+  local rc=$1 cleanup='not run（何も作っていない）' log_rc=0 name summary writer
   trap - EXIT
   set +e
   if [[ "$first_rc" != 0 ]]; then rc=$first_rc; fi
@@ -303,9 +296,7 @@ finish() {
   fi
   if [[ -n "$root" ]]; then
     # ログを書けなくても、後始末は最後まで行う。
-    # 終わりの印には、この実行の乱数を足す。決まった字だけだと、同じ字が podman の出力に在るとき、途中で終わったとみなす。
-    end_mark="$LOG_END $nonce"
-    exec 3> >(write_log "$results/cleanup.log" "$end_mark")
+    exec 3> >(write_log "$results/cleanup.log")
     writer=$!
     if [[ "$lingering" == 1 ]]; then
       leftovers+=("段のプロセス（終わったと確かめられない）。動いている間は消せないので、名前が $run_id で始まるコンテナ・ネットワーク・イメージと、$root も消していない")
@@ -314,7 +305,8 @@ finish() {
       remove_root >&3 2>&3
     fi
     for name in "${leftovers[@]}"; do printf '残った: %s\n' "$name" >&3 || log_rc=1; done
-    printf '%s\n' "$end_mark" >&3 || log_rc=1
+    # 出力が 1 つも無くても、書けないログに気づくように、必ず 1 行書く。
+    printf '後始末の終わり\n' >&3 || log_rc=1
     exec 3>&-
     log_written "$writer" || log_rc=1
     cleanup=0
@@ -323,7 +315,7 @@ finish() {
       if [[ "$rc" == 0 ]]; then rc=1; fi
       show "$results/cleanup.log"
     fi
-    if [[ "$log_rc" != 0 ]]; then say "ERROR: 後始末のログを書けません: $results/cleanup.log"; fi
+    if [[ "$log_rc" != 0 ]]; then say "ERROR: 後始末のログを書けません（書けたと確かめられないときも）: $results/cleanup.log"; fi
   fi
   summary=$(summary_text "$rc" "$cleanup")
   if ! printf '%s\n' "$summary" > "$results/summary.md"; then

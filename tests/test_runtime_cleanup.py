@@ -708,13 +708,15 @@ class FlowTests(RuntimeCase):
                 self.assertEqual(result.returncode, rc)
 
     def test_answer_is_not_waited(self):
-        for pattern, first in (('^podman-compose --help', 1), ('ps -aq', 1), ('network inspect', 1)):
+        # 後始末の途中（network inspect）では、ログの出力もつかむ。全部書けたと確かめられないので、待たずに失敗にする（#445）
+        for pattern, first, failed in (('^podman-compose --help', 1, 0), ('ps -aq', 1, 0), ('network inspect', 1, 1)):
             with self.subTest(pattern=pattern):
                 world = World(self)
                 world.rule(pattern, 'hold()', first=first, last=first)
                 world.go()
                 self.assertEqual(len(world.children('hold')), 1)
-                self.assert_result(world, 0, 0)
+                self.assert_result(world, failed, failed)
+                self.assertNotIn('残った', world.summary)
                 self.assert_gone(world)
 
 
@@ -998,17 +1000,15 @@ with open(2, 'wb', closefd=False) as err:
         self.assertNotIn('残った', world.summary)
         self.assert_gone(world)
 
-    def test_cleanup_log_end_is_not_forged(self):
-        # 終わりの行と同じ字が podman の出力に在り、その後に書けなくなり、出力をつかんだ子孫が残る（#445）
+    def test_cleanup_log_is_not_judged_by_text(self):
+        # 前に終わりの印にしていた行が podman の出力に在っても、その後のログを失わない（#445）
         world = World(self)
-        world.rule('network rm', f'''
-os.write(2, '後始末の終わり'.encode() + b'\\n')
-os.write(2, b'x' * {FILE_LIMIT + 4096} + b'\\n')
-hold()''', last=1)
+        world.rule('network rm', '''
+os.write(2, ('後始末の終わり ' + RUN.rsplit('-', 1)[1]).encode() + b'\\n')
+os.write(2, '後の診断'.encode() + b'\\n')''', last=1)
         world.go()
-        self.assertEqual(len(world.children('hold')), 1)
-        self.assertIn('後始末の終わり\n', (world.results / 'cleanup.log').read_text(encoding='utf-8'))
-        self.assert_result(world, 1, 1)
+        self.assert_result(world, 0, 0)
+        self.assertIn('後の診断\n', (world.results / 'cleanup.log').read_text(encoding='utf-8'))
         self.assert_gone(world)
 
 

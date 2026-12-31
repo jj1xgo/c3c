@@ -348,6 +348,7 @@ class World:
         self.case = case
         self.base = Path(os.path.realpath(tempfile.mkdtemp()))
         case.addCleanup(self.remove, self.base)
+        case.assertNotIn('\n', str(self.base), '名前に改行の入った一時ディレクトリでは試験できない')
         self.home, self.bin = self.base / 'home', self.base / 'bin'
         self.home.mkdir()
         self.bin.mkdir()
@@ -394,7 +395,7 @@ class World:
         text = text.replace(line, f'candidate={shlex.quote(str(self.base))}/claude-runtime.$nonce\n')
         (checkout / 'tests' / 'test-runtime.sh').write_text(text, encoding='utf-8')
         tool = self.fake('test-build')
-        (checkout / 'test-build.sh').write_text(f'#!/bin/bash\nexec "{tool}" "$0" "$@"\n', encoding='utf-8')
+        (checkout / 'test-build.sh').write_text(f'#!/bin/bash\nexec {shlex.quote(str(tool))} "$0" "$@"\n', encoding='utf-8')
         return checkout
 
     def rule(self, pattern, code, first=1, last=None):
@@ -709,7 +710,9 @@ class FlowTests(RuntimeCase):
         for setting, group, rc in ((':', parent.pid, 0), (':', ended.pid, 0), (':', 2 ** 22 + 1, 1),
                                    (f"GLOBIGNORE='/proc/{child}/stat'", parent.pid, 0), ('set -f', parent.pid, 0),
                                    ('read() { return 1; }', parent.pid, 0),
-                                   ('kill() { echo "kill: Operation not permitted" >&2; return 1; }', parent.pid, 0)):
+                                   ('kill() { echo "kill: Operation not permitted" >&2; return 1; }', parent.pid, 0),
+                                   ('kill() { echo "/No such process/x: kill: (-1) - Operation not permitted" >&2; return 1; }',
+                                    parent.pid, 0)):
             with self.subTest(setting=setting, group=group):
                 result = subprocess.run(['bash', '-c', f'set -Eeuo pipefail\n{function}\n{setting}\n'
                                          'group_alive "$1" && rc=0 || rc=$?; exit "$rc"', '_', str(group)],

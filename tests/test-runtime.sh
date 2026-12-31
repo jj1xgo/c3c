@@ -2,8 +2,6 @@
 # 実ビルド・マウント保護・通常 entrypoint の権限と IPv4 通信を検証する。
 # --image <ビルド済みイメージ> は検査の反復用。この場合ビルドは明示的に not run。
 set -Eeuo pipefail
-# 呼び出し元の SHELLOPTS で、ファイル名の展開が止まっていることがある。group_alive が /proc を並べるので、戻す（#444）。
-set +f
 
 # 時間の上限（秒）。画面の待ちの合計、段の残りの子を待つとき、podman の 1 回、後始末の podman の合計。
 # 画面と podman の上限は、強制終了までの猶予を含む。
@@ -332,24 +330,9 @@ trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 trap 'on_signal 129' HUP
 
-# プロセスグループ $1 に、終わっていないプロセスが在るか。終わったまま回収されていないもの（Z）は数えない
-# （コンテナの中では、PID 1 が回収しないことがある）。グループは在るのに、中のプロセスを 1 つも見つけられないか、
-# 読めないものが在れば、調べられていないので、在るとみなす（居ないとみなすと、作る側が動く間に消し始める。#444）。
-group_alive() {
-  local file stat ended=0
-  kill -0 -- "-$1" 2>/dev/null || return 1
-  for file in /proc/[0-9]*/stat; do
-    stat=""
-    { IFS= read -r -d '' stat < "$file"; } 2>/dev/null || true
-    # 「番号 (名前) 状態 親 グループ …」。名前に空白や括弧が入りうるので、最後の「) 」より後を見る。
-    if [[ "${stat##*) }" =~ ^([^\ ])\ [0-9]+\ $1\  ]]; then
-      if [[ "${BASH_REMATCH[1]}" != [ZX] ]]; then return 0; fi
-      ended=1
-    elif [[ -z "$stat" && -e "$file" ]]; then return 0; fi
-  done
-  if [[ "$ended" == 1 ]]; then return 1; fi
-  kill -0 -- "-$1" 2>/dev/null
-}
+# プロセスグループ $1 が在るか。終わったまま回収されていないものだけでも、在るとする。中のプロセスを 1 つずつ調べると、
+# 調べる間の入れ替わりを見落とし、作る側が動く間に消し始めうる（#444）。
+group_alive() { kill -0 -- "-$1" 2>/dev/null; }
 
 # 段の後、同じプロセスグループに残る子（TERM の後の podman run など）が終わるのを待ち、残れば KILL する。
 # 作る側が止まる前に後始末を始めないため。conmon・pasta・aardvark-dns は別のグループなので巻き込まない。

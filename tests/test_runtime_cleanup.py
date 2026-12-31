@@ -354,15 +354,20 @@ class World:
         self.results = self.base / 'results'
         self.nonce = secrets.token_hex(8)
         self.root = Path('/tmp/claude-runtime.' + self.nonce)
-        # 先に在るものは、この試験のものではないので、終わりに消すものに入れない
-        case.assertFalse(os.path.lexists(self.root), self.root)
-        case.addCleanup(self.remove, self.root)
+        # 検査対象が作ったと記録できたものだけを、終わりに消す
+        self.made = self.base / 'made'
+        case.addCleanup(self.remove_root)
         self.rules = []
         self.state = {'run': '', 'counts': {}, 'containers': {}, 'networks': {}, 'images': {},
                       'mark': hashlib.sha256(os.fsencode(self.checkout)).hexdigest()}
         self.fake('podman')
         self.fake('podman-compose')
         self.script('od', f'#!/bin/sh\necho " {self.nonce}"\n')
+        self.script('mkdir', f'''#!/bin/sh
+/usr/bin/mkdir "$@" || exit
+for last; do :; done
+if [ "$last" = '{self.root}' ]; then stat -c '%d:%i' -- "$last" > '{self.made}'; fi
+''')
         for name in ('curl', 'jq'):
             self.script(name, '#!/bin/sh\nexit 0\n')
         self.process = None
@@ -372,6 +377,13 @@ class World:
         if path.is_dir():
             subprocess.run(['chmod', '-R', 'u+rwX', '--', path], check=False, stderr=subprocess.DEVNULL)
             shutil.rmtree(path, ignore_errors=True)
+
+    def remove_root(self):
+        """仮の置き場を、検査対象が作ったものと同じときだけ消す。"""
+        if self.made.exists() and os.path.lexists(self.root):
+            now = os.lstat(self.root)
+            if self.made.read_text(encoding='utf-8') == f'{now.st_dev}:{now.st_ino}\n':
+                self.remove(self.root)
 
     def script(self, name, text):
         path = self.bin / name
@@ -687,20 +699,26 @@ class FlowTests(RuntimeCase):
                 self.assert_gone(world)
 
     def test_group_alive(self):
+        # グループに 1 つでも残っていれば、終わったまま回収されていないものだけでも、居ると答える（#444）
         text = (TESTS / 'test-runtime.sh').read_text(encoding='utf-8')
-        function = re.search(r'^group_alive\(\) \{\n.*?^\}$', text, re.M | re.S).group()
-        waiting = subprocess.Popen(['sleep', '30'], start_new_session=True)
-        self.addCleanup(waiting.wait)
-        self.addCleanup(waiting.kill)
+        function = re.search(r'^group_alive\(\) \{.*?\}$', text, re.M | re.S).group()
         ended = subprocess.Popen(['true'], start_new_session=True)  # 回収しない（Z のまま）
         self.addCleanup(ended.wait)
-        limit = time.monotonic() + 5
-        while (stat_fields(ended.pid) or 'Z')[0] != 'Z' and time.monotonic() < limit:
-            time.sleep(0.01)
-        # 調べられないとき（/proc を並べられない、読めない）は、居ないと答えない
-        blind = ('set -f', "GLOBIGNORE='/proc/*'", 'read() { return 1; }')
-        for setting, group, rc in ((':', waiting.pid, 0), (':', ended.pid, 1), (':', 2 ** 22 + 1, 1),
-                                   *((setting, waiting.pid, 0) for setting in blind)):
+        # 親は終わったまま回収されず、子だけが動いている
+        parent = subprocess.Popen(['bash', '-c', 'sleep 30 > /dev/null & echo "$!"'], start_new_session=True,
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(parent.wait)
+        with parent.stdout:
+            child = int(parent.stdout.readline())
+        self.addCleanup(os.kill, child, signal.SIGKILL)
+        for process in (ended, parent):
+            limit = time.monotonic() + 5
+            while (stat_fields(process.pid) or 'Z')[0] != 'Z' and time.monotonic() < limit:
+                time.sleep(0.01)
+        # 動いている子を調べ損ねる形（一覧に出ない、読めない）でも、答えは変わらない
+        for setting, group, rc in ((':', parent.pid, 0), (':', ended.pid, 0), (':', 2 ** 22 + 1, 1),
+                                   (f"GLOBIGNORE='/proc/{child}/stat'", parent.pid, 0), ('set -f', parent.pid, 0),
+                                   ('read() { return 1; }', parent.pid, 0)):
             with self.subTest(setting=setting, group=group):
                 result = subprocess.run(['bash', '-c', f'set -Eeuo pipefail\n{function}\n{setting}\n'
                                          'group_alive "$1" && rc=0 || rc=$?; exit "$rc"', '_', str(group)],
@@ -732,10 +750,12 @@ class BuildTests(RuntimeCase):
     def test_existing_root_is_kept(self):
         world = World(self)
         world.root.mkdir()
+        self.addCleanup(World.remove, world.root)
         (world.root / 'keep').write_text('x', encoding='utf-8')
         world.go()
         self.assert_result(world, 1, 'not run（何も作っていない）')
         self.assertEqual(world.changes(), [])
+        world.remove_root()  # 検査対象が作っていないので、試験の片付けも消さない
         self.assertEqual([path.name for path in world.root.iterdir()], ['keep'])
         self.assertNotIn(LAYERS, world.summary)
 

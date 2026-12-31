@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import resource
 import secrets
+import shlex
 import shutil
 import signal
 import struct
@@ -353,21 +354,13 @@ class World:
         self.checkout = self.make_checkout(checkout)
         self.results = self.base / 'results'
         self.nonce = secrets.token_hex(8)
-        self.root = Path('/tmp/claude-runtime.' + self.nonce)
-        # 検査対象が作ったと記録できたものだけを、終わりに消す
-        self.made = self.base / 'made'
-        case.addCleanup(self.remove_root)
+        self.root = self.base / ('claude-runtime.' + self.nonce)
         self.rules = []
         self.state = {'run': '', 'counts': {}, 'containers': {}, 'networks': {}, 'images': {},
                       'mark': hashlib.sha256(os.fsencode(self.checkout)).hexdigest()}
         self.fake('podman')
         self.fake('podman-compose')
         self.script('od', f'#!/bin/sh\necho " {self.nonce}"\n')
-        self.script('mkdir', f'''#!/bin/sh
-/usr/bin/mkdir "$@" || exit
-for last; do :; done
-if [ "$last" = '{self.root}' ]; then stat -c '%d:%i' -- "$last" > '{self.made}'; fi
-''')
         for name in ('curl', 'jq'):
             self.script(name, '#!/bin/sh\nexit 0\n')
         self.process = None
@@ -377,13 +370,6 @@ if [ "$last" = '{self.root}' ]; then stat -c '%d:%i' -- "$last" > '{self.made}';
         if path.is_dir():
             subprocess.run(['chmod', '-R', 'u+rwX', '--', path], check=False, stderr=subprocess.DEVNULL)
             shutil.rmtree(path, ignore_errors=True)
-
-    def remove_root(self):
-        """仮の置き場を、検査対象が作ったものと同じときだけ消す。"""
-        if self.made.exists() and os.path.lexists(self.root):
-            now = os.lstat(self.root)
-            if self.made.read_text(encoding='utf-8') == f'{now.st_dev}:{now.st_ino}\n':
-                self.remove(self.root)
 
     def script(self, name, text):
         path = self.bin / name
@@ -402,6 +388,10 @@ if [ "$last" = '{self.root}' ]; then stat -c '%d:%i' -- "$last" > '{self.made}';
         for limit, value in LIMITS.items():
             text, count = re.subn(rf'^{limit}=[0-9]+$', f'{limit}={value}', text, flags=re.M)
             self.case.assertEqual(count, 1, limit)
+        # 仮の置き場は、この試験の置き場の中に作らせる（終わりに、共有の /tmp の名前を消さない）
+        line = 'candidate="/tmp/claude-runtime.$nonce"\n'
+        self.case.assertEqual(text.count(line), 1)
+        text = text.replace(line, f'candidate={shlex.quote(str(self.base))}/claude-runtime.$nonce\n')
         (checkout / 'tests' / 'test-runtime.sh').write_text(text, encoding='utf-8')
         tool = self.fake('test-build')
         (checkout / 'test-build.sh').write_text(f'#!/bin/bash\nexec "{tool}" "$0" "$@"\n', encoding='utf-8')
@@ -718,7 +708,8 @@ class FlowTests(RuntimeCase):
         # 動いている子を調べ損ねる形（一覧に出ない、読めない）でも、答えは変わらない
         for setting, group, rc in ((':', parent.pid, 0), (':', ended.pid, 0), (':', 2 ** 22 + 1, 1),
                                    (f"GLOBIGNORE='/proc/{child}/stat'", parent.pid, 0), ('set -f', parent.pid, 0),
-                                   ('read() { return 1; }', parent.pid, 0)):
+                                   ('read() { return 1; }', parent.pid, 0),
+                                   ('kill() { echo "kill: Operation not permitted" >&2; return 1; }', parent.pid, 0)):
             with self.subTest(setting=setting, group=group):
                 result = subprocess.run(['bash', '-c', f'set -Eeuo pipefail\n{function}\n{setting}\n'
                                          'group_alive "$1" && rc=0 || rc=$?; exit "$rc"', '_', str(group)],
@@ -750,12 +741,10 @@ class BuildTests(RuntimeCase):
     def test_existing_root_is_kept(self):
         world = World(self)
         world.root.mkdir()
-        self.addCleanup(World.remove, world.root)
         (world.root / 'keep').write_text('x', encoding='utf-8')
         world.go()
         self.assert_result(world, 1, 'not run（何も作っていない）')
         self.assertEqual(world.changes(), [])
-        world.remove_root()  # 検査対象が作っていないので、試験の片付けも消さない
         self.assertEqual([path.name for path in world.root.iterdir()], ['keep'])
         self.assertNotIn(LAYERS, world.summary)
 
@@ -1242,7 +1231,7 @@ with state() as data:
     def test_root_removal_fails(self):
         world = World(self)
         world.fake('rm')
-        world.rule('^rm -rf .*/tmp/claude-runtime', 'shutil.rmtree(ARGS[-1]); quit(1)')
+        world.rule('^rm -rf .*/claude-runtime', 'shutil.rmtree(ARGS[-1]); quit(1)')
         world.go()
         self.assert_only_left(world, f'仮の置き場 {world.root}')
 

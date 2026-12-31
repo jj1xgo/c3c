@@ -963,7 +963,7 @@ config_ro_drop_network() {
   podman network exists "${1}_default" && rc=0 || rc=$?
   if [[ "$rc" -eq 1 ]]; then return 0; fi
   if ! config_ro_ask network inspect --format '{{.ID}} {{index .Labels "io.podman.compose.project"}}' "${1}_default" \
-    || [[ ! "${config_ro_answer%% *}" =~ ^[0-9a-f]{64}$ || "${config_ro_answer#* }" != "$1" ]]; then
+    || [[ ! "${config_ro_answer%% *}" =~ ^[0-9a-f]{64}$ || "$config_ro_answer" != "${config_ro_answer%% *} $1" ]]; then
     echo "ネットワーク ${1}_default が、この試験の作ったものと確かめられないので、消しません。"; return 1
   fi
   podman network rm "${config_ro_answer%% *}" || { echo "ネットワーク ${1}_default を消せません。"; return 1; }

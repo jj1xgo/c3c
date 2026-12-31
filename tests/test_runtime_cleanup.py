@@ -569,18 +569,36 @@ class SourceTests(unittest.TestCase):
     def test_return_has_a_code(self):
         # bash 5.2 は、EXIT trap から呼ばれた関数の、引数なしの return で、直前のコマンドの結果でなく、trap に入る前の
         # 終了コードを返す（5.3 は直前の結果。引数なしの exit は、どの版でも trap に入る前のもの）。新しい bash では、
-        # ほかの試験が落ちないので、書き方を見る（#451）。
-        redirect = r'(?:[0-9]*(?:<<<|>>|<>|[<>]&|>\||[<>])|&>>?)\s*[^\s;&|()<>]+'
-        bare = re.compile(rf'(?:^|[\s;&|(){{}}])(?:return|exit)\s*(?:{redirect}\s*)*(?:$|[;&|)}}#])')
-        for line in ('return', '  a || return', 'wait "$1"; return; fi', '{ exit; }', '(exit)', 'return # x', 'a && return || b',
-                     'return >/dev/null', 'return 2>/dev/null', 'exit </dev/null', 'return > /dev/null 2>&1; fi', 'exit &>"$log"'):
-            self.assertRegex(line, bare)
-        for line in ('return 1', 'return "$?"; fi', 'exit "$rc"', '{ cat; return 1; }', 'returned', 'trap - EXIT',
-                     'return 1 >/dev/null', 'exit 2>/dev/null 3', 'return "$?" 2>&1'):
-            self.assertNotRegex(line, bare)
+        # ほかの試験が落ちないので、書き方を見る（#451）。引数の無い形を並べて探すと漏れるので、空白 1 つの後に、数字か
+        # "$変数" が続くものだけを認める。行末の \ で続く形は、続く行をつないでも見る（語の途中の \ もあるため）。
+        # 引用符で割った名前（re''turn）や、変数に入れた名前は見ない。
+        bare = re.compile(r'(?<![\w$-])(?:return|exit)(?![\w-])(?! (?:[0-9]+|"\$(?:\?|\w+)")(?:[\s;&|)}]|$)).*')
+
+        def found(text):
+            code = ''.join(line for line in text.splitlines(keepends=True) if not line.lstrip().startswith('#'))
+            return [match.group() for part in (code, code.replace('\\\n', '')) for match in bare.finditer(part)]
+
+        for text in ('return', '  a || return', 'wait "$1"; return; fi', '{ exit; }', '(exit)', 'return # x', 'a && return || b',
+                     'return >/dev/null', 'return 2>/dev/null', 'exit </dev/null', 'return > /dev/null 2>&1; fi', 'exit &>"$log"',
+                     'return >"a b"', 'return 2>"a b"', 'retu\\\nrn', 'return \\\n  2>/dev/null', '# x \\\nreturn', 'a # x\\\nreturn',
+                     'return "$rc"x', 'return 1x'):
+            self.assertTrue(found(text + '\n'), text)
+        for text in ('return 1', 'return "$?"; fi', 'exit "$rc"', '{ cat; return 1; }', 'returned', 'trap - EXIT',
+                     'return 1 >/dev/null', 'return "$?" 2>&1', '# return', 'exit "$1"; }'):
+            self.assertEqual(found(text + '\n'), [], text)
+        self.assertEqual(found((TESTS / 'test-runtime.sh').read_text(encoding='utf-8')), [])
+
+    def test_whole_answer_is_compared(self):
+        # 答えを ID と印に分けて比べると、区切りと印の無い答えで、ID が project 名と同じなら、印が合ったことになる
         text = (TESTS / 'test-runtime.sh').read_text(encoding='utf-8')
-        lines = text.replace('\\\n', ' ').splitlines()  # 行末の \ で続く行は 1 行として見る
-        self.assertEqual([line for line in lines if not line.lstrip().startswith('#') and bare.search(line)], [])
+        for name, remove in (('drop_container', f'rm -f --ignore {C1}'), ('drop_network', f'network rm {C1}')):
+            body = re.search(rf'^{name}\(\) \{{\n.*?^\}}\n', text, re.M | re.S).group()
+            for answer, expected in ((C1, ''), (f'{C1} {C1}', remove + '\n')):
+                with self.subTest(name=name, answer=answer):
+                    result = subprocess.run(
+                        ['bash', '-c', f'ask() {{ answer=$ANSWER; }}; pm() {{ echo "$*"; }}\n{body}{name} x {C1}'],
+                        env={**os.environ, 'ANSWER': answer}, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.stdout, expected, result.stderr)
 
 
 class FlowTests(RuntimeCase):

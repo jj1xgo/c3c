@@ -783,7 +783,7 @@ case "$1 ${2:-}" in
     [[ -e "$NET_STATE" ]] || exit 1
     exit 0 ;;
   "network inspect")
-    [[ "$4" == '{{.ID}} {{index .Labels "io.podman.compose.project"}}' && "$5" == p1_default && $# == 5 ]] || exit 99
+    [[ "$4" == '{{.ID}} {{index .Labels "io.podman.compose.project"}}' && "$5" == "${NET_NAME:-p1}_default" && $# == 5 ]] || exit 99
     if [[ -n "${NET_RAW+x}" ]]; then printf '%b' "$NET_RAW"; else say "$c64 p1"; fi
     exit "${NET_INSPECT_RC:-0}" ;;
   "network rm")
@@ -1003,6 +1003,9 @@ class ConfigRoProjectTests(ConfigRoCase):
                 self.assertEqual(self.podman_calls(), calls)
                 self.assertEqual('p1_default' in result.stdout, rc == 1, result.stdout)
                 self.assertEqual(self.network.exists(), rc == 1)
+        with self.subTest('区切りと印が無く、ID が project 名と同じ'):
+            result = self.run_function('config_ro_drop_network', NET, network=True, NET_NAME=NET, NET_RAW=NET + r'\n')
+            self.assertEqual((result.returncode, self.podman_calls()), (1, []), result.stdout + result.stderr)
 
     def test_names_free(self):
         for case, shown in (({}, None), ({'LEFT': A64}, A64), ({'LEFT_RAW': r'\n'}, '一覧を取れません'),

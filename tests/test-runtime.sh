@@ -182,12 +182,12 @@ read_image_id() {
 # shellcheck disable=SC2317,SC2329 # finish() から呼ぶ。
 drop_container() {
   if ask container inspect --format '{{.Id}} {{index .Config.Labels "io.podman.compose.project"}}' "$1" \
-    && [[ "${answer%% *}" =~ ^[0-9a-f]{64}$ && "${answer#* }" == "$2" ]]; then pm rm -f --ignore "${answer%% *}"; fi
+    && [[ "${answer%% *}" =~ ^[0-9a-f]{64}$ && "$answer" == "${answer%% *} $2" ]]; then pm rm -f --ignore "${answer%% *}"; fi
 }
 # shellcheck disable=SC2317,SC2329 # finish() から呼ぶ。
 drop_network() {
   if ask network inspect --format '{{.ID}} {{index .Labels "io.podman.compose.project"}}' "$1" \
-    && [[ "${answer%% *}" =~ ^[0-9a-f]{64}$ && "${answer#* }" == "$2" ]]; then pm network rm "${answer%% *}"; fi
+    && [[ "${answer%% *}" =~ ^[0-9a-f]{64}$ && "$answer" == "${answer%% *} $2" ]]; then pm network rm "${answer%% *}"; fi
 }
 
 # この実行が作ったものだけを消す。prune は使わず、イメージは ID で消さない。1 つ失敗しても続ける。

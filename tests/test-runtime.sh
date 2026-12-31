@@ -2,6 +2,8 @@
 # 実ビルド・マウント保護・通常 entrypoint の権限と IPv4 通信を検証する。
 # --image <ビルド済みイメージ> は検査の反復用。この場合ビルドは明示的に not run。
 set -Eeuo pipefail
+# 親から BASHOPTS で受け継ぐと、[[ ]] が大小を区別せず、違う印や ID のものを、この実行のものとして消す（#455）。
+shopt -u nocasematch
 
 # 時間の上限（秒）。画面の待ちの合計、段の残りの子を待つとき、podman の 1 回、後始末の podman の合計。
 # 画面と podman の上限は、強制終了までの猶予を含む。
@@ -383,6 +385,8 @@ run_phase() {
     outcome[$phase]='FAIL（段のログを作れない）'
     return 1
   fi
+  # 見出しを出す間に届いた合図の分。まだ何も起動していない（#454）。
+  if [[ "$stopped" != 0 ]]; then outcome[$phase]='not run（未到達）'; stop_if_asked; fi
   timeout --signal=TERM --kill-after=30s "$@" >&4 2>&4 4>&- &
   pid=$!
   begun[$phase]=1

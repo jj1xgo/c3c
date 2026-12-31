@@ -570,12 +570,16 @@ class SourceTests(unittest.TestCase):
         # bash 5.2 は、EXIT trap から呼ばれた関数の、引数なしの return で、直前のコマンドの結果でなく、trap に入る前の
         # 終了コードを返す（5.3 は直前の結果。引数なしの exit は、どの版でも trap に入る前のもの）。新しい bash では、
         # ほかの試験が落ちないので、書き方を見る（#451）。
-        bare = re.compile(r'(?:^|[\s;&|(){}])(?:return|exit)\s*(?:$|[;&|)}#])')
-        for line in ('return', '  a || return', 'wait "$1"; return; fi', '{ exit; }', '(exit)', 'return # x', 'a && return || b'):
+        redirect = r'(?:[0-9]*(?:<<<|>>|<>|[<>]&|>\||[<>])|&>>?)\s*[^\s;&|()<>]+'
+        bare = re.compile(rf'(?:^|[\s;&|(){{}}])(?:return|exit)\s*(?:{redirect}\s*)*(?:$|[;&|)}}#])')
+        for line in ('return', '  a || return', 'wait "$1"; return; fi', '{ exit; }', '(exit)', 'return # x', 'a && return || b',
+                     'return >/dev/null', 'return 2>/dev/null', 'exit </dev/null', 'return > /dev/null 2>&1; fi', 'exit &>"$log"'):
             self.assertRegex(line, bare)
-        for line in ('return 1', 'return "$?"; fi', 'exit "$rc"', '{ cat; return 1; }', 'returned', 'trap - EXIT'):
+        for line in ('return 1', 'return "$?"; fi', 'exit "$rc"', '{ cat; return 1; }', 'returned', 'trap - EXIT',
+                     'return 1 >/dev/null', 'exit 2>/dev/null 3', 'return "$?" 2>&1'):
             self.assertNotRegex(line, bare)
-        lines = (TESTS / 'test-runtime.sh').read_text(encoding='utf-8').splitlines()
+        text = (TESTS / 'test-runtime.sh').read_text(encoding='utf-8')
+        lines = text.replace('\\\n', ' ').splitlines()  # 行末の \ で続く行は 1 行として見る
         self.assertEqual([line for line in lines if not line.lstrip().startswith('#') and bare.search(line)], [])
 
 
@@ -1175,6 +1179,35 @@ class CleanupTests(RuntimeCase):
                     self.assertEqual([args for args in world.podman('network', 'rm') if C1 in args], [])
                     self.assert_only_left(world, f'network {world.run}{suffix}', networks=[f'{world.run}{suffix}'])
 
+    def test_other_case_is_foreign(self):
+        # 大文字と小文字だけが違う印と ID は別のもの。親から nocasematch を受け継いでも、合っているとみなさない（#455）
+        env = {'BASHOPTS': 'nocasematch'}
+        alias = 'image inspect --format {{.Id}} localhost/.*_claude-auth-workspace'
+        for pattern, code, start, bad, left in (
+                (f'container inspect .*{C1}$', 'out(C1 + " " + MOUNTS.upper() + "\\n"); quit(0)', ['rm'], C1, C1),
+                ('container inspect .*-control-after$', 'out(C2 + " " + RUN.upper() + "\\n"); quit(0)', ['rm'], C2,
+                 'container @RUN@-control-after'),
+                ('network inspect .*-mounts_default$', 'out(C1 + " " + MOUNTS.upper() + "\\n"); quit(0)',
+                 ['network', 'rm'], C1, 'network @RUN@-mounts_default'),
+                ('image inspect .*test-checkout', 'out(BUILT + " " + own_mark().upper() + "\\n"); quit(0)', ['rmi'], None,
+                 'image localhost/@RUN@'),
+                (alias, 'out(BUILT.upper() + "\\n"); quit(0)', ['untag'], None,
+                 'image localhost/@RUN@-mounts_claude-auth-workspace')):
+            with self.subTest(pattern=pattern):
+                world = self.leave_containers()
+                world.rule('^test-build --config-ro-only', 'add_image(os.environ["TEST_IMAGE"], ALIAS); add_network(MOUNTS)')
+                world.rule(pattern, code)
+                world.go(env=env)
+                self.assert_result(world, 1, 1)
+                self.assertEqual([args for args in world.podman(*start) if bad is None or bad in args], [])
+                self.assert_left(world, left.replace('@RUN@', world.run))
+        with self.subTest('イメージの ID'):
+            world = World(self)
+            world.rule('image inspect --format {{.Id}} -- ', 'out(BUILT.upper() + "\\n"); quit(0)')
+            world.go(env=env)
+            self.assertEqual(world.outcome('build'), 'FAIL（イメージの ID を読めない）')
+            self.assertEqual(world.changes(), [['--build-only']])
+
     def test_bad_container_id(self):
         for bad in ('1' * 12, 'g' * 64):
             with self.subTest(where='一覧', bad=bad):
@@ -1339,6 +1372,27 @@ class SignalTests(RuntimeCase):
             world.finish()
             self.assert_result(world, 1, 0)
             self.assert_gone(world)
+
+
+    def test_signal_before_phase(self):
+        # 段の見出しを出す間に止めたら、その段を起動しない（#454）
+        with full_pipe() as (screen, fill, read_end):
+            world = World(self)
+            world.fake('cp')
+            world.rule('^cp ', 'marker("ready"); wait_for("go")')  # 環境の結果を出した後、ビルドの前
+            world.start(stdout=screen).wait_marker()
+            fill()
+            (world.home / 'go').touch()
+            world.wait_command('timeout', 'printf')
+            os.kill(world.process.pid, signal.SIGTERM)
+            reader = subprocess.Popen(['cat'], stdin=read_end, stdout=subprocess.DEVNULL)
+            self.addCleanup(reader.wait)
+            self.addCleanup(reader.kill)
+            world.finish()
+        self.assert_result(world, 143, 0)
+        self.assertEqual(world.changes(), [])
+        self.assertEqual([world.outcome(phase) for phase in PHASES], ['PASS'] + ['not run（未到達）'] * 5)
+        self.assert_gone(world)
 
 
 class DisplayTests(RuntimeCase):

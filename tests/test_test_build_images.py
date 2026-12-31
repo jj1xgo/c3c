@@ -202,7 +202,9 @@ def broken_marks(own):
     """印の照会の、改行で終わる 1 行でない答え。own はこの checkout の印。"""
     return {'印と改行 2 つ': own + '\n\n', '印と NUL と改行': own + '\0\n', '印と改行と NUL': own + '\n\0',
             'ほかの印と改行 2 つ': OTHER + '\n\n', '改行 2 つ': '\n\n', 'NUL と改行': '\0\n',
-            '改行の無い印': own, '0 バイト': ''}
+            '改行の無い印': own, '0 バイト': '', '印と CR と改行': own + '\r\n', 'ほかの印と CR と改行': OTHER + '\r\n',
+            '大文字の印': OTHER.upper() + '\n', '1 桁足りない印': OTHER[1:] + '\n', '1 桁多い印': OTHER + 'f\n',
+            '空白と印': ' ' + OTHER + '\n', '16 進でない印': 'g' * 64 + '\n', '空白だけ': ' \n'}
 
 
 def default_name(checkout):
@@ -743,13 +745,15 @@ class StaticNameTests(unittest.TestCase):
 
 
 # run_config_ro_tests 用の podman。引数を $FAKE_CALLS に残す。別名（*_claude-auth-workspace）が在るかは $ALIAS_STATE の
-# ファイルで持ち、tag が作り、untag が消す。down が呼ばれた後（$DOWN_STATE が在る）は、AFTER_* があればそちらを答える。
+# ファイルで持ち、tag が作り、untag が消す。<project>_default のネットワークは $NET_STATE で持ち、compose run が作り、
+# network rm が消す。network rm が呼ばれた後（$RM_STATE が在る）は、AFTER_* があればそちらを答える。
 # 答えは、空なら 0 バイト、在れば改行を 1 つ足す。*_RAW は、printf の %b で解いてそのまま出す。
 CONFIG_RO_PODMAN = r'''#!/bin/bash
 printf '%s\n' "$*" >>"$FAKE_CALLS"
 say() { [[ -z "$1" ]] || printf '%s\n' "$1"; }
 a64=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-if [[ -e "${DOWN_STATE:-}" ]]; then
+c64=${a64//a/c}
+if [[ -e "${RM_STATE:-}" ]]; then
   if [[ -n "${AFTER_LEFT+x}" ]]; then LEFT=$AFTER_LEFT; fi
   if [[ -n "${AFTER_LEFT_RAW+x}" ]]; then LEFT_RAW=$AFTER_LEFT_RAW; fi
   if [[ -n "${AFTER_NET_RC+x}" ]]; then NET_RC=$AFTER_NET_RC; fi
@@ -774,7 +778,18 @@ case "$1 ${2:-}" in
   "ps -aq")
     if [[ -n "${LEFT_RAW+x}" ]]; then printf '%b' "$LEFT_RAW"; else say "${LEFT:-}"; fi
     exit "${PS_RC:-0}" ;;
-  "network exists") exit "${NET_RC:-1}" ;;
+  "network exists")
+    [[ -z "${NET_RC:-}" ]] || exit "$NET_RC"
+    [[ -e "$NET_STATE" ]] || exit 1
+    exit 0 ;;
+  "network inspect")
+    [[ "$4" == '{{.ID}} {{index .Labels "io.podman.compose.project"}}' && "$5" == p1_default && $# == 5 ]] || exit 99
+    if [[ -n "${NET_RAW+x}" ]]; then printf '%b' "$NET_RAW"; else say "$c64 p1"; fi
+    exit "${NET_INSPECT_RC:-0}" ;;
+  "network rm")
+    : >"$RM_STATE"
+    [[ "${NET_RM_RC:-0}" != 0 || "$3" != "$c64" || $# != 3 ]] || rm -f -- "$NET_STATE"
+    exit "${NET_RM_RC:-0}" ;;
   "network ls")
     [[ "$*" == "network ls -q --filter label=io.podman.compose.project="* ]] || exit 99
     if [[ -n "${NETS_RAW+x}" ]]; then printf '%b' "$NETS_RAW"; else say "${NETS:-}"; fi
@@ -794,15 +809,16 @@ case "$1 ${2:-}" in
   compose\ *)
     for name in $(compgen -e PODMAN_COMPOSE_); do printf '%s=%s ' "$name" "${!name}"; done >>"$COMPOSE_ENV"
     printf '\n' >>"$COMPOSE_ENV"
-    [[ "${*: -1}" == down ]] || exit 0
-    : >"$DOWN_STATE"
-    exit "${DOWN_RC:-0}" ;;
+    [[ " $* " == *" run "* ]] || exit 99
+    : >"$NET_STATE"
+    exit 0 ;;
 esac
 exit 99
 '''
 A64 = 'a' * 64
 ALIAS = 'localhost/p1_claude-auth-workspace:latest'
-CONFIG_RO_FUNCTIONS = ('config_ro_ask', 'config_ro_names_free', 'config_ro_drop_alias')
+NET = 'c' * 64
+CONFIG_RO_FUNCTIONS = ('config_ro_ask', 'config_ro_names_free', 'config_ro_drop_alias', 'config_ro_drop_network')
 
 
 class ConfigRoCase(FakePodmanCase):
@@ -816,26 +832,28 @@ class ConfigRoCase(FakePodmanCase):
         self.checks = self.work / 'checks'
         self.check_args = self.work / 'check-args'
         self.alias = self.work / 'alias'
-        self.down = self.work / 'down'
+        self.network = self.work / 'network'
+        self.removed = self.work / 'network-rm'
+        self.states = {'ALIAS_STATE': self.alias, 'NET_STATE': self.network, 'RM_STATE': self.removed}
         self.compose_env = self.work / 'compose-env'
         self.log_out = self.work / 'log'
         self.tmp = self.work / 't'
         self.tmp.mkdir()
 
-    def reset(self, alias=False):
-        """記録を空にし、別名が先に在るかを決める。"""
+    def reset(self, alias=False, network=False):
+        """記録を空にし、別名とネットワークが先に在るかを決める。"""
         for path in (self.checks, self.check_args, self.log_out, self.calls_file, self.compose_env):
             path.write_text('', encoding='utf-8')
-        self.down.unlink(missing_ok=True)
-        self.alias.unlink(missing_ok=True)
-        if alias:
-            self.alias.touch()
+        self.removed.unlink(missing_ok=True)
+        for path, exists in ((self.alias, alias), (self.network, network)):
+            path.unlink(missing_ok=True)
+            if exists:
+                path.touch()
 
     def run_script(self, script, *argv, **extra):
         extra = dict({'TMPDIR': self.tmp}, **extra)
         return self.run_bash('-c', script, '_', *argv, LOG_OUT=self.log_out, CHECKS=self.checks,
-                             CHECK_ARGS=self.check_args, ALIAS_STATE=self.alias, DOWN_STATE=self.down,
-                             COMPOSE_ENV=self.compose_env, **extra)
+                             CHECK_ARGS=self.check_args, COMPOSE_ENV=self.compose_env, **self.states, **extra)
 
     def run_tests(self, own=OWN, image_name='localhost/x:a', override='', alias=False, **extra):
         self.reset(alias)
@@ -851,16 +869,16 @@ class ConfigRoCase(FakePodmanCase):
                   'SCRIPT_DIR="$1"; CHECKOUT_HASH="$2"; IMAGE="$3"; PASS=0; FAIL=0; run_config_ro_tests; echo "FAIL=$FAIL"')
         return self.run_script(script, TEST_BUILD.parent, own, image_name, **extra)
 
-    def run_function(self, name, *argv, alias=False, **extra):
-        """空きの確かめか、別名を外す関数を直接呼ぶ。"""
-        self.reset(alias)
+    def run_function(self, name, *argv, alias=False, network=False, **extra):
+        """空きの確かめか、別名を外す関数か、ネットワークを消す関数を直接呼ぶ。"""
+        self.reset(alias, network)
         return self.run_script(extract_functions(self, *CONFIG_RO_FUNCTIONS) + f'{name} "$@"', *argv, **extra)
 
     def podman_calls(self):
-        """照会（image exists / inspect、ps -aq、network exists / ls、container exists）を除いた呼び出し。"""
+        """照会（image exists / inspect、ps -aq、network exists / inspect / ls、container exists）を除いた呼び出し。"""
         return [line for line in self.calls_file.read_text(encoding='utf-8').splitlines()
                 if not line.startswith(('image exists ', 'image inspect ', 'ps -aq ', 'network exists ',
-                                        'network ls ', 'container exists '))]
+                                        'network inspect ', 'network ls ', 'container exists '))]
 
     def failed_checks(self):
         lines = self.checks.read_text(encoding='utf-8').splitlines()
@@ -940,14 +958,15 @@ class ConfigRoProjectTests(ConfigRoCase):
 
     def test_teardown_is_checked(self):
         self.run_tests(TAG_RC=0, TEST_COMPOSE_PROJECT='p1')
-        down, alias, names = self.check_args.read_text(encoding='utf-8').splitlines()[-3:]
-        self.assertRegex(down, r' podman compose .* -p p1 --in-pod false down$')
+        network, alias, names = self.check_args.read_text(encoding='utf-8').splitlines()[-3:]
+        self.assertTrue(network.endswith(' config_ro_drop_network p1'), network)
         self.assertTrue(alias.endswith(f' config_ro_drop_alias {A64} {ALIAS}'), alias)
         self.assertTrue(names.endswith(f' config_ro_names_free p1 {ALIAS}'), names)
         self.assertEqual(self.podman_calls(), [f'tag {A64} {ALIAS}'])  # 残りは check の中で走る
         body = '\n'.join(line for line in extract_functions(self, 'run_config_ro_tests', *CONFIG_RO_FUNCTIONS).splitlines()
                          if not line.lstrip().startswith('#'))
         self.assertNotIn('rmi', body)
+        self.assertNotRegex(body, r'\bdown\b')  # 確かめていない一覧の名前を消す（#452）
 
     def test_invalid_image_id(self):
         for case in ({'IMAGE_ID': ''}, {'IMAGE_ID': 'a' * 63}, {'IMAGE_ID': 'g' * 64},
@@ -967,6 +986,23 @@ class ConfigRoProjectTests(ConfigRoCase):
                 self.assertEqual(self.podman_calls(), calls)
                 self.assertEqual(ALIAS in result.stdout, rc == 1, result.stdout)
                 self.assertEqual(self.alias.exists(), rc == 1)
+
+    def test_drop_network(self):
+        # ID と印を完全な形で読めて、合うときだけ、読んだ ID で消す（#452）
+        rm = f'network rm {NET}'
+        for case, rc, calls in (({}, 0, [rm]), ({'network': False}, 0, []), ({'NET_RM_RC': 1}, 1, [rm]),
+                                ({'NET_INSPECT_RC': 125}, 1, []), ({'NET_RC': 125, 'NET_INSPECT_RC': 125}, 1, []),
+                                ({'NET_RAW': ''}, 1, []), ({'NET_RAW': f'{NET} p1'}, 1, []), ({'NET_RAW': NET[:20]}, 1, []),
+                                ({'NET_RAW': NET[:63] + r' p1\n'}, 1, []), ({'NET_RAW': NET.upper() + r' p1\n'}, 1, []),
+                                ({'NET_RAW': NET + r' P1\n'}, 1, []), ({'NET_RAW': NET + r' p\n'}, 1, []),
+                                ({'NET_RAW': NET + r' \n'}, 1, []), ({'NET_RAW': NET + r'\n'}, 1, []),
+                                ({'NET_RAW': NET + r' p1\n\n'}, 1, []), ({'NET_RAW': NET + r' p1\0\n'}, 1, [])):
+            with self.subTest(case=case):
+                result = self.run_function('config_ro_drop_network', 'p1', **{'network': True, **case})
+                self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+                self.assertEqual(self.podman_calls(), calls)
+                self.assertEqual('p1_default' in result.stdout, rc == 1, result.stdout)
+                self.assertEqual(self.network.exists(), rc == 1)
 
     def test_names_free(self):
         for case, shown in (({}, None), ({'LEFT': A64}, A64), ({'LEFT_RAW': r'\n'}, '一覧を取れません'),
@@ -1026,8 +1062,9 @@ class ConfigRoProjectTests(ConfigRoCase):
         base_count, base = self.run_with_real_check()
         teardown = list(base)[-3:]
         self.assertEqual([base[name] for name in teardown], ['PASS'] * 3)
-        down, alias, names = teardown
-        for case, failed in (({}, []), ({'DOWN_RC': 1}, [down]), ({'UNTAG_RC': 125}, [alias, names]),
+        network, alias, names = teardown
+        for case, failed in (({}, []), ({'NET_RM_RC': 1}, [network, names]), ({'UNTAG_RC': 125}, [alias, names]),
+                             ({'NET_RAW': f'{NET} p1'}, [network, names]), ({'NET_RAW': NET + r' other\n'}, [network, names]),
                              ({'AFTER_LEFT': A64}, [names]), ({'AFTER_LEFT_RAW': r'\n'}, [names]),
                              ({'AFTER_NET_RC': 0}, [names]), ({'AFTER_NETS': 'p1_archive'}, [names]),
                              ({'AFTER_NAMED_RC': 0}, [names]), ({'AFTER_DASHED_RC': 0}, [names])):
@@ -1037,21 +1074,46 @@ class ConfigRoProjectTests(ConfigRoCase):
                 self.assertEqual(results, dict(base, **{name: 'FAIL' for name in failed}))
                 calls = self.calls_file.read_text(encoding='utf-8').splitlines()
                 rest = iter(calls)
-                for pattern in (r'tag ', r'compose .* run ', r'compose .* down$', r'untag ', r'ps -aq ',
+                for pattern in (r'tag ', r'compose .* run ', r'network inspect ', r'untag ', r'ps -aq ',
                                 r'network exists ', r'image exists '):
                     self.assertTrue(any(re.match(pattern, line) for line in rest), (pattern, calls))
+                self.assertEqual([line for line in calls if line.startswith('network rm')],
+                                 [] if 'NET_RAW' in case else [f'network rm {NET}'])
 
     def test_compose_names_are_fixed(self):
-        # 名前の区切りを変える設定（環境変数と .env）が compose に届くと、空きを見た名前と、作る・消す名前がずれる（#442）
+        # 名前の区切りを変える設定（環境変数と .env）が compose に届くと、空きを見た名前と、作る名前がずれる（#442）
         self.run_with_real_check(PODMAN_COMPOSE_NAME_SEPARATOR_COMPAT='true', PODMAN_COMPOSE_PROVIDER='p',
                                  PODMAN_COMPOSE_DOCKER_COMPOSE_COMPAT='true', PODMAN_COMPOSE_default_net_name_compat='1')
         calls = [line for line in self.calls_file.read_text(encoding='utf-8').splitlines()
                  if line.startswith('compose ')]
-        self.assertTrue(any(' run ' in line for line in calls) and calls[-1].endswith(' down'), calls)
+        self.assertTrue(calls)
         for line in calls:
-            self.assertIn(' --env-file /dev/null ', line)
+            self.assertRegex(line, ' --env-file /dev/null .* run ')
         self.assertEqual([set(line.split()) for line in self.compose_env.read_text(encoding='utf-8').splitlines()],
                          [{'PODMAN_COMPOSE_NAME_SEPARATOR_COMPAT=false', 'PODMAN_COMPOSE_PROVIDER=p'}] * len(calls))
+
+    def test_other_case_is_not_the_same(self):
+        # 入口から走らせる。親から nocasematch を受け継いでも、大小だけ違う ID や印を、合っているとみなさない（#455）
+        checkout = self.make_checkout('checkout')
+        shutil.copy(TEST_BUILD.parent / 'compose.yml', checkout)
+        for bashopts in ('extglob', 'nocasematch'):
+            with self.subTest('別名の ID', bashopts=bashopts):
+                self.reset()
+                result = self.run_bash(
+                    checkout / 'test-build.sh', '--config-ro-only', TMPDIR=self.tmp, TEST_COMPOSE_PROJECT='p1', TAG_RC=0,
+                    ALIAS_ID='A' * 64, NET_RAW=NET + r' P1\n', COMPOSE_ENV=self.compose_env,
+                    TEST_LOG_DIR=self.work / 'logs', BASHOPTS=bashopts, **self.states)
+                for name in ('試験のネットワークを消す', 'compose 用の別名だけを外す'):
+                    self.assertRegex(result.stdout, name + r' *\[FAIL\]', result.stderr)
+                self.assertEqual([line for line in self.podman_calls() if line.startswith(('untag', 'network rm'))], [])
+        self.write_command('podman', FAKE_PODMAN)
+        name = default_name(checkout)
+        for bashopts in ('extglob', 'nocasematch'):
+            with self.subTest('イメージの印', bashopts=bashopts):
+                self.set_state({'1': image([name + ':latest'], 'A' * 64)})
+                result = self.run_clean(checkout, BASHOPTS=bashopts)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn('印を読めないので消しません', result.stderr)
 
     def test_project_override(self):
         self.run_tests(TEST_COMPOSE_PROJECT='p1')

@@ -4,6 +4,9 @@
 # --clean オプションでこの checkout のテスト用イメージを削除（ほかの checkout のものには触れない。#346）
 # --build-only は実ビルドと CLI 起動、--config-ro-only は既存イメージのマウント保護を検査。
 
+# 親から BASHOPTS で受け継ぐと、[[ ]] と case が大小を区別せず、違う印や ID を同じとみなす（#455）。
+shopt -u nocasematch
+
 # 引数の sha256 の 64 桁を 1 行で出す。求まらなければ何も出さず rc 1。
 test_full_hash() {
   local LC_ALL=C hash
@@ -49,16 +52,17 @@ LOG_FILE="${LOG_DIR}/$(date +%Y-%m-%d_%H%M%S).log"
 PASS=0
 FAIL=0
 
-# イメージの印（作った checkout のハッシュ）を出す。印が無ければ空行。inspect の失敗は rc 1。答えが、改行で終わる
-# ちょうど 1 行でないとき（余計な空行、NUL、0 バイト）も rc 1。$(…) に任せると、余計な空行と NUL が黙って消え、
-# おかしな答えを、正しい印か「印なし」と読む。
+# イメージの印（作った checkout のハッシュ）を出す。印が無ければ空行。inspect の失敗は rc 1。答えが、空行か、64 桁の
+# 小文字の 16 進数の、改行で終わるちょうど 1 行でないとき（余計な空行、NUL、CR、0 バイトなど）も rc 1。$(…) に
+# 任せると、余計な空行と NUL が黙って消え、おかしな答えを、正しい印か「印なし」と読む。形を見ないと、壊れた印を、
+# ほかの checkout の印と読む（#453）。
 image_mark() {
   local mark
   mark=$(set -o pipefail
     podman image inspect --format '{{index .Labels "io.c3c.test-checkout"}}' "$1" | tr '\000' '!' && printf x) || return 1
   [[ "$mark" == *$'\n'x ]] || return 1
   mark=${mark%$'\n'x}
-  [[ "$mark" != *[$'\n!']* ]] || return 1
+  [[ "$mark" =~ ^([0-9a-f]{64})?$ ]] || return 1
   printf '%s\n' "$mark"
 }
 
@@ -897,11 +901,11 @@ config_ro_ask() {
 }
 
 # 設定の保護の試験が使う名前（compose の project $1 のコンテナとネットワーク、別名 $2）が空いていることを見る。
-# podman-compose の down は、project の印の付いたネットワークを名前によらず全部と、compose.yml のサービスから作る名前の
-# コンテナを印を見ずに消すので、この試験が作らない名前でも、在れば空いていないとする（#442）。名前の区切りは、provider の
-# 設定で _ か - になるので、両方を見る。
-# 始める前と、片付けた後に使う。podman-compose の down は、中の podman が失敗しても終了コード 0 で終わるので、
-# 残っていないことは、ここで見る（#377）。在るものと、確かめられないものを出し、1 つでもあれば rc 1。
+# 同じ project の印の付いたネットワークの全部と、compose.yml のサービスから作る名前のコンテナは、この試験が作らない
+# 名前でも、在ればだれかが使っているとみなし、空いていないとする（#442）。名前の区切りは、provider の設定で _ か - に
+# なるので、両方を見る。
+# 始める前と、片付けた後に使う（残っていないことは、消す操作の終了コードでなく、ここで見る。#377）。在るものと、
+# 確かめられないものを出し、1 つでもあれば rc 1。
 config_ro_names_free() {
   local failed=0 rc ids_only=$'^[0-9a-f]{64}(\n[0-9a-f]{64})*$'
   local name='[a-zA-Z0-9][a-zA-Z0-9_.-]*' by_name
@@ -950,6 +954,21 @@ config_ro_drop_alias() {
   podman untag "$1" "$2" || { echo "別名 $2 を外せません。"; return 1; }
 }
 
+# compose の project $1 でこの試験が作るネットワーク（<project>_default）を、その project の印が付いているときだけ、読んだ
+# ID で消す。無ければ何もしない。compose の down は使わない。取り直した一覧の名前を確かめずに消すので、答えが途中で
+# 切れると、別のネットワークを消しうる（#452）。
+# shellcheck disable=SC2329  # check 関数から間接的に呼ぶ
+config_ro_drop_network() {
+  local rc
+  podman network exists "${1}_default" && rc=0 || rc=$?
+  if [[ "$rc" -eq 1 ]]; then return 0; fi
+  if ! config_ro_ask network inspect --format '{{.ID}} {{index .Labels "io.podman.compose.project"}}' "${1}_default" \
+    || [[ ! "${config_ro_answer%% *}" =~ ^[0-9a-f]{64}$ || "${config_ro_answer#* }" != "$1" ]]; then
+    echo "ネットワーク ${1}_default が、この試験の作ったものと確かめられないので、消しません。"; return 1
+  fi
+  podman network rm "${config_ro_answer%% *}" || { echo "ネットワーク ${1}_default を消せません。"; return 1; }
+}
+
 # 仮の置き場が使えないとき（入口の守りか、実際に使う 3 つの検査）だけ rc 1（--config-ro-only は、そこで終える）。
 run_config_ro_tests() {
   log "## ホスト ~/.claude 設定の読み取り専用保護（compose.yml :ro 重ねマウント）"
@@ -992,7 +1011,7 @@ run_config_ro_tests() {
     fi
     proj="claude-test-config-ro-${project_hash:0:16}"
   fi
-  # 空きを確かめる名前と、compose が作る・消す名前がずれないように、名前を変えうる podman-compose の設定を渡さない（#442）。
+  # 空きを確かめて片付ける名前と、compose が作る名前がずれないように、名前を変えうる podman-compose の設定を渡さない（#442）。
   # 設定は、PODMAN_COMPOSE_ で始まる環境変数（provider の指定と警告の表示のほか）と .env から入り、.env のほうが勝つ。
   # 区切りは、containers.conf の [engine] env からも入らないように、値を決めて渡す。外した環境変数は、全体実行で後に続く
   # ランチャーの試験にも渡らない（使わないので、戻さない）。
@@ -1128,9 +1147,7 @@ run_config_ro_tests() {
       run --rm -T --entrypoint bash claude-auth-workspace -c "$CONFIG_DIR_PROBE" _ unset
   check "一時 ~/.claude 配下の全エントリが実行ユーザー所有" \
     bash -c "out=\$(find '$root' -not -uid $(id -u) -print 2>&1); [[ \$? -eq 0 && -z \"\$out\" ]]"
-  check "試験の compose を片付ける" env \
-    CLAUDE_CONFIG_DIR="$root" CONTEXT="$root" C3C_DIR="$SCRIPT_DIR" BUILD_CONTEXT_DIR="$root" \
-    podman compose "${compose_args[@]}" -p "$proj" --in-pod false down
+  check "試験のネットワークを消す" config_ro_drop_network "$proj"
   check "compose 用の別名だけを外す" config_ro_drop_alias "$image_id" "$svc_image"
   check "試験のコンテナ・ネットワーク・別名が残らない" config_ro_names_free "$proj" "$svc_image"
   rm -rf "$root" || check "設定の保護の試験の仮の置き場を消す" false

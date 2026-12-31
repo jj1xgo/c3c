@@ -565,6 +565,20 @@ class RuntimeCase(unittest.TestCase):
         self.assertFalse(os.path.lexists(world.root))
 
 
+class SourceTests(unittest.TestCase):
+    def test_return_has_a_code(self):
+        # bash 5.2 は、EXIT trap から呼ばれた関数の、引数なしの return で、直前のコマンドの結果でなく、trap に入る前の
+        # 終了コードを返す（5.3 は直前の結果。引数なしの exit は、どの版でも trap に入る前のもの）。新しい bash では、
+        # ほかの試験が落ちないので、書き方を見る（#451）。
+        bare = re.compile(r'(?:^|[\s;&|(){}])(?:return|exit)\s*(?:$|[;&|)}#])')
+        for line in ('return', '  a || return', 'wait "$1"; return; fi', '{ exit; }', '(exit)', 'return # x', 'a && return || b'):
+            self.assertRegex(line, bare)
+        for line in ('return 1', 'return "$?"; fi', 'exit "$rc"', '{ cat; return 1; }', 'returned', 'trap - EXIT'):
+            self.assertNotRegex(line, bare)
+        lines = (TESTS / 'test-runtime.sh').read_text(encoding='utf-8').splitlines()
+        self.assertEqual([line for line in lines if not line.lstrip().startswith('#') and bare.search(line)], [])
+
+
 class FlowTests(RuntimeCase):
     def test_ok(self):
         for leaves in (True, False):  # マウント検査が別名とネットワークを残すとき、片付けて終わるとき

@@ -139,7 +139,7 @@ read_answer() {
 # pm の答えを answer に入れる。失敗したら answer は空で、0 でない終了コードを返す。
 ask() {
   answer=""
-  capture pm "$@" || return
+  capture pm "$@" || return "$?"
   read_answer
 }
 
@@ -257,7 +257,7 @@ write_log() { exec > /dev/null; cat > "$1" || { cat; return 1; }; }
 log_written() {
   local n
   for ((n = 0; n < 25; n++)); do
-    if ! kill -0 "$1" 2>/dev/null; then wait "$1"; return; fi
+    if ! kill -0 "$1" 2>/dev/null; then wait "$1"; return "$?"; fi
     sleep 0.2
   done
   return 1

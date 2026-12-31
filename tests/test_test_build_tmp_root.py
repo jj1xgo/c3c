@@ -250,6 +250,15 @@ class TmpRootGuardWiringTests(unittest.TestCase):
         self.assertIn('試験が扱えない文字', fail_lines[0])
         self.assertIn('TMPDIR=/tmp', fail_lines[0])
 
+    def test_probe_removal_failure_stops(self):
+        # 試し作りが残ったことを、結果に出して止まる（#377）
+        result = self.run_tests_entry(override='rmdir() { command rmdir "$@"; return 1; }')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.read(self.calls), '')
+        log = self.read(self.log_out)
+        for text in ('[FAIL]', '試し作りを消せません', f'{self.tmp}/', '結果: PASS=0  FAIL=1\n'):
+            self.assertIn(text, log)
+
     def test_unmakeable_tmp_stops(self):
         result = self.run_tests_entry(tmpdir=self.tmp / 'missing')
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -310,7 +319,7 @@ class SandboxInitFailureTests(unittest.TestCase):
     def setUp(self):
         self.functions = extract_functions(
             self, 'launcher_sandbox_init', 'copy_launcher_runner', 'launcher_physical_dir',
-            'launcher_tmp_safe_chars', 'launcher_tmp_display', 'finish_by_result')
+            'launcher_tmp_safe_chars', 'launcher_tmp_display', 'finish_by_result', 'check')
         self.functions += re.search(
             r'^LAUNCHER_RUNNER_FILES=\(.*?\)\n', TEST_BUILD.read_text(encoding='utf-8'), re.M | re.S).group(0)
         self.real_log = extract_functions(self, 'log')
@@ -322,7 +331,8 @@ class SandboxInitFailureTests(unittest.TestCase):
         self.tmp.mkdir()
 
     def run_init(self, tmpdir, override='', extra_env=None):
-        env = dict(os.environ, TMPDIR=str(tmpdir), LOG_OUT=str(self.log_out), SCRIPT_DIR=str(TEST_BUILD.parent))
+        env = dict(os.environ, TMPDIR=str(tmpdir), LOG_OUT=str(self.log_out), LOG_FILE=str(self.log_out),
+                   SCRIPT_DIR=str(TEST_BUILD.parent))
         env.update(extra_env or {})
         script = (f'{self.functions}'
                   'log() { printf \'%s\\n\' "$*" >>"$LOG_OUT"; }\n'
@@ -374,6 +384,29 @@ class SandboxInitFailureTests(unittest.TestCase):
         for text in ('試験が扱えない文字', 'c3c?x', 'TMPDIR=/tmp'):
             self.assertIn(text, log)
         self.assertEqual(list(target.iterdir()), [])
+
+    def test_sandbox_init_removal_failure_is_counted(self):
+        # 置き場を消せなかったことも数える。始めの失敗は、今までどおり数える（#377）
+        target = self.tmp / 'c3c:x'
+        target.mkdir()
+        link = self.tmp / 'link'
+        link.symlink_to(target)
+        for command, tmpdir, broken, reason in (
+                ('rmdir', link, '', '試験が扱えない文字'),
+                ('rm', self.tmp, 'copy_launcher_runner() { return 1; }', '試験に使う c3c の写しを作れません')):
+            for rc in (0, 1):
+                with self.subTest(command=command, rc=rc):
+                    self.log_out.unlink(missing_ok=True)
+                    result = self.run_init(tmpdir, override=(
+                        f'{broken}\n{command}() {{ command {command} "$@"; return {rc}; }}'))
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    log = self.read_log()
+                    self.assertIn(reason, log)
+                    self.assertIn(f'結果: PASS=0  FAIL={1 + rc}\n', log)
+                    self.assertEqual(log.count('試験の置き場を消す'), rc, log)
+                    self.assertNotIn('after', log.splitlines())
+                    self.assertEqual(sorted(self.tmp.iterdir()), sorted([target, link]))
+                    self.assertEqual(list(target.iterdir()), [])
 
 
 if __name__ == '__main__':

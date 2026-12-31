@@ -18,7 +18,7 @@ jobs:
   runtime:
     name: 実ビルド・マウント・権限・IPv4 通信
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 58
     steps:
       - name: 対象ブランチを取得する
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -26,10 +26,11 @@ jobs:
           persist-credentials: false
 
       - name: 実行対象と環境準備のログを作る
+        id: results
         env:
           RUNTIME_RESULTS_DIR: ${{ runner.temp }}/runtime-results
         run: |
-          mkdir -p "$RUNTIME_RESULTS_DIR"
+          mkdir "$RUNTIME_RESULTS_DIR"
           git rev-parse HEAD | tee "$RUNTIME_RESULTS_DIR/commit.txt"
           date +%s > "$RUNTIME_RESULTS_DIR/started-at"
           echo "RUNTIME_RESULTS_DIR=$RUNTIME_RESULTS_DIR" >> "$GITHUB_ENV"
@@ -51,11 +52,11 @@ jobs:
 
       - name: 実コンテナをビルドして検証する
         id: runtime
-        timeout-minutes: 45
+        timeout-minutes: 48
         run: bash tests/test-runtime.sh
 
       - name: 結果と総所要時間を記録する
-        if: always()
+        if: always() && steps.results.outcome == 'success'
         env:
           RUNTIME_RESULTS_DIR: ${{ runner.temp }}/runtime-results
           RUNTIME_OUTCOME: ${{ steps.runtime.outcome }}
@@ -72,7 +73,7 @@ jobs:
           cat "$RUNTIME_RESULTS_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 成否にかかわらず診断ログを保存する
-        if: always()
+        if: always() && steps.results.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: runtime-${{ github.run_id }}-${{ github.run_attempt }}

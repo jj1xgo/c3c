@@ -4,6 +4,9 @@
 # --clean オプションでこの checkout のテスト用イメージを削除（ほかの checkout のものには触れない。#346）
 # --build-only は実ビルドと CLI 起動、--config-ro-only は既存イメージのマウント保護を検査。
 
+# 親から BASHOPTS で受け継ぐと、[[ ]] と case が大小を区別せず、違う印や ID を同じとみなす（#455）。
+shopt -u nocasematch
+
 # 引数の sha256 の 64 桁を 1 行で出す。求まらなければ何も出さず rc 1。
 test_full_hash() {
   local LC_ALL=C hash
@@ -49,9 +52,18 @@ LOG_FILE="${LOG_DIR}/$(date +%Y-%m-%d_%H%M%S).log"
 PASS=0
 FAIL=0
 
-# イメージの印（作った checkout のハッシュ）を出す。印が無ければ空行。inspect の失敗は rc 1。
+# イメージの印（作った checkout のハッシュ）を出す。印が無ければ空行。inspect の失敗は rc 1。答えが、空行か、64 桁の
+# 小文字の 16 進数の、改行で終わるちょうど 1 行でないとき（余計な空行、NUL、CR、0 バイトなど）も rc 1。$(…) に
+# 任せると、余計な空行と NUL が黙って消え、おかしな答えを、正しい印か「印なし」と読む。形を見ないと、壊れた印を、
+# ほかの checkout の印と読む（#453）。
 image_mark() {
-  podman image inspect --format '{{index .Labels "io.c3c.test-checkout"}}' "$1" || return 1
+  local mark
+  mark=$(set -o pipefail
+    podman image inspect --format '{{index .Labels "io.c3c.test-checkout"}}' "$1" | tr '\000' '!' && printf x) || return 1
+  [[ "$mark" == *$'\n'x ]] || return 1
+  mark=${mark%$'\n'x}
+  [[ "$mark" =~ ^([0-9a-f]{64})?$ ]] || return 1
+  printf '%s\n' "$mark"
 }
 
 # これから上書き・利用する名前が、ほかの checkout のイメージを指していないかを見る。build（--build-only）は
@@ -78,7 +90,7 @@ guard_test_image() {
     if [ "$mark" = "$CHECKOUT_HASH" ]; then continue; fi
     if [ -z "$mark" ]; then
       if [ "$name" = "$IMAGE" ]; then continue; fi
-      echo "ERROR: イメージ $name が既にあり、test-build.sh が作った印がありません。途中で上書きして消す名前なので始めません。要らないものなら podman rmi $name で消し、要るものなら TEST_IMAGE を変えてください。" >&2
+      echo "ERROR: イメージ $name が既にあり、test-build.sh が作った印がありません。途中で上書きして消す名前なので始めません。要るものなら TEST_IMAGE を変えてください。要らないものなら、今と同じ podman の環境（接続先と置き場の設定）で打ち、同じか分からなければ、打たないでください: podman rmi $name" >&2
       return 1
     fi
     if [[ "$mode" == use && -n "${TEST_IMAGE:-}" ]]; then continue; fi
@@ -87,18 +99,18 @@ guard_test_image() {
   done
 }
 
-# 印を読み直し、$2（前に見た値）のままのときだけ $1 を消す。
+# 印を読み直し、$2（前に見た値）のままのときだけ $1 を消す。印を読めないか、変わっていれば rc 2、消せなければ rc 1。
 remove_test_image() {
   local mark
   if ! mark=$(image_mark "$1"); then
     echo "ERROR: イメージ $1 の印を読めないので消しません。" >&2
-    return 1
+    return 2
   fi
   if [ "$mark" != "$2" ]; then
     echo "ERROR: イメージ $1 の印が途中で変わったので消しません。" >&2
-    return 1
+    return 2
   fi
-  podman rmi "$1"
+  podman rmi "$1" || return 1
 }
 
 # $1 のイメージがもう無いなら rc 0。あるか、確かめられなければ rc 1。
@@ -111,7 +123,8 @@ image_gone() {
 # --clean の本体（#346）。消すのは、今のテストイメージの名前のもの（印が無いか、この checkout のもの）と、
 # この checkout の印が付いたものだけ。checkout がもう無いものは、消すコマンドを表示するだけにする。
 # 失敗は podman の標準エラーをそのまま見せ、続けられる分は続けて、最後に rc 1 を返す。一覧を取った後に
-# 無くなったもの（並走する別の checkout が消したものなど）は、失敗にせず飛ばす。
+# 無くなったもの（並走する別の checkout が消したものなど）は、失敗にせず飛ばす。今のテストイメージの印を読めないか、
+# 途中で変わったときは、続けずに終わる（同じイメージを、下の一覧の側で消さないため。#443）。
 clean_test_images() {
   local status=0 removed=0 orphans=0 rc mark listed id path path_hash tag names
   local -a ids tags
@@ -121,14 +134,17 @@ clean_test_images() {
   if [[ "$rc" -eq 0 ]]; then
     if ! mark=$(image_mark "$IMAGE"); then
       echo "ERROR: イメージ $IMAGE の印を読めないので消しません。" >&2
-      status=1
+      return 1
     elif [ -n "$mark" ] && [ "$mark" != "$CHECKOUT_HASH" ]; then
       echo "ERROR: イメージ $IMAGE はほかの checkout のイメージです。消しません。" >&2
       status=1
-    elif remove_test_image "$IMAGE" "$mark"; then
-      removed=1
     else
-      status=1
+      remove_test_image "$IMAGE" "$mark" && rc=0 || rc=$?
+      case "$rc" in
+        0) removed=1 ;;
+        2) return 1 ;;
+        *) status=1 ;;
+      esac
     fi
   elif [[ "$rc" -ne 1 ]]; then
     echo "ERROR: イメージ $IMAGE があるかを確かめられません（podman image exists の終了コード ${rc}）。" >&2
@@ -161,7 +177,10 @@ clean_test_images() {
     if [ "$mark" = "$CHECKOUT_HASH" ]; then
       [[ "${#tags[@]}" -gt 0 ]] || tags=("$id")
       for tag in "${tags[@]}"; do
-        if remove_test_image "$tag" "$mark"; then removed=1; else status=1; fi
+        remove_test_image "$tag" "$mark" && rc=0 || rc=$?
+        if [[ "$rc" -eq 0 ]]; then removed=1; else status=1; fi
+        # 印を読めないか、変わったイメージは、ほかの名前も消さない（#443）。
+        if [[ "$rc" -eq 2 ]]; then break; fi
       done
       continue
     fi
@@ -182,7 +201,7 @@ clean_test_images() {
     fi
     if [ "$path_hash" != "$mark" ] || [ -d "$path" ]; then continue; fi
     if [[ "$orphans" -eq 0 ]]; then
-      echo "checkout がもう無いテスト用イメージ（消していません。要らなければ次で消せます）:"
+      echo "checkout がもう無いテスト用イメージ（消していません）。要らなければ、次で消せます。今と同じ podman の環境（接続先と置き場の設定）で打ち、同じか分からなければ、打たないでください:"
       orphans=1
     fi
     [[ "${#tags[@]}" -gt 0 ]] || tags=("${id:0:12}")
@@ -868,6 +887,88 @@ case "$mode" in
 esac
 echo OK'
 
+# podman の答えを config_ro_answer に入れる。外すのは終わりの改行 1 つだけで、NUL は ! に替える（どちらも、$(…) に
+# 任せると黙って消え、答えがおかしいことに気づけない）。空になるのは 0 バイトのときだけで、改行 1 つだけか、改行で
+# 終わらない答え（途中で切れた一覧など）なら rc 1。
+config_ro_answer=""
+config_ro_ask() {
+  config_ro_answer=$(set -o pipefail; podman "$@" | tr '\000' '!' && printf x) || { config_ro_answer=""; return 1; }
+  config_ro_answer=${config_ro_answer%x}
+  if [[ -z "$config_ro_answer" ]]; then return 0; fi
+  [[ "$config_ro_answer" == *$'\n' ]] || { config_ro_answer=""; return 1; }
+  config_ro_answer=${config_ro_answer%$'\n'}
+  [[ -n "$config_ro_answer" ]]
+}
+
+# 設定の保護の試験が使う名前（compose の project $1 のコンテナとネットワーク、別名 $2）が空いていることを見る。
+# 同じ project の印の付いたネットワークの全部と、compose.yml のサービスから作る名前のコンテナは、この試験が作らない
+# 名前でも、在ればだれかが使っているとみなし、空いていないとする（#442）。名前の区切りは、provider の設定で _ か - に
+# なるので、両方を見る。
+# 始める前と、片付けた後に使う（残っていないことは、消す操作の終了コードでなく、ここで見る。#377）。在るものと、
+# 確かめられないものを出し、1 つでもあれば rc 1。
+config_ro_names_free() {
+  local failed=0 rc ids_only=$'^[0-9a-f]{64}(\n[0-9a-f]{64})*$'
+  local name='[a-zA-Z0-9][a-zA-Z0-9_.-]*' by_name
+  local names_only="^${name}("$'\n'"${name})*\$"
+  if ! config_ro_ask ps -aq --no-trunc --filter "label=io.podman.compose.project=$1"; then
+    echo "project $1 のコンテナの一覧を取れません。"; failed=1
+  elif [[ -n "$config_ro_answer" && ! "$config_ro_answer" =~ $ids_only ]]; then
+    # 答えの中身は出さない。消すコマンドの案内と一緒に読まれ、ID でない字（ほかのコンテナの名前など）を渡しうる。
+    echo "project $1 のコンテナの一覧に、ID でない行が在ります。消す対象を確かめられません。"; failed=1
+  elif [[ -n "$config_ro_answer" ]]; then
+    echo "project $1 のコンテナが在ります: ${config_ro_answer//$'\n'/ }"; failed=1
+  fi
+  for by_name in "${1}_claude-auth-workspace_1" "${1}-claude-auth-workspace-1"; do
+    podman container exists "$by_name" && rc=0 || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      echo "コンテナ ${by_name} が在ります。"; failed=1
+    elif [[ "$rc" -ne 1 ]]; then
+      echo "コンテナ ${by_name} が在るか、確かめられません（podman container exists の終了コード ${rc}）。"; failed=1
+    fi
+  done
+  if ! config_ro_ask network ls -q --filter "label=io.podman.compose.project=$1"; then
+    echo "project $1 のネットワークの一覧を取れません。"; failed=1
+  elif [[ -n "$config_ro_answer" && ! "$config_ro_answer" =~ $names_only ]]; then
+    echo "project $1 のネットワークの一覧に、名前でない行が在ります。消す対象を確かめられません。"; failed=1
+  elif [[ -n "$config_ro_answer" ]]; then
+    echo "project $1 のネットワークが在ります: ${config_ro_answer//$'\n'/ }"; failed=1
+  fi
+  podman network exists "${1}_default" && rc=0 || rc=$?
+  if [[ "$rc" -ne 1 ]]; then
+    echo "ネットワーク ${1}_default が在るか、確かめられません（podman network exists の終了コード ${rc}）。"; failed=1
+  fi
+  podman image exists "$2" && rc=0 || rc=$?
+  if [[ "$rc" -ne 1 ]]; then
+    echo "イメージの名前 $2 が在るか、確かめられません（podman image exists の終了コード ${rc}）。"; failed=1
+  fi
+  return "$failed"
+}
+
+# 別名 $2 が ID $1 のイメージを指すときだけ、その別名を外す。rmi は、別名が最後の名前だとイメージの実体を消し（#411）、
+# 名前を渡さない untag は、名前を全部外すので、どちらも使わない。
+# shellcheck disable=SC2329  # check 関数から間接的に呼ぶ
+config_ro_drop_alias() {
+  if ! config_ro_ask image inspect --format '{{.Id}}' "$2" || [[ -z "$config_ro_answer" || "$config_ro_answer" != "$1" ]]; then
+    echo "別名 $2 が、試験に使ったイメージを指すと確かめられないので、外しません。"; return 1
+  fi
+  podman untag "$1" "$2" || { echo "別名 $2 を外せません。"; return 1; }
+}
+
+# compose の project $1 でこの試験が作るネットワーク（<project>_default）を、その project の印が付いているときだけ、読んだ
+# ID で消す。無ければ何もしない。compose の down は使わない。取り直した一覧の名前を確かめずに消すので、答えが途中で
+# 切れると、別のネットワークを消しうる（#452）。
+# shellcheck disable=SC2329  # check 関数から間接的に呼ぶ
+config_ro_drop_network() {
+  local rc
+  podman network exists "${1}_default" && rc=0 || rc=$?
+  if [[ "$rc" -eq 1 ]]; then return 0; fi
+  if ! config_ro_ask network inspect --format '{{.ID}} {{index .Labels "io.podman.compose.project"}}' "${1}_default" \
+    || [[ ! "${config_ro_answer%% *}" =~ ^[0-9a-f]{64}$ || "$config_ro_answer" != "${config_ro_answer%% *} $1" ]]; then
+    echo "ネットワーク ${1}_default が、この試験の作ったものと確かめられないので、消しません。"; return 1
+  fi
+  podman network rm "${config_ro_answer%% *}" || { echo "ネットワーク ${1}_default を消せません。"; return 1; }
+}
+
 # 仮の置き場が使えないとき（入口の守りか、実際に使う 3 つの検査）だけ rc 1（--config-ro-only は、そこで終える）。
 run_config_ro_tests() {
   log "## ホスト ~/.claude 設定の読み取り専用保護（compose.yml :ro 重ねマウント）"
@@ -885,16 +986,16 @@ run_config_ro_tests() {
     if ! launcher_tmp_safe_chars "$tmp_dir" || launcher_tmp_in_fixed_mount "$tmp_dir"; then tmp_ok=0; break; fi
   done
   if [[ "$tmp_ok" -ne 1 ]]; then
-    rm -rf -- "${tmp_dirs[@]}"
+    rm -rf -- "${tmp_dirs[@]}" || check "設定の保護の試験の仮の置き場を消す" false
     check "設定の保護の試験の仮の置き場を作る" false
     log ""
     return 1
   fi
   root=${tmp_dirs[0]}; hm=${tmp_dirs[1]}; hmro=${tmp_dirs[2]}
   log "  テストイメージ: ${IMAGE}"
-  local proj="${TEST_COMPOSE_PROJECT:-}" guard_output project_hash dest_rc dest_mark=""
+  local proj="${TEST_COMPOSE_PROJECT:-}" guard_output project_hash image_id
   if ! guard_output=$(guard_test_image use 2>&1); then
-    rm -rf -- "${tmp_dirs[@]}"
+    rm -rf -- "${tmp_dirs[@]}" || check "設定の保護の試験の仮の置き場を消す" false
     log "  ${guard_output}"
     check "テストイメージ $IMAGE を使えない" false
     log ""
@@ -903,26 +1004,37 @@ run_config_ro_tests() {
   # 同じ TEST_IMAGE を 2 つの checkout で使っても分かれるように、checkout とイメージの両方から作る（#346）。
   if [[ -z "$proj" ]]; then
     if ! project_hash=$(test_full_hash "${CHECKOUT_HASH}:${IMAGE}"); then
-      rm -rf -- "${tmp_dirs[@]}"
+      rm -rf -- "${tmp_dirs[@]}" || check "設定の保護の試験の仮の置き場を消す" false
       check "compose のプロジェクト名を作れない" false
       log ""
       return
     fi
     proj="claude-test-config-ro-${project_hash:0:16}"
   fi
-  local compose_args=(-f "${SCRIPT_DIR}/compose.yml")
+  # 空きを確かめて片付ける名前と、compose が作る名前がずれないように、名前を変えうる podman-compose の設定を渡さない（#442）。
+  # 設定は、PODMAN_COMPOSE_ で始まる環境変数（provider の指定と警告の表示のほか）と .env から入り、.env のほうが勝つ。
+  # 区切りは、containers.conf の [engine] env からも入らないように、値を決めて渡す。外した環境変数は、全体実行で後に続く
+  # ランチャーの試験にも渡らない（使わないので、戻さない）。
+  local setting
+  for setting in "${!PODMAN_COMPOSE_@}"; do
+    case "$setting" in PODMAN_COMPOSE_PROVIDER | PODMAN_COMPOSE_WARNING_LOGS) ;; *) unset "$setting" ;; esac
+  done
+  local -x PODMAN_COMPOSE_NAME_SEPARATOR_COMPAT=false
+  local compose_args=(--env-file /dev/null -f "${SCRIPT_DIR}/compose.yml")
   if [[ "${TEST_RUNTIME_USERNS:-}" == 1 ]]; then
     compose_args+=(-f "${SCRIPT_DIR}/tests/compose.runtime-userns.yml")
   fi
   local svc_image="localhost/${proj}_claude-auth-workspace:latest"
-  # この下で上書きし、終わりに消す名前。この checkout が作ったものでなければ触れない（印の無いものを含む。#346）。
-  podman image exists "$svc_image" && dest_rc=0 || dest_rc=$?
-  if [[ "$dest_rc" -eq 0 ]]; then
-    dest_mark=$(image_mark "$svc_image") || dest_mark=""
-  fi
-  if [[ "$dest_rc" -gt 1 ]] || { [[ "$dest_rc" -eq 0 ]] && [ "$dest_mark" != "$CHECKOUT_HASH" ]; }; then
-    rm -rf -- "${tmp_dirs[@]}"
-    log "  compose 用の名前 $svc_image が既にあってこの checkout の印が無いか、状態を確かめられません。要らないものなら podman rmi $svc_image で消してください。"
+  # この試験が作り、終わりに片付ける名前。1 つでも先に在れば、だれのものでも触れずに止まる。
+  if ! guard_output=$(config_ro_names_free "$proj" "$svc_image" 2>&1); then
+    rm -rf -- "${tmp_dirs[@]}" || check "設定の保護の試験の仮の置き場を消す" false
+    log "  ${guard_output//$'\n'/$'\n'  }"
+    log "  この試験が使う名前なので、何も作らず、何も消さずに止まります。TEST_IMAGE か TEST_COMPOSE_PROJECT で指定した名前なら、別の値にしてください。前の実行の残りなら、在るものを次で片付けてください。この試験を走らせたのと同じ podman の環境（接続先と置き場の設定）で打ち、同じか分からなければ、打たないでください。"
+    log "  コンテナとネットワークは、ID か名前が上に出たときだけ、前の実行の残りと確かめたものを 1 つずつ指定してください。"
+    log "    podman rm -f <上に出たコンテナの ID か名前>"
+    log "    podman network rm <上に出たネットワークの名前>"
+    log "    podman untag $svc_image $svc_image"
+    log "  untag が外すのは、その名前だけです。イメージの中身は消えませんが、最後の名前だったときは、名前の無いイメージになります。"
     check "compose 用の名前を使えない" false
     log ""
     return
@@ -938,9 +1050,11 @@ run_config_ro_tests() {
 
   # compose の暗黙ビルドを避けるため、ビルド済みテストイメージを compose が
   # 期待する名前（<project>_<service>）へタグ付けしてから run する。
-  if ! podman tag "$IMAGE" "$svc_image" 2>/dev/null; then
+  config_ro_ask image inspect --format '{{.Id}}' "$IMAGE" 2>/dev/null || true
+  image_id=$config_ro_answer
+  if [[ ! "$image_id" =~ ^[0-9a-f]{64}$ ]] || ! podman tag "$image_id" "$svc_image" 2>/dev/null; then
     check "compose run (テストイメージ $IMAGE が無い)" false
-    rm -rf "$root" "$hm" "$hmro"; return
+    rm -rf "$root" "$hm" "$hmro" || check "設定の保護の試験の仮の置き場を消す" false; return
   fi
   check "13項目へ書けず projects/ へは書ける" env \
     CLAUDE_CONFIG_DIR="$root" CONTEXT="$root" C3C_DIR="$SCRIPT_DIR" BUILD_CONTEXT_DIR="$root" \
@@ -1017,7 +1131,7 @@ run_config_ro_tests() {
   # shellcheck disable=SC2016  # 検証式は親で展開せず、位置引数を子シェル内で評価する
   check "ホストが flock を放した後は、コンテナの flock -n が取れる" \
     bash -c 'out=$(env "${@:2}" "$1") && [ "$out" = FREE ]' _ "$HOME_MOUNT_FLOCK_PROBE" "${hm_env[@]}" "${hm_compose[@]}"
-  rm -rf "$hm" "$hmro"
+  rm -rf "$hm" "$hmro" || check "設定の保護の試験の仮の置き場を消す" false
   # ~/.config の形（#275）を、SECRETS_DIR を設定した組（ダミーの秘密だけを渡す）と未設定の組で確かめる。
   mkdir -p "$root/c3c-secrets/secrets"
   echo seed > "$root/c3c-secrets/secrets/seed"
@@ -1033,10 +1147,10 @@ run_config_ro_tests() {
       run --rm -T --entrypoint bash claude-auth-workspace -c "$CONFIG_DIR_PROBE" _ unset
   check "一時 ~/.claude 配下の全エントリが実行ユーザー所有" \
     bash -c "out=\$(find '$root' -not -uid $(id -u) -print 2>&1); [[ \$? -eq 0 && -z \"\$out\" ]]"
-  env CLAUDE_CONFIG_DIR="$root" CONTEXT="$root" C3C_DIR="$SCRIPT_DIR" BUILD_CONTEXT_DIR="$root" \
-    podman compose "${compose_args[@]}" -p "$proj" --in-pod false down >/dev/null 2>&1
-  podman rmi "$svc_image" >/dev/null 2>&1
-  rm -rf "$root"
+  check "試験のネットワークを消す" config_ro_drop_network "$proj"
+  check "compose 用の別名だけを外す" config_ro_drop_alias "$image_id" "$svc_image"
+  check "試験のコンテナ・ネットワーク・別名が残らない" config_ro_names_free "$proj" "$svc_image"
+  rm -rf "$root" || check "設定の保護の試験の仮の置き場を消す" false
   log ""
 }
 
@@ -1096,7 +1210,11 @@ launcher_tmp_root_guard() {
     if dir=$(launcher_physical_dir "$raw"); then
       status=0
     fi
-    rmdir -- "$raw" || true
+    if ! rmdir -- "$raw"; then
+      log "  [FAIL] ${subject}の仮の置き場の試し作りを消せません（$(launcher_tmp_display "$raw")。扱えない文字は ? で示す）。${stage}の試験は走らせません。"
+      FAIL=$((FAIL + 1))
+      return 1
+    fi
   fi
   if [[ $status -ne 0 ]]; then
     [[ -z "${TMPDIR:-}" ]] || shown=$(launcher_tmp_display "$TMPDIR")
@@ -1155,14 +1273,14 @@ launcher_sandbox_init() {
   if [[ -n "$reason" ]]; then
     # 空や cwd の root で先へ進むと "$root/bin" が /bin になり、後片付けの rm -rf が別の場所を消しうる。
     if [[ -n "$raw" ]]; then
-      rmdir -- "$raw" || true
+      rmdir -- "$raw" || check "試験の置き場を消す" false
     fi
     log "  [FAIL] launcher_sandbox_init: $reason"
     FAIL=$((FAIL + 1))
     finish_by_result
   fi
   if ! copy_launcher_runner "$root/runner"; then
-    rm -rf -- "$root"
+    rm -rf -- "$root" || check "試験の置き場を消す" false
     log "  [FAIL] launcher_sandbox_init: 試験に使う c3c の写しを作れません"
     FAIL=$((FAIL + 1))
     finish_by_result
@@ -1320,7 +1438,7 @@ config_ro_fixture_setup() {
 
 # 置き場を写し（とその中の .build-context/）ごと消す。
 launcher_sandbox_cleanup() {
-  rm -rf "$root"
+  rm -rf "$root" || check "試験の置き場を消す" false
 }
 
 # 基点の .claude.json の欠落・型違いを compose より前に止める（#159）。podman は bind source が
@@ -1583,6 +1701,7 @@ run_launcher_tests() {
   check "test-build.sh の check() が unittest の skip（試験の名前と理由）を端末に出す（#323）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_test_build_check.py" -v
   check "試験の仮の置き場の正規化・固定のマウント先の判定・ランチャーの段の入口の守り（#288）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_test_build_tmp_root.py" -v
   check "テスト用イメージの名前・印・--clean の対象と、試験の写しへの隔離（#346・#351）" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "${SCRIPT_DIR}/tests" -p "test_test_build_images.py" -v
+  check "実コンテナ検証の後始末（自分のものだけを消す・試験と同じ podman・途中で止めたとき・画面の詰まり）" env PYTHONDONTWRITEBYTECODE=1 python3 "${SCRIPT_DIR}/tests/run-unittest-parallel.py" test_runtime_cleanup
   check "lint の compose config 検査（provider 差: 短縮 / long syntax、:ro と TTY 無効）" bash "${SCRIPT_DIR}/tests/test-lint-compose-checks.sh"
   check "lint の ruff の検査（無い・必須・版違い・版の読み取り・引数・終了コード・対象の集め方・配線）" bash "${SCRIPT_DIR}/tests/test-lint-ruff.sh"
   check "lint の公開の文書の検査（ホストのパスの決め打ちの形・行ごと・docs/ の全体・docs/superpowers を塞ぐ・未追跡も見る・gitignore と外と symlink は見ない・名前の表示・自分を引用しても当たらない・git の外と読めない所があるときは落ちる・配線）" bash "${SCRIPT_DIR}/tests/test-lint-public-host-paths.sh"

@@ -34,6 +34,7 @@ apt/pip パッケージは `.c3c/`（後述。旧名 `.claude-container.d/` は 
 - [Podman](https://podman.io/) および `podman-compose`
 - ホストの取得処理に `curl`、`jq`、GNU coreutils の `timeout`
 - 起動前のビルドの材料の置き場の検査に GNU findutils の `find`（ビルドしない起動と `--check` でも使う）
+- ビルドの設定ファイル（`.c3c/` のものと、同梱の既定値）をビルドの材料へ写すのに GNU coreutils の `dd`
 - 残存イメージの診断・清掃にホストの Python 3.9 以上とローカル Podman（`rmi --no-prune` / `ps --external` 対応版）
   - 実機検証は Podman 5.8.6。非対応オプションや未知の JSON 形式は清掃を失敗として報告し、強制削除へ切り替えない。
 - ホストに `~/.claude.json`（Claude Code の設定。`CLAUDE_CONFIG_DIR` を設定した場合はその基点の `.claude.json`）が通常ファイル（通常ファイルへの symlink も可）として存在すること。ホストで Claude Code に一度ログインすれば作られる。欠けている・壊れた symlink・ディレクトリ・通常ファイル以外のときは、通常起動と `--check` が compose より前に `ERROR` で止まる（[`#159`](https://github.com/jj1xgo/c3c/issues/159)。以前は podman が空のディレクトリを作り、`crun: ... Not a directory` の rc=126 で分かりにくく失敗していた）
@@ -124,6 +125,14 @@ PATH 上の入口を checkout の `c3c` に向け、alias・wrapper・Makefile�
 
 切替後は `c3c --check` と起動を確認する。問題があれば、旧入口を残した v11 系（v11.1.0 以降）の checkout に戻す。v11 系に戻したときは、v21 までの書き方（`c3c claude <dir>` など）で起動する。設定・認証・承認記録の削除や再作成は不要（コマンド削除だけを戻す場合の話。v16 の移行を済ませた後に v15.0 以前へ戻したときの挙動は、後述の移行節の「v15.1 系へ戻したとき」を参照）。旧設定 `.claude-container.d/` や内部の保存先（env キー、state directory、イメージ label）はこのコマンド削除とは別の話で、旧名の識別子の改名は後述「[旧名 claude-container からの移行（v16）](#旧名-claude-container-からの移行v16)」で扱う。
 
+
+### v25 からの移行（`.c3c/` の中のビルドの設定ファイルの symlink）
+
+`.c3c/` の中のビルドの設定ファイルが symlink のとき、先を使わずに止めるようにした。更新したら `c3c --check`（一度も起動していないプロジェクトは `c3c --check <ディレクトリ>`）を走らせ、次の `ERROR:` が無いかを見る。`.c3c/` そのものをディレクトリへの symlink にする形は、今までどおり使える。
+
+| 形 | この変更の後 | 直し方 |
+| --- | --- | --- |
+| `.c3c/` の中の `packages.txt`・`requirements.txt`・`allowed-domains.txt`・`node-version.txt`・`codex-version.txt`・`allowed-ports.txt`・`apt-sources.txt`・`base-image.txt` のどれかが symlink（先がどこか、先が在るかは見ない） | 起動・`-b` が、symlink のファイルを全部並べた `ERROR: ビルドの設定ファイルが symlink です` で止まる（ビルドしない起動も）。`--check` は同じ `ERROR:` を出し、そのプロジェクトの残りの診断をせずに失敗とし、次のプロジェクトへ進む | symlink を取り除く。先の中身を使っていたなら、中身を見て確かめてから、同じ名前の通常のファイルとして置く。先が無いか、`/dev/null` かディレクトリなら、今までも使われていなかったので、取り除くだけでよい。複数のプロジェクトで同じ設定を使いたいなら、ファイルごとでなく、`.c3c/` をディレクトリごと symlink にする |
 
 ### v24 からの移行（HOME と `~/`、つなぐ場所の重なり）
 
@@ -375,7 +384,7 @@ bash history はターゲットプロジェクトの `.claude/bash_history` に�
 
 `node-version.txt` は導入する Node.js のバージョンを決める。c3c 同梱の `node-version.txt`（default: `24.18.0`。c3c 第2b-2段階から。Codex CLI の npm 導入に必要なため既定で入る）をプロジェクト側で上書きでき、apt の debian:stable では入手できない版（例: 22.x — trixie は 20.x、testing は 22 を飛ばして 24.x）も指定できる。nodejs.org 公式の Linux tarball を取得し、同梱の `SHASUMS256.txt` でチェックサム検証したうえで展開する。**ビルド時ネットワークは無制限のため、`allowed-domains.txt` に `nodejs.org` を追加する必要はない**（`init-firewall.sh` のエグレス制限はランタイムにのみ適用される）。プロジェクト側に**空ファイル**を置くと Node.js を導入しない（明示の opt-out。欠落と同一視して default で埋めることはしない）。起動時と `--check` は `Node.js 版: 24.18.0（採用元: 同梱 default）` / `（採用元: project <path>）` / `なし（… が空 = opt-out）` のように採用元を表示する。同梱 default は `latest` にせず固定版で、更新は c3c 側の変更（`-b` の再ビルドで反映、既存イメージはドリフト診断で再ビルドを案内）として扱う。
 
-版指定の opt-out には通常の空ファイルを使う（空の通常ファイルへの symlink も可）。`/dev/null` への symlink、リンク先がない symlink、ディレクトリは版指定ファイルとして採用されず、同梱 default が使われる。
+版指定の opt-out には通常の空ファイルを使う。symlink は、空のファイルや `/dev/null` へのものも含めて起動を止める（後述「[設定ディレクトリの探索](#設定ディレクトリの探索)」）。ディレクトリは版指定ファイルとして採用されず、同梱 default が使われる。
 
 `codex-version.txt` は導入する OpenAI の Codex CLI（`@openai/codex`）のバージョンを決める。`node-version.txt` と同じ流儀で、c3c 同梱の `codex-version.txt`（default: `latest`）をプロジェクト側で上書きでき、**空ファイル**を置くと導入しない（明示の opt-out）。npm 経由でグローバルインストールするため **npm が必要** — 同梱 default どうしなら Node.js（npm 同梱）が先に入る。`node-version.txt` を空にして Node.js を導入しない場合は、`packages.txt` に `nodejs`/`npm` を追加するか、`codex-version.txt` も空にすること。ベースイメージや `packages.txt` で npm が入るかはホスト側の launcher では判定しないため、この組合せでは起動時・`--check` にビルド前の `WARNING` を出す（起動は止めない。npm が無ければビルドがエラーで停止する）。既定の `latest` では、Claude Code 本体と同じく `-b` リビルドのたびに npm の `latest` dist-tag を再解決してインストールし直す（このケースだけ専用のキャッシュ破棄が働く）。`node-version.txt` は nodejs.org 公式 tarball の SHA256 照合が前提のため `latest` は使えない（バージョン固定のみ）— この非対称は両ファイルの導入方式の違いによるもの。`latest` では上流の変更（サブコマンドの廃止やフラグの変更）が次の `-b` 再ビルドでそのまま入るため、README の手順や利用側プロジェクトの設定が黙って壊れうる（実例: codex-cli は `codex mcp-server` を rust-v0.149.0 で非推奨にし、rust-v0.154.0 で削除した。[`#100`](https://github.com/jj1xgo/c3c/issues/100)）。この影響は既定値を使う利用者にも及び、上流の同梱ファイル配置の変更でビルドが停止する場合もある。その場合は `.c3c/codex-version.txt` に動作確認済みの固定版を書き、`-b` で再ビルドする。手順の安定を要するプロジェクトは固定版を推奨する。コンテナ内からの呼び出し方は後述「Codex CLI をセカンドオピニオンとして使う」節を参照。
 
@@ -416,8 +425,9 @@ brave-browser https://brave-browser-apt-release.s3.brave.com/brave-browser-archi
 | ディレクトリ | なし | `.c3c` を採用 |
 | 任意 | 存在（型を問わない） | `ERROR` で起動を中止し、`mv -T` での改名を案内する（v16 で旧名の読み取りを廃止。`--check` は `[FAIL]`） |
 | ファイル・リンク先の無い symlink 等 | なし | `ERROR` で起動を中止。ビルドや `env` の読み込みより前に止まる |
+| ディレクトリで、中のビルドの設定ファイルが symlink | なし | 同上（symlink のファイルを全部並べる） |
 
-ディレクトリへ解決できる symlink は `.c3c` で使える。存在の判定はリンクそのものにも及ぶため、壊れた symlink も「配置あり」として扱う。採用したディレクトリは `env` の読み込み・`packages.txt` 等の解決・境界アセットのハッシュ・ビルドコンテキストのステージング・ランチャーのエラー案内先に一貫して使う（`entrypoint.sh` 等の固定アセットは上書きできない）。`--check` は対象ごとに診断し、1 つの対象が不正でも次の対象へ進む。設定の選択に失敗した対象では `env`・ガード・ビルド入力の診断を行わず、対象リポジトリには何も書かない。`--clean <ディレクトリ>` と `--clean` は設定の状態に関わらず既存のイメージ・ネットワーク・ビルドコンテキスト・承認記録を清掃する。
+ディレクトリへ解決できる symlink は `.c3c` で使える。存在の判定はリンクそのものにも及ぶため、壊れた symlink も「配置あり」として扱う。中のビルドの設定ファイル（`packages.txt`・`requirements.txt`・`allowed-domains.txt`・`node-version.txt`・`codex-version.txt`・`allowed-ports.txt`・`apt-sources.txt`・`base-image.txt`）は、起動と `--check` の初めに見て、symlink なら、先がどこか、在るかを見ずに止める。ビルドの材料へ写す 7 つ（`base-image.txt` のほか）は、写すために開く時にも見て、symlink なら `ERROR:` で止める（写し元を選ぶ時に通常のファイルへ解決できないものは、置いていないのと同じ扱い）。`.c3c` がディレクトリへの symlink なら、先のディレクトリに在る同じ名前の通常のファイルを、そのまま使う。**自分で symlink にした覚えが無くても、ビルドの前に、ビルドするプロジェクトのディレクトリで `ls -ld .c3c` を実行し、symlink なら `readlink -f .c3c` で向き先を確かめる。覚えの無い symlink なら、ビルドせずに取り除く。**採用したディレクトリは `env` の読み込み・`packages.txt` 等の解決・境界アセットのハッシュ・ビルドコンテキストのステージング・ランチャーのエラー案内先に一貫して使う（`entrypoint.sh` 等の固定アセットは上書きできない）。`--check` は対象ごとに診断し、1 つの対象が不正でも次の対象へ進む。設定の選択に失敗した対象では `env`・ガード・ビルド入力の診断を行わず、対象リポジトリには何も書かない。`--clean <ディレクトリ>` と `--clean` は設定の状態に関わらず既存のイメージ・ネットワーク・ビルドコンテキスト・承認記録を清掃する。
 
 移行の手順は「旧名 claude-container からの移行（v16）」節にまとめている。
 

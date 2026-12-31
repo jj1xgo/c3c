@@ -23,6 +23,8 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import unittest
 
 from test_c3c_launch import LaunchCase, REPO, SUPPORTED
@@ -447,6 +449,329 @@ class ResolverConsistencyTests(ConfigCase):
         self.assertEqual(run['env']['ASSET_HASH'], baseline_run['env']['ASSET_HASH'])
         for name in ('entrypoint.sh', 'validate-build-input.sh'):
             self.assertEqual(staged[name], hashlib.sha256((self.runner / name).read_bytes()).hexdigest())
+
+
+class LinkedInputTests(ConfigCase):
+    """ビルドの入力が symlink なら、先を見ずに止める。`.c3c` 自体がディレクトリへの symlink の形は使える。"""
+
+    BODY = 'only-in-the-target.example\n'
+
+    def setUp(self):
+        super().setUp()
+        self.target = self.home / 'target.txt'
+        self.target.write_text(self.BODY)
+        self.target.chmod(0o600)
+        self.empty_targets = {'dangling': self.root / 'nowhere', 'dev-null': Path('/dev/null'), 'directory': self.home}
+
+    def input_names(self):
+        """プロジェクト側に置ける入力の名前（resolve_asset_source() の、$PROJECT_CONF_DIR を見る分岐から取る）。"""
+        body = self.launcher.read_text().split('\nresolve_asset_source() {', 1)[1].split('\n}\n', 1)[0]
+        branches = re.findall(r'^    ([a-z0-9. |-]+)\)\n(.*?);;', body, re.M | re.S)
+        names = [name for pattern, code in branches if 'PROJECT_CONF_DIR' in code for name in pattern.split(' | ')]
+        self.assertEqual(len(names), 8, names)
+        return names
+
+    def staged_bytes(self):
+        """材料の置き場の中身。symlink は先を読まず、symlink と分かる値にする。"""
+        return {str(p.relative_to(self.build_context)): b'(symlink)' if p.is_symlink() else p.read_bytes()
+                for p in self.build_context.rglob('*') if p.is_symlink() or p.is_file()}
+
+    def assert_target_not_shown(self, result):
+        self.assertNotIn(self.BODY.strip(), result.stdout + result.stderr, '先の中身を出さない')
+        self.assertNotIn(str(self.target), result.stdout + result.stderr, '先のパスを出さない')
+
+    def assert_link_stops(self, path, *args, built=True):
+        before = self.snapshot(self.proj)
+        self.state = {'image_exists': built}
+        result = self.run_c3c(*args, str(self.proj))
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn(f'ERROR: ビルドの設定ファイルが symlink です（{path}）', output)
+        self.assert_env_not_read(output)
+        self.assert_target_not_shown(result)
+        self.assertEqual(self.compose_calls(), [], 'ビルドにも起動にも進まない')
+        self.assertIsNone(self.staged_files(), '材料の置き場に何も写さない')
+        self.assertEqual(self.snapshot(self.proj), before)
+        return result
+
+    def test_linked_input_stops_whatever_the_target_is(self):
+        self.make_env(self.new, f'{ENV_PROBE}=x\n')
+        empty = self.home / 'empty.txt'
+        empty.touch()
+        targets = {'file': self.target, 'empty': empty, 'inside': Path('env'), **self.empty_targets}
+        for name in self.input_names():
+            path = self.new / name
+            for kind, target in targets.items():
+                with self.subTest(name=name, target=kind):
+                    self.remove_entry(path)
+                    path.symlink_to(target)
+                    self.assert_link_stops(path)
+            self.remove_entry(path)
+
+    def test_linked_input_stops_build_and_check(self):
+        self.make_env(self.new, f'{ENV_PROBE}=x\n')
+        for name in self.input_names():
+            path = self.new / name
+            self.remove_entry(path)
+            path.symlink_to(self.target)
+            with self.subTest(name=name, mode='image missing'):
+                self.assert_link_stops(path, built=False)
+            with self.subTest(name=name, mode='-b'):
+                self.assert_link_stops(path, '-b')
+            with self.subTest(name=name, mode='--check'):
+                self.assertIn('→ 結果: FAIL', self.assert_link_stops(path, '--check').stdout)
+            self.remove_entry(path)
+
+    def test_all_linked_inputs_are_listed_and_check_goes_on_to_the_next_target(self):
+        names = self.input_names()
+        for name in names:
+            self.remove_entry(self.new / name)
+            (self.new / name).symlink_to(self.target)
+        other = self.root / 'other'
+        self.make_env(other / NEW)
+        ledger = self.state_dir / 'projects'
+        ledger.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        ledger.write_text(f'{self.proj}\n{other}\n')
+        for label, dirs in (('explicit', (self.proj, other)), ('ledger', ())):
+            with self.subTest(case=label):
+                result = self.run_check('c3c', *dirs)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                proj_part, other_part = result.stdout.split(f'=== {other} ===', 1)
+                self.assertIn(f'（{"、".join(str(self.new / name) for name in names)}）', proj_part)
+                self.assertIn('→ 結果: FAIL', proj_part)
+                self.assert_target_not_shown(result)
+                self.assertRegex(other_part, r'→ 結果: (PASS|WARN)')
+
+    def test_linked_conf_dir_is_used_but_its_linked_input_stops(self):
+        real = self.root / 'shared-conf'
+        self.make_env(real)
+        (real / 'packages.txt').write_text('htop\n')
+        self.use_no_layout()
+        self.new.symlink_to(real)
+        self.state = {'image_exists': False}
+        self.assert_single_run(self.run_c3c(str(self.proj)))
+        self.assertEqual(self.staged_files()['packages.txt'], sha256_text('htop\n'))
+        (real / 'requirements.txt').symlink_to(self.target)
+        result = self.run_c3c('-b', str(self.proj))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f'（{self.new}/requirements.txt）', result.stderr)
+
+    def test_other_links_in_the_conf_dir_do_not_stop(self):
+        (self.new / 'notes.txt').symlink_to(self.target)
+        (self.new / 'tools').mkdir()
+        (self.new / 'tools' / 'packages.txt').symlink_to(self.target)
+        self.state = {'image_exists': False}
+        self.assert_single_run(self.run_c3c(str(self.proj)))
+
+    def test_linked_input_stops_before_the_conf_dir_is_read(self):
+        # 設定ディレクトリの指紋の計算は、その中へ移って find を走らせる。
+        fake, seen = self.root / 'fake-find', self.root / 'find-dirs'
+        fake.mkdir()
+        (fake / 'find').write_text(f'#!/bin/sh\npwd -P >> "$FIND_DIRS"\nexec {shlex.quote(shutil.which("find"))} "$@"\n')
+        (fake / 'find').chmod(0o755)
+        path = self.new / 'packages.txt'
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                self.remove_entry(path)
+                path.symlink_to(self.target) if linked else path.write_text('')
+                seen.write_text('')
+                self.state = {'image_exists': True}
+                result = self.run_c3c(str(self.proj), env_extra={'PATH': f'{fake}:{self.env["PATH"]}', 'FIND_DIRS': str(seen)})
+                self.assertEqual(result.returncode, int(linked), result.stdout + result.stderr)
+                self.assertEqual(str(self.new.resolve()) in seen.read_text().splitlines(), not linked)
+
+    def write_inputs(self):
+        """材料へ写す 7 つの入力を、空でない通常のファイルとして置き、名前と中身を返す。"""
+        bodies = {name: b'# in the project\n' for name in self.input_names() if name != 'base-image.txt'}
+        bodies.update({'node-version.txt': b'22.14.0\n', 'codex-version.txt': b'0.150.0\n', 'allowed-ports.txt': b'443\n'})
+        self.assertEqual(len(bodies), 7, bodies)
+        for name, body in bodies.items():
+            (self.new / name).write_bytes(body)
+        return bodies
+
+    def run_with_swap(self, path, target, *, selected=False):
+        """検査の後に入力 path を target への symlink に替えて -b で起動し、材料の置き場の中身も返す。
+
+        替えるのは、材料の置き場を作るとき（写し元を選ぶ前）か、selected なら、写す命令が写し元を開く直前。
+        """
+        fake = self.root / f'fake-{selected}'
+        fake.mkdir(exist_ok=True)
+        swap = 'ln -sfn "$SWAP_TO" "$SWAP"'
+        commands = {'dd': f'case " $* " in *" if=$SWAP "*) {swap} ;; esac', 'cp': f'[ "$1" != "$SWAP" ] || {swap}'} \
+            if selected else {'mkdir': f'case "$*" in *.build-context/*) {swap} ;; esac'}
+        for command, line in commands.items():
+            (fake / command).write_text(f'#!/bin/sh\n{line}\nexec {shlex.quote(shutil.which(command))} "$@"\n')
+            (fake / command).chmod(0o755)
+        body = path.read_bytes()
+        self.state = {'image_exists': False}
+        try:
+            result = self.run_c3c('-b', str(self.proj), env_extra={
+                'PATH': f'{fake}:{self.env["PATH"]}', 'SWAP': str(path), 'SWAP_TO': str(target)})
+            self.assertTrue(path.is_symlink(), '差し替えが起きている')
+            self.assert_target_not_shown(result)
+            return result, self.staged_bytes()
+        finally:
+            self.remove_entry(path)
+            path.write_bytes(body)
+
+    def assert_not_staged(self, result, path):
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f'ERROR: {path} をビルドの材料へ写せません', result.stderr)
+        self.assertEqual(self.compose_calls(), [], 'ビルドに進まない')
+
+    def test_input_replaced_with_a_link_after_the_check_is_not_copied(self):
+        names = self.write_inputs()
+        self.state = {'image_exists': False}
+        self.assert_single_run(self.run_c3c(str(self.proj)))
+        before = self.staged_bytes()
+        cases = [(name, 'file', self.target, False) for name in names]
+        # 中身の無い先でも、写し元を選んだ後なら止める（同梱の既定値があるものと、無いものを 1 つずつ見る）。
+        cases += [(name, kind, target, True) for name in ('node-version.txt', 'allowed-ports.txt')
+                  for kind, target in {'file': self.target, **self.empty_targets}.items()]
+        for name, kind, target, selected in cases:
+            path = self.new / name
+            with self.subTest(name=name, target=kind, selected=selected):
+                result, staged = self.run_with_swap(path, target, selected=selected)
+                self.assert_not_staged(result, path)
+                key = f'{self.project_name()}/{name}'
+                self.assertNotIn(key, staged, '写せなかった入力の宛先は、前の写しも残らない')
+                self.assertLessEqual(staged.keys(), before.keys())
+        self.state = {'image_exists': False}
+        self.assert_single_run(self.run_c3c(str(self.proj)))
+
+    def test_link_to_no_file_before_the_source_is_selected_is_treated_as_missing(self):
+        # 写す中身が無いので止めない（同梱の既定値があるものと、無いものを 1 つずつ見る）。
+        self.write_inputs()
+        for name, expected in (('node-version.txt', (self.runner / 'node-version.txt').read_bytes()),
+                               ('allowed-ports.txt', b'')):
+            for kind, target in self.empty_targets.items():
+                with self.subTest(name=name, target=kind):
+                    result, staged = self.run_with_swap(self.new / name, target)
+                    self.assert_single_run(result)
+                    self.assertEqual(staged[f'{self.project_name()}/{name}'], expected)
+
+    def test_staged_name_taken_before_copying_stops(self):
+        # 古い写しを消した後、写す命令が宛先を作る前に、宛先の名前を別のものにする（写す 2 か所を 1 つずつ見る）。
+        # 開かずに止まり、つながった先のファイルも入力も変えない。
+        bodies = self.write_inputs()
+        forms = {'hard link to the input': 'ln "$FROM" "$TO"', 'link to another file': 'ln -s "$OTHER" "$TO"',
+                 'link to nothing': 'ln -s "$OTHER.none" "$TO"', 'directory': 'mkdir "$TO"', 'file': 'echo other > "$TO"'}
+        fake = self.root / 'fake-taken'
+        fake.mkdir()
+        for name in ('packages.txt', 'node-version.txt'):
+            staged = self.build_context / self.project_name() / name
+            for form, command in forms.items():
+                with self.subTest(name=name, form=form):
+                    shutil.rmtree(self.build_context, ignore_errors=True)
+                    (self.new / name).write_bytes(bodies[name])
+                    self.target.write_text(self.BODY)
+                    Path(f'{self.target}.none').unlink(missing_ok=True)
+                    (fake / 'dd').write_text(f'#!/bin/sh\ncase " $* " in *" if=$FROM "*) {command} ;; esac\n'
+                                             f'exec {shlex.quote(shutil.which("dd"))} "$@"\n')
+                    (fake / 'dd').chmod(0o755)
+                    self.state = {'image_exists': False}
+                    self.assert_not_staged(self.run_c3c('-b', str(self.proj), env_extra={
+                        'PATH': f'{fake}:{self.env["PATH"]}', 'FROM': str(self.new / name), 'TO': str(staged),
+                        'OTHER': str(self.target)}), self.new / name)
+                    self.assertTrue(os.path.lexists(staged), '宛先の差し替えが起きている')
+                    if form == 'file':
+                        self.assertEqual(staged.read_text(), 'other\n')
+                    self.assertEqual((self.new / name).read_bytes(), bodies[name])
+                    self.assertEqual(self.target.read_text(), self.BODY)
+                    self.assertFalse(Path(f'{self.target}.none').exists())
+                    if staged.is_dir():
+                        self.assertEqual(list(staged.iterdir()), [])
+
+    def test_staged_name_taken_before_the_empty_file_is_made_stops(self):
+        # 無い任意の入力の、古い写しを消した直後に、宛先の名前を別のものにする。開かずに止まり、中身も、つながった先も変えない。
+        forms = {'file': 'echo other > "$TO"', 'link to another file': 'ln -s "$OTHER" "$TO"',
+                 'link to nothing': 'ln -s "$OTHER.none" "$TO"', 'directory': 'mkdir "$TO"'}
+        fake, real = self.root / 'fake-taken-empty', shlex.quote(shutil.which('rm'))
+        fake.mkdir()
+        for name in ('allowed-ports.txt', 'apt-sources.txt'):
+            staged = self.build_context / self.project_name() / name
+            for form, command in forms.items():
+                with self.subTest(name=name, form=form):
+                    shutil.rmtree(self.build_context, ignore_errors=True)
+                    self.target.write_text(self.BODY)
+                    Path(f'{self.target}.none').unlink(missing_ok=True)
+                    (fake / 'rm').write_text(f'#!/bin/sh\n{real} "$@" || exit\ncase " $* " in *" $TO "*) {command} ;; esac\n')
+                    (fake / 'rm').chmod(0o755)
+                    self.state = {'image_exists': False}
+                    result = self.run_c3c('-b', str(self.proj), env_extra={
+                        'PATH': f'{fake}:{self.env["PATH"]}', 'TO': str(staged), 'OTHER': str(self.target)})
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(f'ERROR: {staged} に空のファイルを作れません', result.stderr)
+                    self.assertEqual(self.compose_calls(), [], 'ビルドに進まない')
+                    self.assertTrue(os.path.lexists(staged), '宛先の差し替えが起きている')
+                    if form == 'file':
+                        self.assertEqual(staged.read_text(), 'other\n')
+                    self.assertEqual(self.target.read_text(), self.BODY)
+                    self.assertFalse(Path(f'{self.target}.none').exists())
+                    if staged.is_dir():
+                        self.assertEqual(list(staged.iterdir()), [])
+
+    def test_staged_inputs_are_new_files_with_the_umask_mode(self):
+        # 元の許可にも、前の写しの許可と中身にもよらない。
+        bodies = self.write_inputs()
+        staged = self.build_context / self.project_name()
+        (self.root / 'umask').write_text('')
+        mode = (self.root / 'umask').stat().st_mode
+        source_mode, old_mode = [m for m in (0o600, 0o640, 0o644) if m != mode & 0o777][:2]
+        for old in (False, True):
+            with self.subTest(old_copies=old):
+                for name in bodies:
+                    (self.new / name).chmod(source_mode)
+                    if old:
+                        (staged / name).write_text('old\n' * 100)
+                        (staged / name).chmod(old_mode)
+                self.state = {'image_exists': False}
+                self.assert_single_run(self.run_c3c('-b', str(self.proj)))
+                self.assertEqual({name: (staged / name).read_bytes() for name in bodies}, bodies)
+                self.assertEqual({(staged / name).stat().st_mode for name in bodies}, {mode})
+
+    def test_removed_optional_input_is_staged_empty_whatever_the_old_copy_mode_is(self):
+        (self.root / 'umask').write_text('')
+        mode = (self.root / 'umask').stat().st_mode
+        staged = self.build_context / self.project_name()
+        for name in ('allowed-ports.txt', 'apt-sources.txt'):
+            with self.subTest(name=name):
+                shutil.rmtree(self.build_context, ignore_errors=True)
+                self.write_inputs()
+                self.state = {'image_exists': False}
+                self.assert_single_run(self.run_c3c('-b', str(self.proj)))
+                (self.new / name).unlink()
+                (staged / name).chmod(0o444)
+                self.state = {'image_exists': False}
+                self.assert_single_run(self.run_c3c('-b', str(self.proj)))
+                self.assertEqual((staged / name).read_bytes(), b'')
+                self.assertEqual((staged / name).stat().st_mode, mode)
+
+    def test_input_that_is_the_staged_file_itself_is_not_emptied(self):
+        staged = self.build_context / self.project_name()
+        staged.mkdir(parents=True)
+        for name, body in self.write_inputs().items():
+            with self.subTest(name=name):
+                self.remove_entry(staged / name)
+                (staged / name).hardlink_to(self.new / name)
+                self.state = {'image_exists': False}
+                try:
+                    self.assert_not_staged(self.run_c3c('-b', str(self.proj)), self.new / name)
+                    self.assertEqual((self.new / name).read_bytes(), body)
+                    self.assertTrue((staged / name).exists() and (staged / name).samefile(self.new / name), '消す前に止まる')
+                finally:
+                    self.remove_entry(staged / name)
+                    (self.new / name).write_bytes(body)
+        with self.subTest(case='.c3c is the staging directory'):
+            for item in self.new.iterdir():
+                item.replace(staged / item.name)
+            self.new.rmdir()
+            self.new.symlink_to(staged)
+            before = self.staged_bytes()
+            self.state = {'image_exists': False}
+            self.assert_not_staged(self.run_c3c('-b', str(self.proj)), self.new / 'packages.txt')
+            after = self.staged_bytes()
+            self.assertEqual({key: after[key] for key in before}, before)
 
 
 class AptSourcesInputTests(ConfigCase):

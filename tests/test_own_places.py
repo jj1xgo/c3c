@@ -125,6 +125,62 @@ class LedgerTests(OwnPlacesCase):
                     self.assertIn('WARNING: ' + NOTICE.format(self.ledger), out)
                     self.assertEqual(self.places(), before)
 
+    def test_launch_does_not_write_through_a_hard_link(self):
+        # 台帳が、ほかの名前と同じ実体なら、追記も許可の変更も、もう一方のファイルを変える。数を確かめられないときも書かない（#466）。
+        notice = f'WARNING: 起動台帳 {self.ledger} が、ほかのファイルとハードリンクでつながっているか、'
+        stages = self.stage.parent
+        real = shlex.quote(shutil.which('stat'))
+        for where in (self.outside / 'mine', stages / 'mine'):
+            for args in ((), ('-b',)):
+                with self.subTest(where=where.parent.name, args=args):
+                    self.reset()
+                    self.remove(stages)
+                    self.put(where, 'file')
+                    where.write_text('mine\n')
+                    where.chmod(0o644)
+                    self.remove(self.ledger)
+                    self.ledger.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(where, self.ledger)
+                    before = self.shape(where)
+                    inside = where.parent == stages
+                    result, out = self.run_out(*args, str(self.proj), env_extra={'GITCONFIG_FILE': str(where)} if inside else None)
+                    self.assertEqual(result.returncode, int(inside), out)
+                    self.assertEqual(self.shape(where), before)
+                    self.assertTrue(where.samefile(self.ledger))
+                    self.assertEqual(out.count(notice), 1, out)
+        with self.subTest(case='already recorded'):    # 書くことが無ければ、知らせない
+            self.reset()
+            self.remove(stages)
+            self.put(self.outside / 'mine', 'file')
+            (self.outside / 'mine').write_text(f'{self.proj}\n')
+            self.remove(self.ledger)
+            self.ledger.parent.mkdir(parents=True, exist_ok=True)
+            os.link(self.outside / 'mine', self.ledger)
+            result, out = self.run_out(str(self.proj))
+            self.assertEqual(result.returncode, 0, out)
+            self.assertNotIn(notice, out)
+        for answer in ('exit 1', 'echo 1; exit 1', 'exit 0', 'printf 1', 'echo 11', 'echo; echo 1'):
+            with self.subTest(answer=answer):
+                self.reset()
+                self.put(self.ledger, 'file')
+                self.ledger.write_text(f'{self.other}\n')
+                before = self.shape(self.ledger)
+                (self.bin / 'stat').write_text(f'#!/bin/sh\nfor last; do :; done\n[ "$last" != {shlex.quote(str(self.ledger))} ] || {{ {answer}; exit; }}\nexec {real} "$@"\n')
+                (self.bin / 'stat').chmod(0o755)
+                result, out = self.run_out(str(self.proj))
+                (self.bin / 'stat').unlink()
+                self.assertEqual(result.returncode, 0, out)
+                self.assertEqual(self.shape(self.ledger), before)
+                self.assertEqual(out.count(notice), 1, out)
+        with self.subTest(case='a ledger of its own'):
+            self.reset()
+            self.put(self.ledger, 'file')
+            self.ledger.write_text(f'{self.other}\n')
+            result, out = self.run_out(str(self.proj))
+            self.assertEqual(result.returncode, 0, out)
+            self.assertEqual(self.ledger.read_text(), f'{self.other}\n{self.proj}\n')
+            self.assertNotIn(notice, out)
+
     def assert_reported_once(self, out):
         self.assertEqual(out.count(NOTICE.format(self.ledger)), 1, out)
         self.assertEqual([line for line in out.splitlines() if line.startswith('[FAIL]')],
@@ -1146,6 +1202,65 @@ class CleanBuildContextTests(OwnPlacesCase):
                 self.assertEqual(self.stages.exists(), bool(args), out)
                 for place in (self.stage,) if args else (self.stage, self.other, self.stages):
                     self.assert_said(self.DONE, place, out)
+
+    def locale_env(self, name):
+        """ロケール name を作って使う環境。作れなければ None。"""
+        place = self.root / 'locales'
+        place.mkdir(exist_ok=True)
+        if not shutil.which('localedef'):
+            return None
+        subprocess.run(['localedef', '-i', name, '-f', 'UTF-8', str(place / f'{name}.UTF-8')], capture_output=True)
+        return {'LOCPATH': str(place), 'LC_ALL': f'{name}.UTF-8'} if (place / f'{name}.UTF-8').is_dir() else None
+
+    def test_names_do_not_depend_on_the_locale(self):
+        # [a-z] のような範囲は、ロケールで当たる字が変わる（tr_TR では i が外れ、en_US では é が入る。#469）。
+        turkish, english = self.locale_env('tr_TR'), self.locale_env('en_US')
+        if not turkish or not english:
+            self.skipTest('ロケールを作れない')
+        every = self.stages / 'abcdefghijklmnopqrstuvwxyz0123456789_--12345678'
+        for env in (turkish, english):
+            with self.subTest(case='clean', locale=env['LC_ALL']):
+                self.reset()
+                for place in (every, self.stages / 'é-12345678'):
+                    self.directory(place)
+                    (place / 'packages.txt').write_text('')
+                out = self.clean(**env)
+                self.assertEqual([path.name for path in self.stages.iterdir()], ['é-12345678'], out)
+                self.assert_said(self.DONE, every, out)
+                self.assert_said(self.KEPT, self.stages, out)
+        result, out = self.run_out('-b', str(self.proj))
+        self.assertEqual(result.returncode, 0, out)
+        meta = (self.stage / 'github-meta.json').read_bytes()
+        (self.bin / 'curl').write_text('#!/bin/sh\nexit 7\n')
+        for env, name, code in ((turkish, 'i-12345678', 0), (english, 'é-12345678', 1)):
+            with self.subTest(case='snapshot', locale=env['LC_ALL']):
+                self.reset()
+                self.directory(self.stages / name)
+                (self.stages / name / 'github-meta.json').write_bytes(meta)
+                result, out = self.run_out('-b', str(self.proj), env_extra=env)
+                self.assertEqual(result.returncode, code, out)
+                self.assertEqual((self.stage / 'github-meta.json').exists(), code == 0)
+
+    def test_name_with_a_newline_stops_before_staging(self):
+        # 途中の改行は、プロジェクト名に残る。引数なしの --clean が見分けられない置き場を作らない（#467）。
+        target = self.proj.parent / 'alpha\nbeta'
+        target.mkdir()
+        place = self.stages / f'alpha\nbeta-{self.project_name(target)[-8:]}'
+        self.assertEqual(self.project_name(target), place.name)
+        for args in ((), ('-b',), ('--check',)):
+            with self.subTest(args=args):
+                self.reset()
+                result, out = self.run_out(*args, str(target))
+                self.assertEqual(result.returncode, 1, out)
+                self.assertEqual(out.count('ERROR: 対象のディレクトリの名前の途中に改行が在るので、起動できません'), 1, out)
+                self.assertFalse(self.stages.exists())
+                self.assert_no_containers()
+        with self.subTest(args='--clean'):    # 前の版が置いた材料は、消せるまま
+            self.directory(place)
+            (place / 'packages.txt').write_text('')
+            result, out = self.run_out('--clean', str(target))
+            self.assertEqual(result.returncode, 0, out)
+            self.assertFalse(place.exists())
 
     def unknown(self, base):
         """c3c が置かないものを base に置く。"""

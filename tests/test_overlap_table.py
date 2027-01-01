@@ -101,6 +101,7 @@ OTHER_GUARDS = {
     'guard_plugins_alias': '読むだけの別名のマウント先を決めるだけ', 'guard_asset_drift': 'イメージの中身の古さの検査',
     'guard_claude_project_image_support': 'イメージの対応の検査',
     'guard_approval_records': '承認の記録の種類の検査（場所を比べない）',
+    'guard_project_name': 'プロジェクト名に改行が残らないかの検査（場所を比べない）',
     'guard_build_context_overlap': 'ビルドの材料の置き場の中を指していないかの検査（片方向。test_every_bind_is_kept_out_of_the_build_context が見る）',
     'guard_build_context_dir': 'ビルドの材料の置き場の種類の検査（場所を比べない）'}
 

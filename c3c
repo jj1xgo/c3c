@@ -580,8 +580,8 @@ clean_all_build_contexts() {
   # 名前だけを 1 行ずつ受ける（この形の名前に、改行は入らない）。終わりの改行を落とさないよう番兵を付ける。成否は終了コードで見る。
   out=$(env LC_ALL=C find "$RUN_DIR/.build-context" -ignore_readdir_race -mindepth 1 -maxdepth 1 \
     -regextype posix-extended -regex '.*/[a-z0-9_-]{1,40}-[0-9a-f]{8}' -printf '%f\n' 2>/dev/null && printf .) || rc=1
-  # 消し始める前に、答えの全部を確かめる。
-  [[ "$out" =~ ^([a-z0-9_-]{1,40}-[0-9a-f]{8}$'\n')*\.$ ]] || rc=1
+  # 消し始める前に、答えの全部を確かめる。字は並べて書く（[a-z] のような範囲は、ロケールで当たる字が変わる。#469）。
+  [[ "$out" =~ ^([abcdefghijklmnopqrstuvwxyz0123456789_-]{1,40}-[0123456789abcdef]{8}$'\n')*\.$ ]] || rc=1
   [[ "$rc" == 0 ]] || out=""
   while [[ "$out" == *$'\n'* ]]; do
     name="${out%%$'\n'*}"; out="${out#*$'\n'}"
@@ -992,6 +992,8 @@ ledger_usable() {
 # （fail-soft）。成功時は無出力（通常起動の出力を変えないため）。
 # 改行を含むパスは記録しない（台帳は 1 行に 1 つのパス。割って書かない。#308）。判定は state directory
 # を作った後に置く（通常起動は台帳の記録で新しい state を作る）。
+# 追記と chmod は、在るファイルの実体を変える。リンクの数が 1 だと確かめられなければ、ほかの名前のファイルも変わりうるので、
+# 記録しない（#466）。
 record_project_in_ledger() {
   if ! mkdir -p "$CC_STATE_DIR" 2>/dev/null; then
     echo "WARNING: 起動台帳ディレクトリ $CC_STATE_DIR を作成できません。--check での一括診断に使う起動台帳への記録をスキップします。" >&2
@@ -1004,6 +1006,10 @@ record_project_in_ledger() {
   fi
   ledger_usable "WARNING: " "このプロジェクトを記録しません（引数なしの --check の対象になりません）" || return 0
   if [[ -f "$CC_LEDGER_FILE" ]] && grep -qxF -- "$WORKING_DIR" "$CC_LEDGER_FILE" 2>/dev/null; then
+    return 0
+  fi
+  if [[ -e "$CC_LEDGER_FILE" && "$(stat -c %h -- "$CC_LEDGER_FILE" 2>/dev/null && printf .)" != $'1\n.' ]]; then
+    print_guard_lines "WARNING: 起動台帳 $CC_LEDGER_FILE が、ほかのファイルとハードリンクでつながっているか、つながっていないことを確かめられません。このプロジェクトを記録しません（引数なしの --check の対象になりません）。取り除くと、次の起動で新しく作ります（中身を残すなら、別の名前へ写してから取り除き、写しをこの場所へ移します）。" >&2 || true
     return 0
   fi
   if ! printf '%s\n' "$WORKING_DIR" >> "$CC_LEDGER_FILE" 2>/dev/null; then
@@ -3821,13 +3827,21 @@ guard_checkout_files() {
   return 1
 }
 
+# 名前の途中の改行は、compute_project_name() の sed（行ごとに処理する）を通って PROJECT_NAME に残る。イメージの名前に使えず起動
+# できないので、引数なしの --clean が見分けられない置き場を作る前に止める。--clean <dir> は止めない（#467）。
+guard_project_name() {
+  [[ "$PROJECT_NAME" == *$'\n'* ]] || return 0
+  guard_fail "ERROR: 対象のディレクトリの名前の途中に改行が在るので、起動できません（プロジェクト名に改行が残り、イメージの名前に使えません）。ディレクトリの名前を変えてください。起動を中止します。"
+  return 1
+}
+
 # ビルドの材料の置き場の親（.build-context）が、symlink か、ディレクトリでなければ止める。先がどこか、先が在るかは比べない。
 # 入る権限が無くて、中の名前の種類を確かめられないときも止める。
 # 全プロジェクトに共通の場所なので、guard_approval_store() と同じく、--check では run_check_mode() の初めに 1 回呼ぶ
 # （check_one_project() では呼ばない）。
 guard_build_context_root() {
   if ! real_dir_or_absent "$RUN_DIR/.build-context"; then
-    guard_fail "ERROR: ビルドの材料の置き場（$RUN_DIR/.build-context）が symlink か、ディレクトリではありません。取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
+    guard_fail "ERROR: ビルドの材料の置き場（$RUN_DIR/.build-context）が symlink か、ディレクトリではありません。自分のファイルなら置き場の外へ移し、ほかは取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
     return 1
   fi
   names_visible "$RUN_DIR/.build-context" && return 0
@@ -3843,7 +3857,7 @@ guard_build_context_dir() {
   local path
   [[ ! -L "$RUN_DIR/.build-context" ]] || return 0
   if ! real_dir_or_absent "$BUILD_CONTEXT_DIR"; then
-    guard_fail "ERROR: ビルドの材料の置き場（$BUILD_CONTEXT_DIR）が symlink か、ディレクトリではありません。取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
+    guard_fail "ERROR: ビルドの材料の置き場（$BUILD_CONTEXT_DIR）が symlink か、ディレクトリではありません。自分のファイルなら置き場の外へ移し、ほかは取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
     return 1
   fi
   [[ -d "$BUILD_CONTEXT_DIR" ]] || return 0
@@ -3852,7 +3866,7 @@ guard_build_context_dir() {
     return 1
   fi
   if [[ -n "$path" ]]; then
-    guard_fail "ERROR: ビルドの材料の置き場の中の $path が、symlink などの、通常のファイルではないものです。取り除いてください（次のビルドで作り直します）。起動を中止します。"
+    guard_fail "ERROR: ビルドの材料の置き場の中の $path が、symlink などの、通常のファイルではないものです。中を確かめ、自分のファイルが在れば置き場の外へ移してから、取り除いてください（次のビルドで作り直します）。起動を中止します。"
     return 1
   fi
 }
@@ -4313,7 +4327,8 @@ stage_build_context() {
       continue
     fi
     # c3c が作る名前（compute_project_name()）のものだけを使う。ほかは --clean も残す、利用者が置いたもの（#378）。
-    [[ "${path##*/}" =~ ^[a-z0-9_-]{1,40}-[0-9a-f]{8}$ ]] || continue
+    # 字は並べて書く（範囲は、ロケールで当たる字が変わる。#469）。
+    [[ "${path##*/}" =~ ^[abcdefghijklmnopqrstuvwxyz0123456789_-]{1,40}-[0123456789abcdef]{8}$ ]] || continue
     path+=/github-meta.json
     [[ -f "$path" ]] || continue
     # 新しい順に差し込む。同じ時刻なら、ファイルのパスの順（ls -t と同じ。親の名前の順とは逆になることがある）
@@ -4485,6 +4500,7 @@ check_one_project() {
   guard_codex_dir_overlaps || true
   guard_mount_source_mids || true
   guard_approval_records || true
+  guard_project_name || true
   guard_build_context_overlap || true
   guard_build_context_dir || true
   prepare_claude_config_ro || true
@@ -4942,6 +4958,7 @@ guard_codex_dir_overlaps
 guard_mount_source_mids
 guard_approval_store
 guard_approval_records
+guard_project_name
 guard_build_context_root
 guard_build_context_overlap
 guard_build_context_dir

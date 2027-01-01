@@ -769,7 +769,9 @@ class LinkedInputTests(ConfigCase):
             self.new.symlink_to(staged)
             before = self.staged_bytes()
             self.state = {'image_exists': False}
-            self.assert_not_staged(self.run_c3c('-b', str(self.proj)), self.new / 'packages.txt')
+            result = self.run_c3c('-b', str(self.proj))
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn(f'ERROR: 設定ディレクトリ（{self.new}）の実体（{staged}）が、c3c のビルドの材料の置き場', result.stderr)
             after = self.staged_bytes()
             self.assertEqual({key: after[key] for key in before}, before)
 

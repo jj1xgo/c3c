@@ -131,7 +131,7 @@ os.execv(os.environ['REAL_TIMEOUT'], ['timeout', *args])
                         TEST_URL=f'http://127.0.0.1:{self.server.server_port}/',
                         no_proxy='*', NO_PROXY='*')
         self.run_dir = self.root / 'run'
-        self.stage = self.run_dir / '.build-context' / 'current'
+        self.stage = self.run_dir / '.build-context' / 'current-12345678'
         self.stage.mkdir(parents=True)
         for file in ('entrypoint.sh', 'init-firewall.sh', 'ipv6-firewall.py', 'firewall-refresh.py',
                      'claude-project-audit.py', 'codex-launcher.sh', 'git-askpass.sh', 'validate-build-input.sh', 'install-apt-sources.sh', 'check-boundary-files.sh',
@@ -144,7 +144,7 @@ os.execv(os.environ['REAL_TIMEOUT'], ['timeout', *args])
             self.stage = self.root / 'build-stage'
             self.stage.mkdir(exist_ok=True)
         if cache:
-            dest = self.stage if cache == 'current' else self.run_dir / '.build-context' / 'other'
+            dest = self.stage if cache == 'current' else self.run_dir / '.build-context' / 'other-12345678'
             dest.mkdir(exist_ok=True)
             (dest / 'github-meta.json').write_bytes(META + b'\n')
         self.env.update(RUN_DIR=str(self.run_dir), SCRIPT_DIR=str(self.run_dir),
@@ -235,8 +235,8 @@ os.execv(os.environ['REAL_TIMEOUT'], ['timeout', *args])
                 self.assertEqual((self.stage / 'github-meta.json').read_bytes(), META + b'\n')
 
     def test_broken_own_snapshot_is_skipped_for_sibling(self):
-        self.write_snapshot('current', WEAK + b'\n')
-        self.write_snapshot('other', META + b'\n')
+        self.write_snapshot('current-12345678', WEAK + b'\n')
+        self.write_snapshot('other-12345678', META + b'\n')
         result = self.run_meta('launcher', 'invalid')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('は検証に通らないため使いません', result.stderr)
@@ -248,10 +248,10 @@ os.execv(os.environ['REAL_TIMEOUT'], ['timeout', *args])
             with self.subTest(kind=kind):
                 # 前の回の cp が置いた正しいファイルが候補に入ると、崩れた候補を
                 # 飛ばす処理を通らずに当たってしまうので、回ごとに消す。
-                (self.run_dir / '.build-context' / 'current' / 'github-meta.json').unlink(missing_ok=True)
+                (self.run_dir / '.build-context' / 'current-12345678' / 'github-meta.json').unlink(missing_ok=True)
                 (self.root / 'build-stage' / 'github-meta.json').unlink(missing_ok=True)
-                self.write_snapshot('newer', WEAK + b'\n', time.time() + 100)
-                self.write_snapshot('older', older, time.time() - 100)
+                self.write_snapshot('newer-12345678', WEAK + b'\n', time.time() + 100)
+                self.write_snapshot('older-12345678', older, time.time() - 100)
                 result = self.run_meta(kind, 'invalid')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('は検証に通らないため使いません', result.stderr)
@@ -260,8 +260,8 @@ os.execv(os.environ['REAL_TIMEOUT'], ['timeout', *args])
     def test_all_snapshots_broken_fails(self):
         for kind, rc in (('launcher', 1), ('build', 77)):
             with self.subTest(kind=kind):
-                own = self.write_snapshot('current', WEAK + b'\n')
-                self.write_snapshot('other', b'not json\n')
+                own = self.write_snapshot('current-12345678', WEAK + b'\n')
+                self.write_snapshot('other-12345678', b'not json\n')
                 result = self.run_meta(kind, 'invalid')
                 self.assertEqual(result.returncode, rc, result.stderr)
                 self.assertIn('ERROR:', result.stderr)
@@ -281,7 +281,7 @@ exec "$REAL_CP" "$@"
         self.env['REAL_CP'] = shutil.which('cp')
         for kind in ('launcher', 'build'):
             with self.subTest(kind=kind):
-                (self.run_dir / '.build-context' / 'current' / 'github-meta.json').unlink(missing_ok=True)
+                (self.run_dir / '.build-context' / 'current-12345678' / 'github-meta.json').unlink(missing_ok=True)
                 result = self.run_meta(kind, 'invalid', 'sibling')
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertIn('書き込めません（テスト）', result.stderr)

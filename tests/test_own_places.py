@@ -1242,20 +1242,24 @@ class CleanBuildContextTests(OwnPlacesCase):
                 self.assertEqual((self.stage / 'github-meta.json').exists(), code == 0)
 
     def test_name_with_a_newline_stops_before_staging(self):
-        # 途中の改行は、プロジェクト名に残る。引数なしの --clean が見分けられない置き場を作らない（#467）。
-        target = self.proj.parent / 'alpha\nbeta'
+        # 終わり以外の改行（途中と初め）は、プロジェクト名に残る。引数なしの --clean が見分けられない置き場を作らない（#467）。
+        for name in ('alpha\nbeta', '\nalpha'):
+            self.check_name_with_a_newline(name)
+
+    def check_name_with_a_newline(self, name):
+        target = self.proj.parent / name
         target.mkdir()
-        place = self.stages / f'alpha\nbeta-{self.project_name(target)[-8:]}'
+        place = self.stages / f'{name}-{self.project_name(target)[-8:]}'
         self.assertEqual(self.project_name(target), place.name)
         for args in ((), ('-b',), ('--check',)):
-            with self.subTest(args=args):
+            with self.subTest(name=name, args=args):
                 self.reset()
                 result, out = self.run_out(*args, str(target))
                 self.assertEqual(result.returncode, 1, out)
-                self.assertEqual(out.count('ERROR: 対象のディレクトリの名前の途中に改行が在るので、起動できません'), 1, out)
+                self.assertEqual(out.count('ERROR: 対象のディレクトリの名前に、終わり以外の改行が在るので、起動できません'), 1, out)
                 self.assertFalse(self.stages.exists())
                 self.assert_no_containers()
-        with self.subTest(args='--clean'):    # 前の版が置いた材料は、消せるまま
+        with self.subTest(name=name, args='--clean'):    # 前の版が置いた材料は、消せるまま
             self.directory(place)
             (place / 'packages.txt').write_text('')
             result, out = self.run_out('--clean', str(target))

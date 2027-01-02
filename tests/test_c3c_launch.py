@@ -105,7 +105,7 @@ def rewrite_launcher():
         handle.write(data[:cut] + b'# rewritten while running\\n' * 20 + data[cut:])
 def change_source(when):
     # #358: c3c の検査の後（ビルドか検査用コンテナの間）に、つなぐ場所を変える。replacement があれば同じ場所へ mv で
-    # 置き直し、other があれば元を別の名前に移して、その場所を other への symlink にする。
+    # 置き直し、other があれば元を別の名前に移して、その場所を other への symlink にする。どちらも無ければ、移すだけ。
     spec = state.get('change_source')
     if not spec or spec['when'] != when:
         return
@@ -116,7 +116,8 @@ def change_source(when):
         os.replace(spec['replacement'], spec['path'])
     else:
         os.rename(spec['path'], spec['path'] + '.moved')
-        os.symlink(spec['other'], spec['path'])
+        if 'other' in spec:
+            os.symlink(spec['other'], spec['path'])
 head = ' '.join(args[:2])
 if head == 'images --all':
     print('[]')
@@ -1544,7 +1545,7 @@ class MountSourceRuleTests(LaunchCase):
         """--clean が消すもの（ビルドの文脈）を置く。止まったときに残っていることを見るため。"""
         context = self.runner / '.build-context' / self.project_name()
         context.mkdir(parents=True)
-        (context / 'stale.txt').write_text('stale\n')
+        (context / 'packages.txt').write_text('stale\n')
 
     def test_bad_home_stops_every_mode(self):
         self.make_cleanable()
@@ -1719,17 +1720,15 @@ class MountSourceRuleTests(LaunchCase):
         self.assertEqual([p for p in store.rglob('*') if not p.is_dir()], [])
 
     def test_source_removed_after_the_check_stops(self):
-        # 前の版がビルドの文脈に残したファイルは、検査の後に c3c 自身が消す。
-        stale = self.runner / '.build-context' / self.project_name() / 'copilot-version.txt'
-        for key in ('EXTRA_MOUNT', 'GITCONFIG_FILE'):
+        for key in MOUNT_RULE_KEYS:
             with self.subTest(key=key):
-                stale.parent.mkdir(parents=True, exist_ok=True)
-                stale.write_text('stale\n')
-                self.write_env(**{key: stale})
+                target = self.make(self.root / f'removed-{key}', key)
+                self.state['change_source'] = {'when': 'build', 'path': str(target)}
+                self.write_env(**{key: target})
                 result = self.run_c3c('-b', str(self.proj))
                 self.assert_changed_after_check(result, key)
                 self.assertEqual(self.compose_calls('run'), [])
-                self.assertFalse(stale.exists())
+                self.assertFalse(os.path.lexists(target))
 
     def change_during(self, key, when):
         base = self.root / f'during-{key}-{when}-{time.monotonic_ns()}'

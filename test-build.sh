@@ -1925,7 +1925,7 @@ SHIM
     mkdir -p "$home/.local/state/c3c/mcp-approvals"
     printf '承認記録\n' > "$home/.local/state/c3c/mcp-approvals/$launched_name"
     printf '保護する別プロジェクト\n' > "$home/.local/state/c3c/mcp-approvals/other"
-    printf 'ビルドの残骸\n' > "${SCRIPT_DIR}/.build-context/$launched_name/seed"
+    printf 'ビルドの残骸\n' > "${SCRIPT_DIR}/.build-context/$launched_name/packages.txt"
     rmdir "$root/parent/$kind project"
     [[ "$kind" != absolute && "$kind" != symlink ]] || rmdir "$root/parent"
     rm -f "$home/podman-args"

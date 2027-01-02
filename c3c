@@ -537,6 +537,108 @@ readonly CC_STATE_DIR CC_LEGACY_STATE_DIR CC_STATE_NOTICE CC_LEDGER_FILE
 # すべての関数をトップレベル実行文（下の dispatch セクション）より前に集約する）
 # ============================================================
 
+# プロジェクトのビルドの材料の置き場（$1）から、c3c が置く名前のものだけを消す（#378）。利用者が置いたものを巻き込まない
+# ため、rm -rf は使わない。同じ名前のディレクトリも、c3c が置いたものではないので残す。空になれば置き場も消し、残れば理由を
+# 分けて知らせる。置き場が symlink なら、辿らずにリンクだけを外す。消えたか、知らないものだけが残ったと確かめられなければ rc 1、
+# ほかは rc 0。
+# stage_build_context() が置く名前を足したら、ここにも足す。名前をやめても、前の版が置いたものを消すので、外さない
+# （tests/test_own_places.py が、-b の後の --clean で置き場が無くなることを見る）。
+clean_build_context() {
+  # 値を受け取れなければ、別の場所を消さないように、何もせずに終わる（起動の前に同じ名前が読み取り専用のとき）。
+  local path="$1" name out rc=0 || { echo "ビルドの材料の置き場を消せないので、スキップします: $1"; return 1; }
+  echo "ステージング済みビルドコンテキストを削除します: $path"
+  place_kind "${path%/*}"
+  case "$out" in
+    directory) place_kind "$path" ;;
+    missing | file) out=missing ;;    # 親が無いか、ディレクトリでなければ、中のものも無い
+    *) out="" ;;
+  esac
+  [[ "$out" == directory ]] || { finish_place "$out" "$path"; return; }
+  # 2 行目は、前の版だけが置いた名前。
+  for name in allowed-domains.txt allowed-ports.txt apt-sources.txt check-boundary-files.sh claude-project-audit.py codex-launcher.sh codex-version.txt entrypoint.sh firewall-refresh.py git-askpass.sh github-meta.json init-firewall.sh install-apt-sources.sh ipv6-firewall.py node-version.txt packages.txt requirements.txt validate-build-input.sh \
+    codex-mcp-audit.py copilot-bwrap-shim.sh copilot-launcher.sh copilot-settings.json copilot-version.txt; do
+    # -r の無い rm は、ディレクトリを消さずに失敗する。
+    rm -f -- "$path/$name" 2>/dev/null || { place_kind "$path/$name"; [[ "$out" == directory ]]; } || rc=1
+  done
+  # stage_build_context() の mktemp の一時ファイル（途中で止められると残る）。C ロケールにするのは、かなや漢字を
+  # 英数字と読ませないため（env で渡すのは、LC_ALL が読み取り専用でも止まらないため）。
+  env LC_ALL=C find "$path" -ignore_readdir_race -mindepth 1 -maxdepth 1 ! -type d -name 'github-meta.[[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]]' -exec rm -f -- '{}' + 2>/dev/null || rc=1
+  remove_empty_place "$path" "$rc"
+}
+
+# 引数なしの --clean で、ビルドの材料の置き場の全部に clean_build_context() と同じことをする。見るのは、名前が
+# compute_project_name() の作る形のものだけ。一覧の find が失敗するか、形の違う答えが混じれば、1 つも消さない。置き場自身が
+# symlink なら、辿らずにリンクだけを外す。常に rc 0（clean_all() は、ここで消せなくても、ほかの清掃を続ける）。
+clean_all_build_contexts() {
+  local name out rc=0 || { echo "ビルドの材料の置き場を消せないので、スキップします: $RUN_DIR/.build-context"; return 0; }
+  place_kind "$RUN_DIR/.build-context"
+  if [[ "$out" != directory ]]; then
+    echo "ビルドの材料の置き場を削除します: $RUN_DIR/.build-context"
+    finish_place "$out" "$RUN_DIR/.build-context" || true
+    return 0
+  fi
+  # 名前だけを 1 行ずつ受ける（この形の名前に、改行は入らない）。終わりの改行を落とさないよう番兵を付ける。成否は終了コードで見る。
+  out=$(env LC_ALL=C find "$RUN_DIR/.build-context" -ignore_readdir_race -mindepth 1 -maxdepth 1 \
+    -regextype posix-extended -regex '.*/[a-z0-9_-]{1,40}-[0-9a-f]{8}' -printf '%f\n' 2>/dev/null && printf .) || rc=1
+  # 消し始める前に、答えの全部を確かめる。字は並べて書く（[a-z] のような範囲は、ロケールで当たる字が変わる。#469）。
+  [[ "$out" =~ ^([abcdefghijklmnopqrstuvwxyz0123456789_-]{1,40}-[0123456789abcdef]{8}$'\n')*\.$ ]] || rc=1
+  [[ "$rc" == 0 ]] || out=""
+  while [[ "$out" == *$'\n'* ]]; do
+    name="${out%%$'\n'*}"; out="${out#*$'\n'}"
+    clean_build_context "$RUN_DIR/.build-context/$name" || rc=1
+  done
+  echo "ビルドの材料の置き場を削除します: $RUN_DIR/.build-context"
+  remove_empty_place "$RUN_DIR/.build-context" "$rc" || true
+  return 0
+}
+
+# $1 の種類（directory・link・file・missing）を、呼んだ側の local の out に入れる。親の一覧を find に読ませ、終了コードと決まった
+# 字だけで決める（診断の文は読まない。[[ -e ]] などは、見えないことと無いことを分けない）。「無い」は、一覧を終わりまで読めて、その
+# 名前が無かったときだけ。読めないか、ほかの種類か、違う字なら、空にする。消しに行く 2 つ（directory・link）は、リンクかどうかが bash
+# から見ても同じときだけ入れる（取り違えると、利用者のファイルか、リンクの先のものを消すため）。$1 の終わりの名前に、find の模様の字を
+# 入れない（今の使い手の名前は、英数字・点・_・- だけ）。初めの点は親自身の分で、答えが空なら、読めたことにしないため。受ける側が
+# 途中で終われば、届いた字は見ない。種類を標準出力に出さないのは、呼んだ側の $(…) だけが途中で終わると、清掃の全体が止まるため。常に rc 0。
+place_kind() {
+  out=$(find "${1%/*}/." -maxdepth 1 \( -name . -printf . -o -name "${1##*/}" -printf %y \) 2>/dev/null; printf ':%s' "$?") || out=""
+  case "$out" in
+    .d:0) out="directory"; [[ ! -L "$1" ]] || out="" ;;
+    .l:0) out="link"; [[ -L "$1" ]] || out="" ;;
+    .f:0) out="file" ;;
+    .:0) out="missing" ;;
+    *) out="" ;;
+  esac
+  return 0
+}
+
+# ディレクトリでない置き場 $2 を、place_kind() の答え $1 のとおりに片付けて、知らせる。リンクは、辿らずにそれだけを外す。種類が
+# 分からなければ、残ったとも消えたとも言い切らずに、場所を知らせる。外せないか、分からなければ rc 1、ほかは rc 0。
+finish_place() {
+  case "$1" in
+    link)
+      if rm -f -- "$2" 2>/dev/null; then echo "削除しました。"; return 0; fi
+      echo "symlink を消せないので、スキップします: $2" ;;
+    missing) echo "見つからないのでスキップします。"; return 0 ;;
+    file) echo "c3c が置いたものではないものが在るので、残しました: $2（中を確かめ、要らなければ取り除いてください）"; return 0 ;;
+    *) echo "消せないものが在るか、消えたことを確かめられません: $2（残っていれば、権限と中を確かめ、自分のファイルが在れば置き場の外へ移してから、取り除いてください）" ;;
+  esac
+  return 1
+}
+
+# ディレクトリの置き場 $1 が空なら消す。「削除しました」は、rmdir が成功したときだけ言う。$2 = 中のものを消せなかったか、確かめられ
+# なかったなら 1（消しに行かない）。戻り値は finish_place() と同じ。
+remove_empty_place() {
+  local out || return 1
+  if [[ "$2" == 0 ]]; then
+    if rmdir -- "$1" 2>/dev/null; then echo "削除しました。"; return 0; fi
+    # 中にまだ在ると分かったときだけ、知らないものと言う。出力の後に終了コードを付けて、終わりまで受け、成功で x だけのときに限る。
+    if out=$(find "$1" -mindepth 1 -maxdepth 1 -printf x -quit 2>/dev/null; printf %s "$?") && [[ "$out" == x0 ]]; then
+      finish_place file "$1"
+      return
+    fi
+  fi
+  finish_place "" "$1"
+}
+
 # 実在するプロジェクトイメージ（localhost/<project>_claude-auth-workspace）から
 # <project> を逆算し、イメージ・ネットワーク・ビルドコンテキストをまとめて削除する。
 # 旧製品名の共有イメージ（localhost/<旧名>_claude-auth-workspace）も同じパターンで拾う。
@@ -553,8 +655,7 @@ clean_all() {
     podman network rm "${project}_default" 2>/dev/null && echo "削除しました。" || echo "ネットワークがないのでスキップします。"
   done < <(podman images --format '{{.Repository}}' 2>/dev/null | grep -E '^localhost/.+_claude-auth-workspace$' || true)
   [[ $found -eq 1 ]] || echo "c3c のイメージが見つからないため、イメージ・ネットワークの削除をスキップします。"
-  echo "ステージング済みビルドコンテキストを削除します: $RUN_DIR/.build-context"
-  rm -rf "$RUN_DIR/.build-context" && echo "削除しました。" || echo "見つからないのでスキップします。"
+  clean_all_build_contexts
   local approval_store="$CC_STATE_DIR/mcp-approvals"
   echo "MCP 承認記録を削除します: $approval_store"
   rm -rf "$approval_store" && echo "削除しました。" || echo "見つからないのでスキップします。"
@@ -602,11 +703,11 @@ clean_project() {
   podman rmi "$IMAGE_NAME" 2>/dev/null && echo "削除しました。" || echo "イメージがないのでスキップします。"
   echo "ネットワークを削除します: ${PROJECT_NAME}_default"
   podman network rm "${PROJECT_NAME}_default" 2>/dev/null && echo "削除しました。" || echo "ネットワークがないのでスキップします。"
-  echo "ステージング済みビルドコンテキストを削除します: $BUILD_CONTEXT_DIR"
   if [[ -L "${BUILD_CONTEXT_DIR%/*}" ]]; then
+    echo "ステージング済みビルドコンテキストを削除します: $BUILD_CONTEXT_DIR"
     echo "置き場（${BUILD_CONTEXT_DIR%/*}）が symlink なので、辿らずにスキップします。symlink を取り除いてください。"
   else
-    rm -rf "$BUILD_CONTEXT_DIR" && echo "削除しました。" || echo "見つからないのでスキップします。"
+    clean_build_context "$BUILD_CONTEXT_DIR" || true
   fi
   # 承認の記録の置き場（mcp-approvals、mcp-approvals/claude-project）は clean_state_entry() で symlink を辿らずに入って消す（#284）。
   clean_state_entry "MCP 承認記録" "$MCP_APPROVAL_RECORD" file "$PROJECT_NAME" mcp-approvals
@@ -891,6 +992,8 @@ ledger_usable() {
 # （fail-soft）。成功時は無出力（通常起動の出力を変えないため）。
 # 改行を含むパスは記録しない（台帳は 1 行に 1 つのパス。割って書かない。#308）。判定は state directory
 # を作った後に置く（通常起動は台帳の記録で新しい state を作る）。
+# 追記と chmod は、在るファイルの実体を変える。リンクの数が 1 だと確かめられなければ、ほかの名前のファイルも変わりうるので、
+# 記録しない（#466）。数は、照会が成功し、答えを終わりまで受け取れたときだけ信じる（終了コードを、答えの後に付けて見る）。
 record_project_in_ledger() {
   if ! mkdir -p "$CC_STATE_DIR" 2>/dev/null; then
     echo "WARNING: 起動台帳ディレクトリ $CC_STATE_DIR を作成できません。--check での一括診断に使う起動台帳への記録をスキップします。" >&2
@@ -903,6 +1006,11 @@ record_project_in_ledger() {
   fi
   ledger_usable "WARNING: " "このプロジェクトを記録しません（引数なしの --check の対象になりません）" || return 0
   if [[ -f "$CC_LEDGER_FILE" ]] && grep -qxF -- "$WORKING_DIR" "$CC_LEDGER_FILE" 2>/dev/null; then
+    return 0
+  fi
+  if [[ -e "$CC_LEDGER_FILE" ]] &&
+     { ! local out || ! out=$(stat -c %h -- "$CC_LEDGER_FILE" 2>/dev/null; printf ':%s' "$?") || [[ "$out" != $'1\n:0' ]]; }; then
+    print_guard_lines "WARNING: 起動台帳 $CC_LEDGER_FILE が、ほかのファイルとハードリンクでつながっているか、つながっていないことを確かめられません。このプロジェクトを記録しません（引数なしの --check の対象になりません）。取り除くと、次の起動で新しく作ります（中身を残すなら、別の名前へ写してから取り除き、写しをこの場所へ移します）。" >&2 || true
     return 0
   fi
   if ! printf '%s\n' "$WORKING_DIR" >> "$CC_LEDGER_FILE" 2>/dev/null; then
@@ -2470,8 +2578,9 @@ home_mount_forms() {
   # 末尾の改行を落とさないよう番兵を付ける（#112）。realpath は 1 行を出して改行で終える。
   spelled=$(realpath -ms -- "$path" && printf .) || return 3
   real=$(realpath -m -- "$path" && printf .) || return 3
+  # 成功でも、答えが空か、行の終わりが無いか、絶対パスでなければ、答えとして使わない（下の readlink も、絶対パスのほかは同じ）。
+  [[ "$spelled" == /*$'\n.' && "$real" == /*$'\n.' ]] || return 3
   spelled="${spelled%$'\n.'}"; real="${real%$'\n.'}"
-  [[ -n "$spelled" && -n "$real" ]] || return 3
   _hm_forms+=("$spelled")
   rest="${path#/}"
   while [[ -n "$rest" ]]; do
@@ -2488,8 +2597,8 @@ home_mount_forms() {
       _hm_mids+=("$link")
       (( ++hops <= 40 )) || return 3
       target=$(readlink -- "$link" && printf .) || return 3
+      [[ "$target" == ?*$'\n.' ]] || return 3
       target="${target%$'\n.'}"
-      [[ -n "$target" ]] || return 3
       [[ "$target" == /* ]] && resolved=""
       rest="$target/$rest"
       continue
@@ -3638,10 +3747,15 @@ real_dir_or_absent() {
 # 在っても -L・-e・-d が全部偽になり、「まだ無い」と区別できないので rc 1。$1/. を開けないときは、stat の理由で分ける。
 # 無い・途中がディレクトリでない・symlink がループしている、なら中に名前は無いので rc 0。ほかの理由は、どれも rc 1。
 names_visible() {
-  local out
-  out=$(LC_ALL=C stat -L -- "$1/." 2>&1) && return 0
+  local out || return 1
+  # 標準エラーだけを、終わりの改行を落とさないよう、終了コードを後に付けて受ける。1 行で、1 で終わったときだけ、文を見る。
+  # 受ける側が途中で終われば、届いた字は見ない（文の終わりを、終了コードと読むため）。付け替えの順は変えない: 2>&1 を先にすると、
+  # /dev/null を開けないときの bash の文を、stat の文と読む。env で渡すのは、LC_ALL が読み取り専用でも、文を C ロケールにするため。
+  out=$(env LC_ALL=C stat -L -- "$1/." 3>&1 >/dev/null 2>&3; printf ':%s' "$?") || return 1
+  [[ "$out" != *:0 ]] || return 0
+  [[ "$out" != *$'\n'*$'\n'* ]] || return 1
   case "$out" in
-    *": No such file or directory" | *": Not a directory" | *": Too many levels of symbolic links") return 0 ;;
+    *": No such file or directory"$'\n:1' | *": Not a directory"$'\n:1' | *": Too many levels of symbolic links"$'\n:1') return 0 ;;
   esac
   return 1
 }
@@ -3714,13 +3828,22 @@ guard_checkout_files() {
   return 1
 }
 
+# 名前の途中か初めの改行は、多くは compute_project_name() の sed（行ごとに処理する）を通って PROJECT_NAME に残る（前後の字が落ちるか、
+# 長さで切られて、残らないこともある。そのときは止めない）。残れば、イメージの名前に使えず起動できないので、引数なしの --clean が
+# 見分けられない置き場を作る前に止める。--clean <dir> は止めない（#467）。
+guard_project_name() {
+  [[ "$PROJECT_NAME" == *$'\n'* ]] || return 0
+  guard_fail "ERROR: 対象のディレクトリの名前に、終わり以外の改行が在るので、起動できません（プロジェクト名に改行が残り、イメージの名前に使えません）。ディレクトリの名前を変えてください。起動を中止します。"
+  return 1
+}
+
 # ビルドの材料の置き場の親（.build-context）が、symlink か、ディレクトリでなければ止める。先がどこか、先が在るかは比べない。
 # 入る権限が無くて、中の名前の種類を確かめられないときも止める。
 # 全プロジェクトに共通の場所なので、guard_approval_store() と同じく、--check では run_check_mode() の初めに 1 回呼ぶ
 # （check_one_project() では呼ばない）。
 guard_build_context_root() {
   if ! real_dir_or_absent "$RUN_DIR/.build-context"; then
-    guard_fail "ERROR: ビルドの材料の置き場（$RUN_DIR/.build-context）が symlink か、ディレクトリではありません。取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
+    guard_fail "ERROR: ビルドの材料の置き場（$RUN_DIR/.build-context）が symlink か、ディレクトリではありません。自分のファイルなら置き場の外へ移し、ほかは取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
     return 1
   fi
   names_visible "$RUN_DIR/.build-context" && return 0
@@ -3736,7 +3859,7 @@ guard_build_context_dir() {
   local path
   [[ ! -L "$RUN_DIR/.build-context" ]] || return 0
   if ! real_dir_or_absent "$BUILD_CONTEXT_DIR"; then
-    guard_fail "ERROR: ビルドの材料の置き場（$BUILD_CONTEXT_DIR）が symlink か、ディレクトリではありません。取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
+    guard_fail "ERROR: ビルドの材料の置き場（$BUILD_CONTEXT_DIR）が symlink か、ディレクトリではありません。自分のファイルなら置き場の外へ移し、ほかは取り除いてください（次のビルドで作り直します。別のディスクに置きたいときは、c3c の checkout ごと移します）。起動を中止します。"
     return 1
   fi
   [[ -d "$BUILD_CONTEXT_DIR" ]] || return 0
@@ -3745,9 +3868,84 @@ guard_build_context_dir() {
     return 1
   fi
   if [[ -n "$path" ]]; then
-    guard_fail "ERROR: ビルドの材料の置き場の中の $path が、symlink などの、通常のファイルではないものです。取り除いてください（次のビルドで作り直します）。起動を中止します。"
+    guard_fail "ERROR: ビルドの材料の置き場の中の $path が、symlink などの、通常のファイルではないものです。中を確かめ、自分のファイルが在れば置き場の外へ移してから、取り除いてください（次のビルドで作り直します）。起動を中止します。"
     return 1
   fi
+}
+
+# c3c が自分で書く場所（state ディレクトリと、一時ファイルの TMPDIR・/tmp）の実体が、ビルドの材料の置き場（.build-context）
+# 自身か、その中なら止める（#378）。置き場に書かないはずの --check と、止まるはずの起動が、そこに書く。--clean は、置き場に
+# 残した利用者のものを、続く state の清掃で消す。何かを書くか消すより前に、全部のモードで、dispatch の初めに 1 回呼ぶ
+# （--check でもここで終わる）。TMPDIR が相対パスなら、使う所ごとに起点が変わるので止める。置き場自身が symlink でも、先の
+# 実体と比べる。どれかを解決できなければ、比べたことにせずに止める（ループのときも、道具が落ちたときも。どちらかを見分けない）。
+guard_own_places_apart() {
+  local item path label ||
+    guard_fail "ERROR: c3c が使う場所がビルドの材料の置き場の中に無いかを調べられません。中止します。" || return 1
+  local -a _hm_forms=() _hm_mids=() own=() ||
+    guard_fail "ERROR: c3c が使う場所がビルドの材料の置き場の中に無いかを調べられません。中止します。" || return 1
+  # ほかの変数を指すもの（declare -n）は、先の値が子に渡らないので止める。値より先に見るのは、読むと、添字の式を評価することがあるため。
+  # 指す先の無いもの（declare -n TMPDIR だけ）は、指定が無いのと同じで、ここも子も /tmp を使うので、止めない（-R は偽になる）。
+  [[ ! -R TMPDIR ]] ||
+    guard_fail "ERROR: TMPDIR（declare -n で、ほかの変数を指すもの）は使えません。それを外し、絶対パスを入れた普通の環境変数で指定してください。何も変えずに中止します。" || return 1
+  [[ -z "${TMPDIR:-}" || "$TMPDIR" == /* ]] ||
+    guard_fail "ERROR: TMPDIR（$TMPDIR）が相対パスです。絶対パスで指定するか、/tmp でよければ指定を外してください。何も変えずに中止します。" || return 1
+  home_mount_forms "$RUN_DIR/.build-context" ||
+    guard_fail "ERROR: ビルドの材料の置き場（$RUN_DIR/.build-context）のパスを解決できません。symlink のループなら、取り除いてください（次のビルドで作り直します）。何も変えずに中止します。" || return 1
+  own=("${_hm_forms[-1]}")
+  for item in "記録の置き場|$CC_STATE_DIR" "TMPDIR|${TMPDIR:-/tmp}" "一時ファイルの置き場|/tmp"; do
+    label="${item%%|*}"; path="${item#*|}"
+    _hm_forms=()
+    home_mount_forms "$path" ||
+      guard_fail "ERROR: $label（$path）のパスを解決できず（symlink のループなど）、ビルドの材料の置き場の中に無いかを調べられません。中止します。" || return 1
+    home_mount_contains "${own[0]}" "${_hm_forms[-1]}" || continue
+    guard_fail "ERROR: $label（$path）の実体（${_hm_forms[-1]}）が、c3c のビルドの材料の置き場（${own[0]}）か、その中です。c3c が自分で書く場所は、置き場の外に置いてください。何も変えずに中止します。" || return 1
+  done
+}
+
+# コンテナにつなぐ場所と、ホストで読む c3c の設定の実体が、ビルドの材料の置き場（.build-context）自身か、その中なら止める
+# （#378）。c3c は置き場の中を上書きし、--clean で消す。書き込みでつなぐと、コンテナから次のビルドの材料を変えられる。
+# 置き場を含む側（checkout 全体など）は、c3c 自身の開発で使うので止めない。CODEX_DIR と HOME_MOUNT は、checkout との
+# 重なりとして guard_codex_dir_overlaps() と guard_home_mounts() が止める。つなぐ場所を足したら、ここにも足す
+# （tests/test_overlap_table.py が compose の bind と照らす）。両モードで、置き場に書く前、置き場の中の種類を見る
+# guard_build_context_dir() の前に呼ぶ（先に、原因の設定を知らせる）。検査を通らなかった設定は見ない（同じ失敗を
+# 繰り返さない）。置き場自身が symlink なら、guard_build_context_root() が知らせる。
+guard_build_context_overlap() {
+  local item path label source rc=0 ||
+    guard_fail "ERROR: 設定がビルドの材料の置き場の中を指していないかを調べられません。起動を中止します。" || return 1
+  local -a _hm_forms=() _hm_mids=() own=() ||
+    guard_fail "ERROR: 設定がビルドの材料の置き場の中を指していないかを調べられません。起動を中止します。" || return 1
+  [[ ! -L "$RUN_DIR/.build-context" ]] || return 0
+  home_mount_forms "$RUN_DIR/.build-context" ||
+    guard_fail "ERROR: ビルドの材料の置き場（$RUN_DIR/.build-context）のパスを解決できません。起動を中止します。" || return 1
+  own=("${_hm_forms[-1]}")
+  # 表示名|実体の入った変数。source は、知らせた作業ディレクトリか .c3c の実体（その中の .c3c・.c3c/env は重ねて知らせない）。
+  source=""
+  for item in "GITCONFIG_FILE|C3C_GITCONFIG_SOURCE" "SECRETS_DIR|SECRETS_DIR" "EXTRA_MOUNT|EXTRA_MOUNT" \
+              "SHARED_MOUNT|SHARED_MOUNT" "AGENTS_DIR|AGENTS_DIR" "HOME_MOUNT_RO|C3C_HOME_MOUNT_RO_SOURCE" \
+              "作業ディレクトリ|WORKING_DIR" "設定ディレクトリ|PROJECT_CONF_DIR" "設定ファイル|PROJECT_CONF_DIR" \
+              "基点の .claude|CLAUDE_CONFIG_BASE_REAL" "基点の .claude.json|CLAUDE_CONFIG_BASE_REAL"; do
+    label="${item%%|*}"; path="${item#*|}"; path="${!path:-}"
+    [[ -n "$path" ]] || continue
+    case "$label" in
+      GITCONFIG_FILE | SECRETS_DIR | EXTRA_MOUNT | SHARED_MOUNT | AGENTS_DIR) [[ -n "${GUARD_PASSED[$label]:-}" ]] || continue ;;
+      # 先がまだ無い symlink は、ビルドが先を作ると次の起動で読まれるので、在るかによらず見る。
+      設定ファイル) path+=/env ;;
+      "基点の .claude") path+=/.claude ;;
+      "基点の .claude.json") [[ -n "${GUARD_PASSED[CLAUDE_JSON]:-}" ]] || continue; path+=/.claude.json ;;
+    esac
+    _hm_forms=()
+    if ! home_mount_forms "$path"; then
+      guard_fail "ERROR: $label（$path）のパスを解決できず（symlink のループなど）、ビルドの材料の置き場の中を指していないかを調べられません。起動を中止します。" || rc=1
+      continue
+    fi
+    home_mount_contains "${own[0]}" "${_hm_forms[-1]}" || continue
+    case "$label" in
+      設定ディレクトリ | 設定ファイル) [[ -z "$source" ]] || ! home_mount_contains "$source" "${_hm_forms[-1]}" || continue ;;
+    esac
+    [[ "$label" != 作業ディレクトリ && "$label" != 設定ディレクトリ ]] || source="${_hm_forms[-1]}"
+    guard_fail "ERROR: $label（$path）の実体（${_hm_forms[-1]}）が、c3c のビルドの材料の置き場（${own[0]}）か、その中です。c3c はこの場所のファイルを上書きし、--clean で消します。置き場の外へ移し、設定を書き直してください。起動を中止します。" || rc=1
+  done
+  return "$rc"
 }
 
 # MCP監査ゲートの状態判定（読み取り専用部分。内部運用issue対応で check_mcp_approval()
@@ -4024,6 +4222,8 @@ stage_build_context() {
   local name
   for name in entrypoint.sh init-firewall.sh ipv6-firewall.py firewall-refresh.py claude-project-audit.py codex-launcher.sh git-askpass.sh validate-build-input.sh install-apt-sources.sh check-boundary-files.sh; do
     resolve_asset_source "$name"
+    # 前の写しの名前を先に外す。在るものへ cp すると、ハードリンクでつながった外のファイルの中身まで変わる（#378）。
+    rm -f -- "$BUILD_CONTEXT_DIR/$name"
     cp "$ASSET_PATH" "$BUILD_CONTEXT_DIR/$name"
   done
 
@@ -4088,7 +4288,7 @@ stage_build_context() {
   # ステージング分（.build-context/<project>/ は --clean まで永続する）、(2) それも無いか
   # 検証に通らなければ、他プロジェクトのスナップショットを新しい順に（GitHub IP レンジは変更頻度が低いため実用上
   # 問題ない）見て、警告付きで再利用し、いずれも無ければビルドを止める。取得したものも
-  # (1)(2) も、どれも validate-build-input.sh の github-meta の検査（init-firewall.sh の
+  # (1)(2) も、どれも checkout の validate-build-input.sh の github-meta の検査（init-firewall.sh の
   # load_github_ranges() と同じ規則、#238）に通るものだけを使う。
   local gh_meta sibling fetch_rc
   gh_meta=$(mktemp "$BUILD_CONTEXT_DIR/github-meta.XXXXXX") || return 1
@@ -4101,7 +4301,7 @@ stage_build_context() {
     timeout --foreground --kill-after=5 90 curl -q -fsS --connect-timeout 10 --max-time 30 \
       --retry 2 --retry-connrefused --retry-max-time 60 \
       --output "$gh_meta" https://api.github.com/meta \
-      && sh "$BUILD_CONTEXT_DIR/validate-build-input.sh" github-meta "$gh_meta" \
+      && sh "$RUN_DIR/validate-build-input.sh" github-meta "$gh_meta" \
       && mv "$gh_meta" "$BUILD_CONTEXT_DIR/github-meta.json"
   ); then
     return 0
@@ -4111,7 +4311,7 @@ stage_build_context() {
   echo "WARNING: GitHub meta の取得・検証に失敗しました（rc=$fetch_rc、接続10秒・1試行30秒・再試行2回・全体90秒上限）。通信・レート制限・応答形式を確認してください" >&2
   # 候補ごとに検証器を呼び、標準エラーは捨てない（通らない理由が WARNING の前に出る）。
   if [[ -f "$BUILD_CONTEXT_DIR/github-meta.json" ]]; then
-    if sh "$BUILD_CONTEXT_DIR/validate-build-input.sh" github-meta "$BUILD_CONTEXT_DIR/github-meta.json"; then
+    if sh "$RUN_DIR/validate-build-input.sh" github-meta "$BUILD_CONTEXT_DIR/github-meta.json"; then
       echo "WARNING: 前回ステージングした GitHub meta スナップショットを再利用します" >&2
       return 0
     fi
@@ -4128,6 +4328,9 @@ stage_build_context() {
       guard_warn "WARNING: GitHub meta スナップショット $path/github-meta.json は、symlink を通るので使いません。symlink を取り除いてください（そのプロジェクトの次のビルドで作り直します）"
       continue
     fi
+    # c3c が作る名前（compute_project_name()）のものだけを使う。ほかは --clean も残す、利用者が置いたもの（#378）。
+    # 字は並べて書く（範囲は、ロケールで当たる字が変わる。#469）。
+    [[ "${path##*/}" =~ ^[abcdefghijklmnopqrstuvwxyz0123456789_-]{1,40}-[0123456789abcdef]{8}$ ]] || continue
     path+=/github-meta.json
     [[ -f "$path" ]] || continue
     # 新しい順に差し込む。同じ時刻なら、ファイルのパスの順（ls -t と同じ。親の名前の順とは逆になることがある）
@@ -4140,8 +4343,10 @@ stage_build_context() {
   done
   for sibling in "${candidates[@]}"; do
     [[ "$sibling" -ef "$BUILD_CONTEXT_DIR/github-meta.json" ]] && continue
-    if sh "$BUILD_CONTEXT_DIR/validate-build-input.sh" github-meta "$sibling"; then
+    if sh "$RUN_DIR/validate-build-input.sh" github-meta "$sibling"; then
       echo "WARNING: 別プロジェクトの GitHub meta スナップショットを再利用します（$sibling）" >&2
+      # 名前を先に外す理由は、上の固定のファイルの cp と同じ。
+      rm -f -- "$BUILD_CONTEXT_DIR/github-meta.json" || exit 1
       cp "$sibling" "$BUILD_CONTEXT_DIR/github-meta.json" || exit 1
       return 0
     fi
@@ -4297,6 +4502,8 @@ check_one_project() {
   guard_codex_dir_overlaps || true
   guard_mount_source_mids || true
   guard_approval_records || true
+  guard_project_name || true
+  guard_build_context_overlap || true
   guard_build_context_dir || true
   prepare_claude_config_ro || true
   prepare_claude_json_mountpoint || true
@@ -4670,6 +4877,8 @@ for row in data["paths"]:
 # 空のときは入れ直さない（$# は解析の後の set -- で 0 のまま）
 (( ${#POSITIONAL_ARGS[@]} == 0 )) || set -- "${POSITIONAL_ARGS[@]}"
 
+guard_own_places_apart
+
 # --clean をディレクトリ引数なしで呼んだ場合は全プロジェクト分を削除して終了
 if [[ $CLEAN -eq 1 && $# -eq 0 ]]; then
   finalize_permission_mode
@@ -4751,7 +4960,9 @@ guard_codex_dir_overlaps
 guard_mount_source_mids
 guard_approval_store
 guard_approval_records
+guard_project_name
 guard_build_context_root
+guard_build_context_overlap
 guard_build_context_dir
 guard_asset_drift
 guard_image_layout

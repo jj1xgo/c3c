@@ -101,7 +101,21 @@ OTHER_GUARDS = {
     'guard_plugins_alias': '読むだけの別名のマウント先を決めるだけ', 'guard_asset_drift': 'イメージの中身の古さの検査',
     'guard_claude_project_image_support': 'イメージの対応の検査',
     'guard_approval_records': '承認の記録の種類の検査（場所を比べない）',
+    'guard_project_name': 'プロジェクト名に改行が残らないかの検査（場所を比べない）',
+    'guard_build_context_overlap': 'ビルドの材料の置き場の中を指していないかの検査（片方向。test_every_bind_is_kept_out_of_the_build_context が見る）',
     'guard_build_context_dir': 'ビルドの材料の置き場の種類の検査（場所を比べない）'}
+
+# ビルドの材料の置き場の中を指していないかを、guard_build_context_overlap() が見る場所: 表の ID → 文に出る名前。
+PLACE_LABELS = {'work': '作業ディレクトリ', 'extra-mount': 'EXTRA_MOUNT', 'shared-mount': 'SHARED_MOUNT', 'secrets-dir': 'SECRETS_DIR',
+                'gitconfig-file': 'GITCONFIG_FILE', 'agents-dir': 'AGENTS_DIR', 'home-mount-ro': 'HOME_MOUNT_RO',
+                'base-claude': '基点の .claude', 'base-claude-json': '基点の .claude.json'}
+# つながないが、ホストで読むので見る場所。
+PLACE_HOST_LABELS = {'設定ディレクトリ', '設定ファイル'}
+# つなぐが、そこでは見ない場所と、その理由。
+PLACE_UNCHECKED = {
+    'base-items': '親の基点の .claude を見る。symlink は型の検査が止める',
+    'codex-dir': 'checkout との重なりとして、重なりの表の検査が止める', 'home-mount': 'checkout との重なりとして、重なりの表の検査が止める',
+    'state-dir': 'guard_own_places_apart() が、もっと前に止める'}
 
 # 途中の段を見つけた行の、文に出る名前。行の ID → (途中の段の検査の名前の並び, CODEX_DIR と HOME の 2 キーの重なりの検査の名前,
 # その検査での扱い)。重なりの検査が見ない行は None。
@@ -578,6 +592,13 @@ class OverlapTableTests(TableCase):
 
     def test_binds_are_registered(self):
         self.check_binds(read_texts()[2])
+
+    def test_every_bind_is_kept_out_of_the_build_context(self):
+        body = re.search(r'^guard_build_context_overlap\(\) \{\n(.*?)^\}$', read_texts()[0], re.M | re.S).group(1)
+        labels = re.findall(r'"([^"|]+)\|\w+"', re.search(r'^  for item in (.*?); do$', body, re.M | re.S).group(1))
+        self.assertEqual(sorted(labels), sorted({*PLACE_LABELS.values(), *PLACE_HOST_LABELS}))
+        self.assertEqual({identity for *_, identity, _ in BINDS if identity}, PLACE_LABELS.keys() | PLACE_UNCHECKED.keys())
+        self.assertEqual(PLACE_LABELS.keys() & PLACE_UNCHECKED.keys(), set())
 
     def test_bind_ids_are_in_table(self):
         self.check_bind_ids(parse_table(read_texts()[1]))

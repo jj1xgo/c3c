@@ -159,7 +159,10 @@ class LedgerTests(OwnPlacesCase):
             result, out = self.run_out(str(self.proj))
             self.assertEqual(result.returncode, 0, out)
             self.assertNotIn(notice, out)
-        for answer in ('exit 1', 'echo 1; exit 1', 'exit 0', 'printf 1', 'echo 11', 'echo; echo 1'):
+        # 終わりの 4 つは、読めた印の字まで出してから失敗する形と、答えを受ける側が途中で終わる形。
+        for answer in ('exit 1', 'echo 1; exit 1', 'exit 0', 'printf 1', 'echo 11', 'echo; echo 1',
+                       "printf '1\\n.'; exit 1", "printf '1\\n:0'; exit 1",
+                       "printf '1\\n.'; kill -KILL $PPID; exit", "printf '1\\n:0'; kill -KILL $PPID; exit"):
             with self.subTest(answer=answer):
                 self.reset()
                 self.put(self.ledger, 'file')
@@ -1152,7 +1155,7 @@ class CleanBuildContextTests(OwnPlacesCase):
     """--clean は、置き場から c3c が置く名前のものだけを消し、ほかは残して場所を知らせる（#378）。"""
 
     KEPT = 'c3c が置いたものではないものが在るので、残しました: {}（中を確かめ、要らなければ取り除いてください）'
-    FAILED = '消せないものが在るか、消えたことを確かめられません: {}（残っていれば、権限を確かめ、取り除いてください）'
+    FAILED = '消せないものが在るか、消えたことを確かめられません: {}（残っていれば、権限を確かめてから、もう一度 --clean を走らせてください。手で取り除くなら、先に中を確かめ、自分のファイルが在れば置き場の外へ移してください）'
     GONE = '見つからないのでスキップします。'
     DONE = '削除しました。'
     # 今は置かないが、前の版が置いた名前と、途中で止まったときの一時ファイル。
@@ -1242,7 +1245,7 @@ class CleanBuildContextTests(OwnPlacesCase):
                 self.assertEqual((self.stage / 'github-meta.json').exists(), code == 0)
 
     def test_name_with_a_newline_stops_before_staging(self):
-        # 終わり以外の改行（途中と初め）は、プロジェクト名に残る。引数なしの --clean が見分けられない置き場を作らない（#467）。
+        # 名前の途中か初めの改行が、作ったプロジェクト名に残る形。引数なしの --clean が見分けられない置き場を作らない（#467）。
         for name in ('alpha\nbeta', '\nalpha'):
             self.check_name_with_a_newline(name)
 

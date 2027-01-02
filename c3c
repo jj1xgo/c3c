@@ -619,7 +619,7 @@ finish_place() {
       echo "symlink を消せないので、スキップします: $2" ;;
     missing) echo "見つからないのでスキップします。"; return 0 ;;
     file) echo "c3c が置いたものではないものが在るので、残しました: $2（中を確かめ、要らなければ取り除いてください）"; return 0 ;;
-    *) echo "消せないものが在るか、消えたことを確かめられません: $2（残っていれば、権限を確かめ、取り除いてください）" ;;
+    *) echo "消せないものが在るか、消えたことを確かめられません: $2（残っていれば、権限を確かめてから、もう一度 --clean を走らせてください。手で取り除くなら、先に中を確かめ、自分のファイルが在れば置き場の外へ移してください）" ;;
   esac
   return 1
 }
@@ -993,7 +993,7 @@ ledger_usable() {
 # 改行を含むパスは記録しない（台帳は 1 行に 1 つのパス。割って書かない。#308）。判定は state directory
 # を作った後に置く（通常起動は台帳の記録で新しい state を作る）。
 # 追記と chmod は、在るファイルの実体を変える。リンクの数が 1 だと確かめられなければ、ほかの名前のファイルも変わりうるので、
-# 記録しない（#466）。
+# 記録しない（#466）。数は、照会が成功し、答えを終わりまで受け取れたときだけ信じる（終了コードを、答えの後に付けて見る）。
 record_project_in_ledger() {
   if ! mkdir -p "$CC_STATE_DIR" 2>/dev/null; then
     echo "WARNING: 起動台帳ディレクトリ $CC_STATE_DIR を作成できません。--check での一括診断に使う起動台帳への記録をスキップします。" >&2
@@ -1008,7 +1008,8 @@ record_project_in_ledger() {
   if [[ -f "$CC_LEDGER_FILE" ]] && grep -qxF -- "$WORKING_DIR" "$CC_LEDGER_FILE" 2>/dev/null; then
     return 0
   fi
-  if [[ -e "$CC_LEDGER_FILE" && "$(stat -c %h -- "$CC_LEDGER_FILE" 2>/dev/null && printf .)" != $'1\n.' ]]; then
+  if [[ -e "$CC_LEDGER_FILE" ]] &&
+     { ! local out || ! out=$(stat -c %h -- "$CC_LEDGER_FILE" 2>/dev/null; printf ':%s' "$?") || [[ "$out" != $'1\n:0' ]]; }; then
     print_guard_lines "WARNING: 起動台帳 $CC_LEDGER_FILE が、ほかのファイルとハードリンクでつながっているか、つながっていないことを確かめられません。このプロジェクトを記録しません（引数なしの --check の対象になりません）。取り除くと、次の起動で新しく作ります（中身を残すなら、別の名前へ写してから取り除き、写しをこの場所へ移します）。" >&2 || true
     return 0
   fi
@@ -3827,8 +3828,9 @@ guard_checkout_files() {
   return 1
 }
 
-# 名前の終わり以外の改行（途中と初め）は、compute_project_name() の sed（行ごとに処理する）を通って PROJECT_NAME に残る。イメージの名前に使えず起動
-# できないので、引数なしの --clean が見分けられない置き場を作る前に止める。--clean <dir> は止めない（#467）。
+# 名前の途中か初めの改行は、多くは compute_project_name() の sed（行ごとに処理する）を通って PROJECT_NAME に残る（前後の字が落ちるか、
+# 長さで切られて、残らないこともある。そのときは止めない）。残れば、イメージの名前に使えず起動できないので、引数なしの --clean が
+# 見分けられない置き場を作る前に止める。--clean <dir> は止めない（#467）。
 guard_project_name() {
   [[ "$PROJECT_NAME" == *$'\n'* ]] || return 0
   guard_fail "ERROR: 対象のディレクトリの名前に、終わり以外の改行が在るので、起動できません（プロジェクト名に改行が残り、イメージの名前に使えません）。ディレクトリの名前を変えてください。起動を中止します。"
